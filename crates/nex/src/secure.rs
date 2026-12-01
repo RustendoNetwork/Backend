@@ -1,0 +1,1125 @@
+//! NEX secure server: checks the auth server's ticket on CONNECT, then serves the
+//! SecureConnection protocol (id 11), which tells players how to reach each other.
+//!
+//! Plug into [`crate::transport::serve_with`] with [`SecureServer::check`] as the connect check,
+//! [`SecureServer::handle`] as the handler and [`SecureServer::event`] as the event callback.
+
+use crate::auth::code;
+use crate::kerberos::{self, InternalTicket};
+use crate::matchmaking::{AutoParam, CreateParam, JoinParam, MatchmakeSession, Matchmaker, SearchCriteria, UpdateParam, protocol};
+use crate::notification::{self, NotificationEvent};
+use crate::transport::Pushes;
+use tokio::sync::mpsc::UnboundedSender;
+use crate::rmc::{Request, Response};
+use crate::stream::{Reader, Result, Writer};
+use crate::transport::{Accept, ConnectCheck, Connection, Event};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const PROTOCOL: u16 = 11;
+
+/// NATTraversal (protocol 3): helps two players open a direct path to each other.
+/// shortcut: method numbers and parameters from public protocol notes; unchecked.
+pub mod nat {
+    pub const PROTOCOL: u16 = 3;
+    pub const REQUEST_PROBE_INITIATION: u32 = 1;
+    /// Sent by the server to a player: "probe this station".
+    pub const INITIATE_PROBE: u32 = 2;
+    pub const REQUEST_PROBE_INITIATION_EXT: u32 = 3;
+    pub const REPORT_NAT_TRAVERSAL_RESULT: u32 = 4;
+    pub const REPORT_NAT_PROPERTIES: u32 = 5;
+    pub const GET_RELAY_SIGNATURE_KEY: u32 = 6;
+    pub const REPORT_NAT_TRAVERSAL_RESULT_DETAIL: u32 = 7;
+}
+
+pub mod method {
+    pub const REGISTER: u32 = 1;
+    pub const REQUEST_CONNECTION_DATA: u32 = 2;
+    pub const REQUEST_URLS: u32 = 3;
+    pub const REGISTER_EX: u32 = 4;
+    pub const TEST_CONNECTIVITY: u32 = 5;
+    pub const UPDATE_URLS: u32 = 6;
+    pub const REPLACE_URL: u32 = 7;
+    pub const SEND_REPORT: u32 = 8;
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// CONNECT payload a client sends: the inner ticket, then (pid, connection id, check value)
+/// encrypted with the session key. Used by clients and tests.
+///
+/// shortcut: layout (buffer, buffer; u64 pid, u32 cid, u32 check) from public notes; unchecked.
+pub fn ticket_payload(internal_ticket: &[u8], session_key: &[u8], pid: u64, cid: u32, check: u32) -> Vec<u8> {
+    let mut req = Writer::new();
+    req.u64(pid).u32(cid).u32(check);
+    let mut w = Writer::new();
+    w.buffer(internal_ticket).buffer(&kerberos::encrypt(session_key, &req.0));
+    w.0
+}
+
+/// Validates a CONNECT payload against `secure_key`. The answer proves the server could open
+/// the ticket: the client's check value plus one.
+pub fn check_ticket(secure_key: &[u8], payload: &[u8], now: u64) -> Option<Accept> {
+    let mut r = Reader::new(payload);
+    let (ticket, request) = (r.buffer().ok()?, r.buffer().ok()?);
+    let t = InternalTicket::open(secure_key, ticket, now).ok()?;
+    let plain = kerberos::decrypt(&t.session_key, request).ok()?;
+    let mut p = Reader::new(&plain);
+    let (pid, _cid, check) = (p.u64().ok()?, p.u32().ok()?, p.u32().ok()?);
+    if pid != t.user_pid {
+        return None;
+    }
+    let mut reply = Writer::new();
+    reply.buffer(&check.wrapping_add(1).to_le_bytes());
+    Some(Accept { reply: reply.0, session_key: t.session_key.to_vec(), user_pid: pid })
+}
+
+type PushSink = Box<dyn Fn(SocketAddr, Vec<u8>) + Send + Sync>;
+
+/// Value of `key` in a station URL like `prudp:/address=1.2.3.4;port=5;PID=7`.
+fn url_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
+    let params = url.split_once(":/")?.1;
+    params.split(';').find_map(|kv| kv.split_once('=').filter(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v))
+}
+
+/// The same station: equal address and port. The game's "old" URL in ReplaceURL is the server's
+/// copy, with PID and RVCID added and the parameters reordered (ACNH capture), so text differs.
+fn same_station(a: &str, b: &str) -> bool {
+    ["address", "port"].iter().all(|k| url_param(a, k).is_some() && url_param(a, k) == url_param(b, k))
+}
+
+/// A registered local URL as the server keeps and hands it out: `PID` and `RVCID` added, then
+/// every parameter after `address` and `port` in byte order (ACNH capture: the "old" URL of the
+/// game's ReplaceURL is exactly this).
+fn with_station_ids(url: &str, pid: u64, cid: u32) -> String {
+    let Some((scheme, params)) = url.split_once(":/") else { return url.to_string() };
+    let mut parts: Vec<&str> = params.split(';').filter(|p| !p.is_empty() && !p.starts_with("PID=") && !p.starts_with("RVCID=")).collect();
+    let (pid, cid) = (format!("PID={pid}"), format!("RVCID={cid}"));
+    parts.push(&pid);
+    parts.push(&cid);
+    let first = |p: &&str| if p.starts_with("address=") { 0 } else if p.starts_with("port=") { 1 } else { 2 };
+    parts.sort_by(|a, b| first(a).cmp(&first(b)).then_with(|| if first(a) == 2 { a.cmp(b) } else { std::cmp::Ordering::Equal }));
+    format!("{scheme}:/{}", parts.join(";"))
+}
+
+/// `url` with `key` set to `value` (added if missing).
+fn set_url_param(url: &str, key: &str, value: &str) -> String {
+    let Some((scheme, params)) = url.split_once(":/") else { return url.to_string() };
+    let mut found = false;
+    let mut parts: Vec<String> = params
+        .split(';')
+        .filter(|p| !p.is_empty())
+        .map(|kv| match kv.split_once('=') {
+            Some((k, _)) if k.eq_ignore_ascii_case(key) => {
+                found = true;
+                format!("{k}={value}")
+            }
+            _ => kv.to_string(),
+        })
+        .collect();
+    if !found {
+        parts.push(format!("{key}={value}"));
+    }
+    format!("{scheme}:/{}", parts.join(";"))
+}
+
+struct Station {
+    cid: u32,
+    urls: Vec<String>,
+}
+
+pub struct SecureServer {
+    secure_key: Vec<u8>,
+    /// Registered players by pid; removed when their connection closes.
+    stations: Mutex<HashMap<u64, Station>>,
+    /// Address of each player's current connection. A player who reconnects from a new
+    /// address must not be marked offline when the old connection times out later.
+    online: Mutex<HashMap<u64, SocketAddr>>,
+    next_cid: AtomicU32,
+    matchmaker: Mutex<Matchmaker>,
+    /// UpdateNotificationData per player, one entry per type.
+    notification_data: Mutex<HashMap<u64, Vec<NotificationEvent>>>,
+    pushes_tx: UnboundedSender<(SocketAddr, Vec<u8>)>,
+    pushes_rx: Mutex<Option<Pushes>>,
+    push_sink: std::sync::OnceLock<PushSink>,
+    /// Other ids players are known by (ACNH: the console id, baasUserID) -> NEX pid.
+    aliases: Mutex<HashMap<u64, u64>>,
+    /// DataStore objects; DataStore calls are not implemented without one.
+    datastore: std::sync::OnceLock<Box<dyn crate::datastore::Backend>>,
+}
+
+impl SecureServer {
+    pub fn new(secure_key: Vec<u8>) -> Self {
+        let (pushes_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        SecureServer {
+            secure_key,
+            stations: Mutex::default(),
+            online: Mutex::default(),
+            next_cid: AtomicU32::new(1),
+            matchmaker: Mutex::default(),
+            notification_data: Mutex::default(),
+            pushes_tx,
+            pushes_rx: Mutex::new(Some(rx)),
+            push_sink: std::sync::OnceLock::new(),
+            aliases: Mutex::default(),
+            datastore: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Records that `alias` (a console id) names player `pid`.
+    pub fn set_alias(&self, alias: u64, pid: u64) {
+        self.aliases.lock().unwrap().insert(alias, pid);
+    }
+
+    /// The NEX pid behind `id`: an alias's player, else `id` itself.
+    fn resolve(&self, id: u64) -> u64 {
+        self.aliases.lock().unwrap().get(&id).copied().unwrap_or(id)
+    }
+
+    /// Notifications to deliver; pass to `serve_with` (available once).
+    pub fn take_pushes(&self) -> Option<Pushes> {
+        self.pushes_rx.lock().unwrap().take()
+    }
+
+    /// Delivers notifications straight to the transport instead of the push queue, so they are
+    /// queued before the reply of the call that caused them (WebSocket).
+    pub fn set_datastore(&self, backend: impl crate::datastore::Backend + 'static) {
+        let _ = self.datastore.set(Box::new(backend));
+    }
+
+    pub fn set_push_sink(&self, sink: impl Fn(SocketAddr, Vec<u8>) + Send + Sync + 'static) {
+        let _ = self.push_sink.set(Box::new(sink));
+    }
+
+    fn push(&self, addr: SocketAddr, msg: Vec<u8>) {
+        match self.push_sink.get() {
+            Some(sink) => sink(addr, msg),
+            None => {
+                let _ = self.pushes_tx.send((addr, msg));
+            }
+        }
+    }
+
+    /// Sends `event` to each of `pids` that is online.
+    fn notify(&self, pids: &[u64], event: &NotificationEvent) {
+        let addrs: Vec<SocketAddr> = {
+            let online = self.online.lock().unwrap();
+            pids.iter().filter_map(|p| online.get(p).copied()).collect()
+        };
+        let msg = event.to_request();
+        for addr in addrs {
+            self.push(addr, msg.clone());
+        }
+    }
+
+    /// Removes `pid` from session `gid` and tells the remaining players, including any owner
+    /// or host change. Returns whether `pid` was in it.
+    fn leave_and_notify(&self, gid: u32, pid: u64, kind: u32, message: &str) -> bool {
+        let mut events = Vec::new();
+        let left = {
+            let mut mm = self.matchmaker.lock().unwrap();
+            let before = mm.get(gid).map(|e| (e.session.gathering.owner_pid, e.session.gathering.host_pid));
+            let left = mm.leave(gid, pid);
+            if let (true, Some((owner, host)), Some(e)) = (left, before, mm.get(gid)) {
+                let g = &e.session.gathering;
+                let event = |kind, param2, s: &str| NotificationEvent {
+                    source_pid: pid,
+                    kind,
+                    param1: gid as u64,
+                    param2,
+                    str_param: s.into(),
+                    param3: 0,
+                };
+                events.push((e.participants.clone(), event(kind, pid, message)));
+                if g.owner_pid != owner {
+                    events.push((e.participants.clone(), event(notification::kind::OWNERSHIP_CHANGED, g.owner_pid, "")));
+                }
+                if g.host_pid != host {
+                    events.push((e.participants.clone(), event(notification::kind::HOST_CHANGED, 0, "")));
+                }
+            }
+            left
+        };
+        for (to, e) in events {
+            self.notify(&to, &e);
+        }
+        left
+    }
+
+    /// The notices for `pid` joining session `gid`, in sending order: first the joiner learns of
+    /// each player already there (Pia counts a session's members from these 3001 events and will
+    /// not connect to a host it has not heard of: the ACNH visitor's membership check), then
+    /// everyone, the joiner included, learns that `pid` joined.
+    fn joined_notice(mm: &Matchmaker, gid: u32, pid: u64, message: &str) -> Vec<(Vec<u64>, NotificationEvent)> {
+        let Some(e) = mm.get(gid) else { return Vec::new() };
+        let joined = |who: u64, message: &str| NotificationEvent {
+            source_pid: who,
+            kind: notification::kind::PARTICIPANT_JOINED,
+            param1: gid as u64,
+            param2: who,
+            str_param: message.into(),
+            param3: e.participants.len() as u64,
+        };
+        let mut out: Vec<_> = e.participants.iter().filter(|&&p| p != pid).map(|&p| (vec![pid], joined(p, ""))).collect();
+        out.push((e.participants.clone(), joined(pid, message)));
+        out
+    }
+
+    /// Tracks connections; returns `(pid, online)` when the player's presence changed.
+    pub fn event(&self, addr: SocketAddr, conn: &Connection, event: Event) -> Option<(u64, bool)> {
+        self.event_for(addr, conn.user_pid, event)
+    }
+
+    /// [`SecureServer::event`] for transports that track the pid themselves (WebSocket).
+    pub fn event_for(&self, addr: SocketAddr, pid: u64, event: Event) -> Option<(u64, bool)> {
+        let mut online = self.online.lock().unwrap();
+        match event {
+            Event::Connected => {
+                let was_online = online.insert(pid, addr).is_some();
+                (!was_online).then_some((pid, true))
+            }
+            Event::Closed if online.get(&pid) == Some(&addr) => {
+                online.remove(&pid);
+                drop(online);
+                self.stations.lock().unwrap().remove(&pid);
+                let gids = self.matchmaker.lock().unwrap().sessions_of(pid);
+                for gid in gids {
+                    self.leave_and_notify(gid, pid, notification::kind::PARTICIPANT_DISCONNECTED, "");
+                }
+                Some((pid, false))
+            }
+            Event::Closed => None, // an older connection; the player is still on a newer one
+        }
+    }
+
+    pub fn check(&self) -> ConnectCheck {
+        let key = self.secure_key.clone();
+        Arc::new(move |payload| check_ticket(&key, payload, now()))
+    }
+
+    /// Answers one RMC request from the player on `conn`; `None` when it is not RMC at all.
+    pub fn handle(&self, addr: SocketAddr, conn: &Connection, message: &[u8]) -> Option<Vec<u8>> {
+        self.handle_for(addr, conn.user_pid, message)
+    }
+
+    /// [`SecureServer::handle`] for transports that track the pid themselves (WebSocket).
+    pub fn handle_for(&self, addr: SocketAddr, pid: u64, message: &[u8]) -> Option<Vec<u8>> {
+        let req = Request::decode(message).ok()?;
+        let result = match req.protocol {
+            PROTOCOL => self.call(addr, pid, req.method, &req.params),
+            nat::PROTOCOL => self.call_nat(pid, req.method, &req.params),
+            crate::datastore::PROTOCOL => match self.datastore.get() {
+                Some(b) => crate::datastore::call(b.as_ref(), pid, req.method, &req.params),
+                None => Err(Some(code::NOT_IMPLEMENTED)),
+            },
+            protocol::MATCHMAKING | protocol::MATCHMAKING_EXT | protocol::MATCHMAKE_EXTENSION => {
+                self.call_matchmaking(pid, req.protocol, req.method, &req.params)
+            }
+            _ => Err(Some(code::NOT_IMPLEMENTED)),
+        }
+        .map_err(|e| e.unwrap_or(code::INVALID_ARGUMENT));
+        let (protocol, call_id, method) = (req.protocol, req.call_id, req.method);
+        Some(
+            match result {
+                Ok(body) => Response::Success { protocol, call_id, method, body },
+                Err(code) => Response::Error { protocol, call_id, code },
+            }
+            .encode(),
+        )
+    }
+
+    /// `Err(None)` means the parameters did not parse.
+    fn call(&self, addr: SocketAddr, pid: u64, method: u32, params: &[u8]) -> std::result::Result<Vec<u8>, Option<u32>> {
+        let mut r = Reader::new(params);
+        let parsed = |res: Result<Vec<u8>>| res.map_err(|_| None);
+        match method {
+            // RegisterEx adds login data after the URLs; nothing in it is needed here.
+            method::REGISTER | method::REGISTER_EX => parsed(self.register(addr, pid, &mut r)),
+            method::REQUEST_URLS => parsed(self.request_urls(&mut r)),
+            method::REQUEST_CONNECTION_DATA => parsed(self.request_connection_data(&mut r)),
+            method::UPDATE_URLS => parsed(r.list(|r| r.string()).map(|urls| {
+                self.with_station(pid, |s| s.urls = urls);
+                Vec::new()
+            })),
+            method::REPLACE_URL => parsed((|| {
+                let (old, new) = (r.string()?, r.string()?);
+                self.with_station(pid, |s| {
+                    for u in s.urls.iter_mut().filter(|u| same_station(u, &old)) {
+                        *u = new.clone();
+                    }
+                });
+                Ok(Vec::new())
+            })()),
+            method::TEST_CONNECTIVITY | method::SEND_REPORT => Ok(Vec::new()),
+            _ => Err(Some(code::NOT_IMPLEMENTED)),
+        }
+    }
+
+    fn new_session_key() -> Vec<u8> {
+        let mut k = vec![0u8; 32];
+        getrandom::getrandom(&mut k).expect("OS random source unavailable");
+        k
+    }
+
+    fn create_session(&self, pid: u64, template: MatchmakeSession) -> std::result::Result<MatchmakeSession, u32> {
+        let s = self.matchmaker.lock().unwrap().create(pid, template, Self::new_session_key()).cloned()?;
+        // Debugging P2P only: the key decrypts every Pia packet of this session, so never in production.
+        if std::env::var_os("NEX_LOG_SESSION_KEYS").is_some() {
+            let key: String = s.session_key.iter().map(|b| format!("{b:02x}")).collect();
+            eprintln!("nex: session {} key {key}", s.gathering.id);
+        }
+        Ok(s)
+    }
+
+    /// Joins and, if `pid` was not already in, tells everyone in the session.
+    fn join_session(&self, gid: u32, pid: u64, user_pw: &str, system_pw: &str, message: &str) -> std::result::Result<MatchmakeSession, u32> {
+        let (s, notice) = {
+            let mut mm = self.matchmaker.lock().unwrap();
+            let was_in = mm.get(gid).is_some_and(|e| e.participants.contains(&pid));
+            let s = mm.join(gid, pid, user_pw, system_pw)?.clone();
+            (s, if was_in { Vec::new() } else { Self::joined_notice(&mm, gid, pid, message) })
+        };
+        for (to, e) in notice {
+            self.notify(&to, &e);
+        }
+        Ok(s)
+    }
+
+    /// Joins a matching session (telling its players) or creates one.
+    fn auto_session(
+        &self,
+        pid: u64,
+        criteria: &[SearchCriteria],
+        targets: &[u32],
+        template: MatchmakeSession,
+        message: &str,
+    ) -> std::result::Result<MatchmakeSession, u32> {
+        let (s, notice) = {
+            let mut mm = self.matchmaker.lock().unwrap();
+            let s = mm.auto_matchmake(pid, criteria, targets, template, Self::new_session_key())?.clone();
+            // A session we did not create is one we joined.
+            let joined = s.gathering.owner_pid != pid;
+            (s.clone(), if joined { Self::joined_notice(&mm, s.gathering.id, pid, message) } else { Vec::new() })
+        };
+        for (to, e) in notice {
+            self.notify(&to, &e);
+        }
+        Ok(s)
+    }
+
+    /// NATTraversal calls. `Err(None)`: bad parameters.
+    fn call_nat(&self, pid: u64, method: u32, params: &[u8]) -> std::result::Result<Vec<u8>, Option<u32>> {
+        let mut r = Reader::new(params);
+        let bad = |_| None;
+        let mut w = Writer::new();
+        match method {
+            // (targets) or (targets, station to probe): ask each target to probe the caller.
+            nat::REQUEST_PROBE_INITIATION | nat::REQUEST_PROBE_INITIATION_EXT => {
+                let targets = r.list(|r| r.string()).map_err(bad)?;
+                let probe = if method == nat::REQUEST_PROBE_INITIATION_EXT {
+                    r.string().map_err(bad)?
+                } else {
+                    self.stations.lock().unwrap().get(&pid).and_then(|s| s.urls.last().cloned()).unwrap_or_default()
+                };
+                // shortcut: experiment: the station told to probe gets probeinit=1 (a visitor ignored
+                // InitiateProbe for a host URL carrying probeinit=0); confirm against a capture.
+                let mut req = Writer::new();
+                req.string(&set_url_param(&probe, "probeinit", "1"));
+                for target in self.pids_for_urls(&targets) {
+                    if target != pid {
+                        self.push_request(target, nat::PROTOCOL, nat::INITIATE_PROBE, req.0.clone());
+                    }
+                }
+            }
+            // (NAT mapping, NAT filtering, rtt): recorded in the caller's public station URL.
+            nat::REPORT_NAT_PROPERTIES => {
+                let (mapping, filtering) = (r.u32().map_err(bad)?, r.u32().map_err(bad)?);
+                let mut stations = self.stations.lock().unwrap();
+                if let Some(s) = stations.get_mut(&pid) {
+                    for u in s.urls.iter_mut() {
+                        *u = set_url_param(&set_url_param(u, "natm", &mapping.to_string()), "natf", &filtering.to_string());
+                    }
+                }
+            }
+            nat::REPORT_NAT_TRAVERSAL_RESULT | nat::REPORT_NAT_TRAVERSAL_RESULT_DETAIL => {}
+            // -> (relay mode, server time, address, port, address type, game server id):
+            // relaying is not offered.
+            nat::GET_RELAY_SIGNATURE_KEY => {
+                w.i32(0).u64(crate::kerberos::datetime(now())).string("").u16(0).i32(0).u32(0);
+            }
+            _ => return Err(Some(code::NOT_IMPLEMENTED)),
+        }
+        Ok(w.0)
+    }
+
+    /// Players whose registered station URLs include any of `urls` (or whose PID they name).
+    fn pids_for_urls(&self, urls: &[String]) -> Vec<u64> {
+        let stations = self.stations.lock().unwrap();
+        let mut pids: Vec<u64> = stations.iter().filter(|(_, s)| s.urls.iter().any(|u| urls.contains(u))).map(|(p, _)| *p).collect();
+        for u in urls {
+            if let Some(p) = url_param(u, "PID").and_then(|v| v.parse().ok()) {
+                pids.push(p);
+            }
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
+    /// Sends a server-initiated RMC request to `pid`; false when `pid` is not online.
+    fn push_request(&self, pid: u64, protocol: u16, method: u32, params: Vec<u8>) -> bool {
+        static CALL_ID: AtomicU32 = AtomicU32::new(1);
+        let msg = Request { protocol, call_id: CALL_ID.fetch_add(1, Ordering::Relaxed), method, params }.encode();
+        let addr = self.online.lock().unwrap().get(&pid).copied();
+        if let Some(addr) = addr {
+            self.push(addr, msg);
+        }
+        addr.is_some()
+    }
+
+    /// MessageDelivery `DeliverMessage` to `pid` with `params` (an AnyDataHolder, see
+    /// `messaging`); false when `pid` is not online.
+    pub fn deliver_message(&self, pid: u64, params: Vec<u8>) -> bool {
+        self.push_request(pid, crate::messaging::PROTOCOL, crate::messaging::DELIVER_MESSAGE, params)
+    }
+
+    /// Adds the caller's party members to `gid`, tells the session about each, and returns
+    /// the session as it is afterwards.
+    fn bring_party(&self, gid: u32, leader: u64, party_gid: u32, members: &[u64], message: &str) -> MatchmakeSession {
+        let (session, notices) = {
+            let mut mm = self.matchmaker.lock().unwrap();
+            let added = if members.is_empty() { Vec::new() } else { mm.add_party(gid, leader, party_gid, members) };
+            let notices: Vec<_> = added.iter().flat_map(|&m| Self::joined_notice(&mm, gid, m, message)).collect();
+            (mm.get(gid).map(|e| e.session.clone()).unwrap_or_default(), notices)
+        };
+        for (to, e) in notices {
+            self.notify(&to, &e);
+        }
+        session
+    }
+
+    /// MatchMaking, MatchMakingExt and MatchmakeExtension calls. `Err(None)`: bad parameters.
+    fn call_matchmaking(&self, pid: u64, protocol: u16, method: u32, params: &[u8]) -> std::result::Result<Vec<u8>, Option<u32>> {
+        let mut r = Reader::new(params);
+        let mut w = Writer::new();
+        let bad = |_| None;
+        use crate::matchmaking::method as m;
+        match (protocol, method) {
+            (protocol::MATCHMAKE_EXTENSION, m::UPDATE_APPLICATION_BUFFER) => {
+                let gid = r.u32().map_err(bad)?;
+                let buffer = r.buffer().map_err(bad)?.to_vec();
+                if buffer.len() > 0x400 {
+                    return Err(None);
+                }
+                self.matchmaker.lock().unwrap().set_application_buffer(gid, pid, buffer).map_err(Some)?;
+            }
+            (protocol::MATCHMAKE_EXTENSION, m::CLOSE_PARTICIPATION | m::OPEN_PARTICIPATION) => {
+                let gid = r.u32().map_err(bad)?;
+                self.matchmaker.lock().unwrap().set_open(gid, pid, method == m::OPEN_PARTICIPATION).map_err(Some)?;
+            }
+            // (session, message, participation count) -> (gid, session key)
+            (protocol::MATCHMAKE_EXTENSION, m::CREATE_MATCHMAKE_SESSION) => {
+                let template = MatchmakeSession::read_holder(&mut r).map_err(bad)?;
+                r.string().map_err(bad)?;
+                r.u16().map_err(bad)?;
+                let s = self.create_session(pid, template).map_err(Some)?;
+                w.u32(s.gathering.id).buffer(&s.session_key);
+            }
+            // (gid, message) -> session key
+            (protocol::MATCHMAKE_EXTENSION, m::JOIN_MATCHMAKE_SESSION) => {
+                let gid = r.u32().map_err(bad)?;
+                let message = r.string().map_err(bad)?;
+                w.buffer(&self.join_session(gid, pid, "", "", &message).map_err(Some)?.session_key);
+            }
+            // (criteria list, session template, message) -> joined or created session
+            (protocol::MATCHMAKE_EXTENSION, m::AUTO_MATCHMAKE_WITH_SEARCH_CRITERIA_POSTPONE) => {
+                let criteria = r.list(SearchCriteria::read).map_err(bad)?;
+                let template = MatchmakeSession::read_holder(&mut r).map_err(bad)?;
+                let message = r.string().map_err(bad)?;
+                self.auto_session(pid, &criteria, &[], template, &message).map_err(Some)?.write_holder(&mut w);
+            }
+            // The NEX 4 variants take one parameter structure and return the session itself.
+            // Party members (`additional_participants`) come along with the caller.
+            (protocol::MATCHMAKE_EXTENSION, m::CREATE_MATCHMAKE_SESSION_WITH_PARAM) => {
+                let p = CreateParam::read(&mut r).map_err(bad)?;
+                let gid = self.create_session(pid, p.session).map_err(Some)?.gathering.id;
+                // The creator is told of its own join before the answer (ACNH capture); Pia waits
+                // for this and gives up after 10 s without it.
+                let notice = Self::joined_notice(&self.matchmaker.lock().unwrap(), gid, pid, &p.join_message);
+                for (to, e) in notice {
+                    self.notify(&to, &e);
+                }
+                self.bring_party(gid, pid, p.gid_for_participation_check, &p.additional_participants, &p.join_message).write(&mut w);
+            }
+            (protocol::MATCHMAKE_EXTENSION, m::JOIN_MATCHMAKE_SESSION_WITH_PARAM) => {
+                let p = JoinParam::read(&mut r).map_err(bad)?;
+                self.join_session(p.gid, pid, &p.user_password, &p.system_password, &p.join_message).map_err(Some)?;
+                self.bring_party(p.gid, pid, p.gid_for_participation_check, &p.additional_participants, &p.join_message).write(&mut w);
+            }
+            (protocol::MATCHMAKE_EXTENSION, m::AUTO_MATCHMAKE_WITH_PARAM_POSTPONE) => {
+                let p = AutoParam::read(&mut r).map_err(bad)?;
+                let gid = self.auto_session(pid, &p.criteria, &p.target_gids, p.session, &p.join_message).map_err(Some)?.gathering.id;
+                self.bring_party(gid, pid, p.gid_for_participation_check, &p.additional_participants, &p.join_message).write(&mut w);
+            }
+            // FindMatchmakeSessionByParticipantParam {participants, result option, block list param}
+            // -> [{participant as asked, session}] for each session each one is in. ACNH asks by
+            // console id and matches the session's owner and host against that id, so a player
+            // asked for by console id is named by it there too.
+            (protocol::MATCHMAKE_EXTENSION, m::FIND_MATCHMAKE_SESSION_BY_PARTICIPANT) => {
+                let ids = r.structure(|r, _| r.list(|r| r.u64())).map_err(bad)?;
+                let mm = self.matchmaker.lock().unwrap();
+                let mut found: Vec<(u64, MatchmakeSession)> = Vec::new();
+                for &id in ids.iter().take(100) {
+                    let pid = self.resolve(id);
+                    for g in mm.sessions_of(pid) {
+                        if let Some(e) = mm.get(g) {
+                            let mut s = e.session.clone();
+                            for who in [&mut s.gathering.owner_pid, &mut s.gathering.host_pid] {
+                                if *who == pid {
+                                    *who = id;
+                                }
+                            }
+                            found.push((id, s));
+                        }
+                    }
+                }
+                w.list(&found, |w, (id, s)| {
+                    w.structure(0, |w| {
+                        w.u64(*id);
+                        s.write(w);
+                    });
+                });
+            }
+            // criteria (with its own result range) -> matching sessions, not in holders
+            (protocol::MATCHMAKE_EXTENSION, m::BROWSE_MATCHMAKE_SESSION_NO_HOLDER_NO_RESULT_RANGE) => {
+                let criteria = SearchCriteria::read(&mut r).map_err(bad)?;
+                let (offset, len) = criteria.result_range;
+                let mm = self.matchmaker.lock().unwrap();
+                w.list(&mm.browse(&criteria, (offset, if len == 0 { 100 } else { len })), |w, s| s.write(w));
+            }
+            // (criteria, result range) -> matching sessions
+            (protocol::MATCHMAKE_EXTENSION, m::BROWSE_MATCHMAKE_SESSION) => {
+                let criteria = SearchCriteria::read(&mut r).map_err(bad)?;
+                let range = r.structure(|r, _| Ok((r.u32()?, r.u32()?))).map_err(bad)?;
+                let mm = self.matchmaker.lock().unwrap();
+                w.list(&mm.browse(&criteria, range), |w, s| s.write_holder(w));
+            }
+            // (gid, message) -> left
+            (protocol::MATCHMAKING_EXT, m::END_PARTICIPATION) => {
+                let gid = r.u32().map_err(bad)?;
+                let message = r.string().map_err(bad)?;
+                w.bool(self.leave_and_notify(gid, pid, notification::kind::PARTICIPANT_LEFT, &message));
+            }
+            // gid -> host's station URLs
+            // UpdateMatchmakeSessionPart(param): ACNH opens the gates and sets the Dodo code here.
+            (protocol::MATCHMAKE_EXTENSION, m::UPDATE_MATCHMAKE_SESSION_PART) => {
+                let p = UpdateParam::read(&mut r).map_err(bad)?;
+                self.matchmaker.lock().unwrap().update_part(pid, &p).map_err(Some)?;
+            }
+            // gid -> true; the owner ends the session (ACNH: closing the gates).
+            (protocol::MATCHMAKING, m::UNREGISTER_GATHERING) => {
+                let gid = r.u32().map_err(bad)?;
+                let to = self.matchmaker.lock().unwrap().unregister(gid, pid).map_err(Some)?;
+                let event = NotificationEvent {
+                    source_pid: pid,
+                    kind: notification::kind::GATHERING_UNREGISTERED,
+                    param1: gid as u64,
+                    ..Default::default()
+                };
+                self.notify(&to, &event);
+                w.bool(true);
+            }
+            // (type, param1, param2, string): what friends see about this player.
+            (protocol::MATCHMAKE_EXTENSION, m::UPDATE_NOTIFICATION_DATA) => {
+                let (kind, p1, p2, s) = (r.u32().map_err(bad)?, r.u64().map_err(bad)?, r.u64().map_err(bad)?, r.string().map_err(bad)?);
+                let data = NotificationEvent { source_pid: pid, kind, param1: p1, param2: p2, str_param: s, param3: 0 };
+                let mut store = self.notification_data.lock().unwrap();
+                let mine = store.entry(pid).or_default();
+                mine.retain(|e| e.kind != kind);
+                mine.push(data);
+            }
+            // list of types -> friends' notification data of those types.
+            // shortcut: the friend list lives in the account service, not here, so this answers
+            // an empty list (as the live service did in the capture). Fill it from
+            // /internal/friends when best-friend status is wanted.
+            (protocol::MATCHMAKE_EXTENSION, m::GET_LST_FRIEND_NOTIFICATION_DATA) => {
+                r.list(|r| r.u32()).map_err(bad)?;
+                w.u32(0);
+            }
+            (protocol::MATCHMAKING, m::GET_SESSION_URLS) => {
+                let gid = r.u32().map_err(bad)?;
+                let host = self.matchmaker.lock().unwrap().get(gid).map(|e| e.session.gathering.host_pid);
+                let host = host.ok_or(Some(crate::matchmaking::code::SESSION_VOID))?;
+                let urls = self.stations.lock().unwrap().get(&host).map(|s| s.urls.clone()).unwrap_or_default();
+                w.list(&urls, |w, u| {
+                    w.string(u);
+                });
+            }
+            // (gid, migrate owner too)
+            (protocol::MATCHMAKING, m::UPDATE_SESSION_HOST) => {
+                let gid = r.u32().map_err(bad)?;
+                let migrate_owner = r.bool().map_err(bad)?;
+                let to = {
+                    let mut mm = self.matchmaker.lock().unwrap();
+                    mm.update_host(gid, pid, migrate_owner).map_err(Some)?;
+                    mm.get(gid).map(|e| e.participants.clone()).unwrap_or_default()
+                };
+                let event = |kind, param2| NotificationEvent { source_pid: pid, kind, param1: gid as u64, param2, ..Default::default() };
+                self.notify(&to, &event(notification::kind::HOST_CHANGED, 0));
+                if migrate_owner {
+                    self.notify(&to, &event(notification::kind::OWNERSHIP_CHANGED, pid));
+                }
+            }
+            _ => return Err(Some(code::NOT_IMPLEMENTED)),
+        }
+        Ok(w.0)
+    }
+
+    fn with_station<R>(&self, pid: u64, f: impl FnOnce(&mut Station) -> R) -> R {
+        let mut m = self.stations.lock().unwrap();
+        f(m.entry(pid).or_insert_with(|| Station { cid: self.next_cid.fetch_add(1, Ordering::Relaxed), urls: Vec::new() }))
+    }
+
+    /// Register(local URLs) -> (result, connection id, public URL as the server sees it).
+    ///
+    /// The public URL is the first local URL with the observed address and port, then `PID`,
+    /// `RVCID`, `type=11` and `Pa` (the public address) appended, as in an ACNH capture. That
+    /// first URL is only the public one's template: the station keeps the other local URLs (Pia's,
+    /// which ReplaceURL later fills in) and the public one. Pia refuses a host whose session URLs
+    /// are not 1 or 2 (the ACNH visitor's GetSessionURLs check), so a station has those two.
+    /// shortcut: over WebSocket the observed port is the TCP one; Pia corrects it with its own NAT
+    /// check and ReplaceURL right after, as the game did in the capture.
+    fn register(&self, addr: SocketAddr, pid: u64, r: &mut Reader) -> Result<Vec<u8>> {
+        let given = r.list(|r| r.string())?;
+        let cid = self.next_cid.fetch_add(1, Ordering::Relaxed);
+        let mut public = given.first().cloned().unwrap_or_else(|| "prudp:/".to_string());
+        // A dual-stack listener reports IPv4 peers as ::ffff:a.b.c.d; the game only parses a.b.c.d.
+        // An IPv6 peer (reaching the server over IPv6, e.g. behind CGNAT) keeps the IPv4 address its
+        // game gave: the game cannot read an IPv6 one, and Pia's NAT check and ReplaceURL correct it.
+        // shortcut: visitors then get that (often LAN) address; IPv6 visits need a relay or address mapping.
+        let ip = match addr.ip().to_canonical() {
+            std::net::IpAddr::V4(v4) => v4.to_string(),
+            std::net::IpAddr::V6(_) => url_param(&public, "address").unwrap_or("0.0.0.0").to_string(),
+        };
+        let mut urls: Vec<String> = given.iter().skip(1).map(|u| with_station_ids(u, pid, cid)).collect();
+        for (k, v) in [("address", ip.clone()), ("port", addr.port().to_string()), ("PID", pid.to_string()), ("RVCID", cid.to_string()), ("type", "11".into()), ("Pa", ip)] {
+            public = set_url_param(&public, k, &v);
+        }
+        urls.push(public.clone());
+        self.stations.lock().unwrap().insert(pid, Station { cid, urls });
+        let mut w = Writer::new();
+        w.u32(code::SUCCESS).u32(cid).string(&public);
+        Ok(w.0)
+    }
+
+    /// RequestURLs(cid, pid) -> (found, URLs).
+    fn request_urls(&self, r: &mut Reader) -> Result<Vec<u8>> {
+        let (_cid, pid) = (r.u32()?, r.u64()?);
+        let stations = self.stations.lock().unwrap();
+        let urls = stations.get(&pid).map(|s| s.urls.clone());
+        let mut w = Writer::new();
+        w.bool(urls.is_some()).list(&urls.unwrap_or_default(), |w, u| {
+            w.string(u);
+        });
+        Ok(w.0)
+    }
+
+    /// RequestConnectionData(cid, pid) -> (found, ConnectionData { url, connection id }).
+    fn request_connection_data(&self, r: &mut Reader) -> Result<Vec<u8>> {
+        let (_cid, pid) = (r.u32()?, r.u64()?);
+        let stations = self.stations.lock().unwrap();
+        let data: Vec<(String, u32)> = stations.get(&pid).map(|s| s.urls.iter().map(|u| (u.clone(), s.cid)).collect()).unwrap_or_default();
+        let mut w = Writer::new();
+        w.bool(stations.contains_key(&pid)).list(&data, |w, (url, cid)| {
+            w.structure(1, |w| {
+                w.string(url).u32(*cid);
+            });
+        });
+        Ok(w.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kerberos::SESSION_KEY_LEN;
+
+    const KEY: &[u8] = b"0123456789abcdef";
+
+    fn internal(pid: u64, expires: u64) -> (Vec<u8>, [u8; SESSION_KEY_LEN]) {
+        let session_key = [7u8; SESSION_KEY_LEN];
+        (InternalTicket { expires, user_pid: pid, session_key }.seal(KEY), session_key)
+    }
+
+    fn player(pid: u64) -> Connection {
+        let mut c = Connection::server(Arc::new(crate::prudp::Signer::new(b"k")), std::time::Instant::now());
+        c.user_pid = pid;
+        c
+    }
+
+    fn rmc(s: &SecureServer, addr: SocketAddr, conn: &Connection, protocol: u16, method: u32, params: Vec<u8>) -> std::result::Result<Vec<u8>, u32> {
+        let req = Request { protocol, call_id: 1, method, params }.encode();
+        match Response::decode(&s.handle(addr, conn, &req).unwrap()).unwrap() {
+            Response::Success { body, .. } => Ok(body),
+            Response::Error { code, .. } => Err(code),
+        }
+    }
+
+    #[test]
+    fn matchmaking_over_rmc() {
+        use crate::matchmaking::{code as mm, method as m, tests::session};
+        use crate::notification::kind;
+        let s = SecureServer::new(KEY.to_vec());
+        let mut pushes = s.take_pushes().unwrap();
+        assert!(s.take_pushes().is_none());
+        // Every queued notification as (to, kind, param1, param2).
+        let mut drain = || {
+            std::iter::from_fn(|| pushes.try_recv().ok())
+                .map(|(to, msg)| {
+                    let req = Request::decode(&msg).unwrap();
+                    assert_eq!((req.protocol, req.method), (notification::PROTOCOL, notification::PROCESS_NOTIFICATION_EVENT));
+                    let e = NotificationEvent::read(&mut Reader::new(&req.params)).unwrap();
+                    (to, e.kind, e.param1, e.param2)
+                })
+                .collect::<Vec<_>>()
+        };
+        let (a, b): (SocketAddr, SocketAddr) = ("1.1.1.1:1".parse().unwrap(), "2.2.2.2:2".parse().unwrap());
+        let (p1, p2) = (player(1), player(2));
+        s.event(a, &p1, Event::Connected);
+        s.event(b, &p2, Event::Connected);
+        let mut w = Writer::new();
+        w.list(&["prudp:/address=10.0.0.1;port=1", "prudp:/address=10.0.0.1;port=5000"], |w, u| {
+            w.string(u);
+        });
+        rmc(&s, a, &p1, PROTOCOL, method::REGISTER, w.0).unwrap();
+
+        // Player 1 creates a session.
+        let mut w = Writer::new();
+        session(4, 1, vec![]).write_holder(&mut w);
+        w.string("").u16(1);
+        let body = rmc(&s, a, &p1, protocol::MATCHMAKE_EXTENSION, m::CREATE_MATCHMAKE_SESSION, w.0).unwrap();
+        let mut r = Reader::new(&body);
+        let (gid, key) = (r.u32().unwrap(), r.buffer().unwrap().to_vec());
+        assert_eq!(key.len(), 32);
+
+        // Player 2 auto-matchmakes into it and gets the same session key.
+        let mut w = Writer::new();
+        w.list(&[SearchCriteria { game_mode: "1".into(), ..Default::default() }], |w, c| c.write(w));
+        session(4, 1, vec![]).write_holder(&mut w);
+        w.string("");
+        let body = rmc(&s, b, &p2, protocol::MATCHMAKE_EXTENSION, m::AUTO_MATCHMAKE_WITH_SEARCH_CRITERIA_POSTPONE, w.0).unwrap();
+        let joined = MatchmakeSession::read_holder(&mut Reader::new(&body)).unwrap();
+        assert_eq!((joined.gathering.id, joined.participation_count, joined.session_key), (gid, 2, key));
+        let g = gid as u64;
+        assert_eq!(
+            drain(),
+            [(b, kind::PARTICIPANT_JOINED, g, 1), (a, kind::PARTICIPANT_JOINED, g, 2), (b, kind::PARTICIPANT_JOINED, g, 2)],
+            "creating sends nothing; the joiner hears of the player already there, then everyone of the join"
+        );
+
+        // Player 2 asks how to reach the host.
+        let mut w = Writer::new();
+        w.u32(gid);
+        let body = rmc(&s, b, &p2, protocol::MATCHMAKING, m::GET_SESSION_URLS, w.0.clone()).unwrap();
+        let urls = Reader::new(&body).list(|r| r.string()).unwrap();
+        assert_eq!(urls[0], "prudp:/address=10.0.0.1;port=5000;PID=1;RVCID=1", "the host's local URL, with its ids");
+        assert_eq!(rmc(&s, b, &p2, protocol::MATCHMAKE_EXTENSION, m::CLOSE_PARTICIPATION, w.0.clone()), Err(mm::PERMISSION_DENIED));
+
+        // Host disconnects: player 2 takes over and can close the session.
+        s.event(a, &p1, Event::Closed);
+        assert_eq!(drain(), [
+            (b, kind::PARTICIPANT_DISCONNECTED, g, 1),
+            (b, kind::OWNERSHIP_CHANGED, g, 2),
+            (b, kind::HOST_CHANGED, g, 0),
+        ]);
+        rmc(&s, b, &p2, protocol::MATCHMAKE_EXTENSION, m::CLOSE_PARTICIPATION, w.0.clone()).unwrap();
+
+        // Last player leaves: the session is gone.
+        let mut gid_msg = Writer(w.0.clone());
+        gid_msg.string("");
+        let body = rmc(&s, b, &p2, protocol::MATCHMAKING_EXT, m::END_PARTICIPATION, gid_msg.0.clone()).unwrap();
+        assert!(Reader::new(&body).bool().unwrap());
+        assert_eq!(drain(), [], "nobody left to tell");
+        let gone = rmc(&s, b, &p2, protocol::MATCHMAKE_EXTENSION, m::JOIN_MATCHMAKE_SESSION, gid_msg.0);
+        assert_eq!(gone, Err(mm::SESSION_VOID));
+
+        assert_eq!(rmc(&s, b, &p2, 999, 1, vec![]), Err(code::NOT_IMPLEMENTED));
+        assert_eq!(rmc(&s, b, &p2, protocol::MATCHMAKE_EXTENSION, m::CREATE_MATCHMAKE_SESSION, vec![1, 2]), Err(code::INVALID_ARGUMENT));
+    }
+
+    #[test]
+    fn dodo_code_search_over_rmc() {
+        use crate::matchmaking::{method as m, tests::session};
+        let s = SecureServer::new(KEY.to_vec());
+        let (a, b): (SocketAddr, SocketAddr) = ("1.1.1.1:1".parse().unwrap(), "2.2.2.2:2".parse().unwrap());
+        let (p1, p2) = (player(1), player(2));
+        s.event(a, &p1, Event::Connected);
+        s.event(b, &p2, Event::Connected);
+
+        // 1 opens the gates with Dodo code 86QF1.
+        let mut w = Writer::new();
+        CreateParam { session: session(8, 2, vec![]), ..Default::default() }.write(&mut w);
+        let body = rmc(&s, a, &p1, protocol::MATCHMAKE_EXTENSION, m::CREATE_MATCHMAKE_SESSION_WITH_PARAM, w.0).unwrap();
+        let gid = MatchmakeSession::read(&mut Reader::new(&body)).unwrap().gathering.id;
+        let mut w = Writer::new();
+        UpdateParam { gid, modification_flags: 0x4002, open_participation: true, codeword: "86QF1".into(), ..Default::default() }.write(&mut w);
+        rmc(&s, a, &p1, protocol::MATCHMAKE_EXTENSION, m::UPDATE_MATCHMAKE_SESSION_PART, w.0).unwrap();
+
+        // 2 searches the code: a plain list (no holders) with that session; a wrong code finds nothing.
+        let search = |code: &str| {
+            let mut w = Writer::new();
+            SearchCriteria { codeword: code.into(), ..Default::default() }.write(&mut w);
+            let body = rmc(&s, b, &p2, protocol::MATCHMAKE_EXTENSION, m::BROWSE_MATCHMAKE_SESSION_NO_HOLDER_NO_RESULT_RANGE, w.0).unwrap();
+            Reader::new(&body).list(MatchmakeSession::read).unwrap().into_iter().map(|x| x.gathering.id).collect::<Vec<_>>()
+        };
+        assert_eq!(search("86QF1"), [gid]);
+        assert!(search("XXXXX").is_empty());
+
+        // The host rewrites the application buffer (ACNH does when a visitor joins); others may not.
+        let update = |addr, p: &Connection| {
+            let mut w = Writer::new();
+            w.u32(gid).buffer(&[7u8; 272]);
+            rmc(&s, addr, p, protocol::MATCHMAKE_EXTENSION, m::UPDATE_APPLICATION_BUFFER, w.0)
+        };
+        assert_eq!(update(b, &p2), Err(crate::matchmaking::code::PERMISSION_DENIED));
+        update(a, &p1).unwrap();
+        let mut w = Writer::new();
+        SearchCriteria { codeword: "86QF1".into(), ..Default::default() }.write(&mut w);
+        let body = rmc(&s, b, &p2, protocol::MATCHMAKE_EXTENSION, m::BROWSE_MATCHMAKE_SESSION_NO_HOLDER_NO_RESULT_RANGE, w.0).unwrap();
+        assert_eq!(Reader::new(&body).list(MatchmakeSession::read).unwrap()[0].application_buffer, vec![7u8; 272]);
+
+        // "Search for a friend": the friend named by console id, as ACNH sends it (capture of the
+        // parameters: the id list, result option 1, block list param with option 3).
+        s.set_alias(0xf71d_55d3_bee3_35ee, 1);
+        let find = |id: u64| {
+            let mut w = Writer::new();
+            w.structure(0, |w| {
+                w.list(&[id], |w, i| {
+                    w.u64(*i);
+                });
+                w.u32(1);
+                w.structure(0, |w| {
+                    w.u32(3);
+                });
+            });
+            let body = rmc(&s, b, &p2, protocol::MATCHMAKE_EXTENSION, m::FIND_MATCHMAKE_SESSION_BY_PARTICIPANT, w.0).unwrap();
+            Reader::new(&body)
+                .list(|r| r.structure(|r, _| Ok((r.u64()?, MatchmakeSession::read(r)?))))
+                .unwrap()
+                .into_iter()
+                .map(|(id, s)| (id, s.gathering.id, s.gathering.owner_pid))
+                .collect::<Vec<_>>()
+        };
+        // Asked by console id, the session's owner (player 1) is named by that id too.
+        assert_eq!(find(0xf71d_55d3_bee3_35ee), [(0xf71d_55d3_bee3_35ee, gid, 0xf71d_55d3_bee3_35ee)]);
+        assert_eq!(find(1), [(1, gid, 1)], "a plain pid works too");
+        assert!(find(0x1234).is_empty());
+    }
+
+    #[test]
+    fn with_param_methods_over_rmc() {
+        use crate::matchmaking::{AutoParam, CreateParam, JoinParam, code as mm, method as m, tests::session};
+        use crate::notification::kind;
+        let s = SecureServer::new(KEY.to_vec());
+        let mut pushes = s.take_pushes().unwrap();
+        let (a, b, c): (SocketAddr, SocketAddr, SocketAddr) = ("1.1.1.1:1".parse().unwrap(), "2.2.2.2:2".parse().unwrap(), "3.3.3.3:3".parse().unwrap());
+        let (p1, p2, p3) = (player(1), player(2), player(3));
+        for (addr, p) in [(a, &p1), (b, &p2), (c, &p3)] {
+            s.event(addr, p, Event::Connected);
+        }
+        let call = |addr, p: &Connection, method, write: &dyn Fn(&mut Writer)| {
+            let mut w = Writer::new();
+            write(&mut w);
+            rmc(&s, addr, p, protocol::MATCHMAKE_EXTENSION, method, w.0).map(|body| MatchmakeSession::read(&mut Reader::new(&body)).unwrap())
+        };
+
+        // Player 1 creates a password-protected room.
+        let mut room = session(4, 1, vec![]);
+        room.user_password_enabled = true;
+        room.user_password = "1234".into();
+        let created = call(a, &p1, m::CREATE_MATCHMAKE_SESSION_WITH_PARAM, &|w| CreateParam { session: room.clone(), ..Default::default() }.write(w)).unwrap();
+        let gid = created.gathering.id;
+        assert_eq!((created.gathering.owner_pid, created.participation_count, created.session_key.len()), (1, 1, 32));
+
+        // Player 2 needs the right password.
+        let join = |pw: &str| JoinParam { gid, user_password: pw.into(), join_message: "hello".into(), ..Default::default() };
+        assert_eq!(call(b, &p2, m::JOIN_MATCHMAKE_SESSION_WITH_PARAM, &|w| join("0000").write(w)), Err(mm::PASSWORD_MISMATCH));
+        let joined = call(b, &p2, m::JOIN_MATCHMAKE_SESSION_WITH_PARAM, &|w| join("1234").write(w)).unwrap();
+        assert_eq!((joined.gathering.id, joined.participation_count), (gid, 2));
+        let told: Vec<_> = std::iter::from_fn(|| pushes.try_recv().ok())
+            .map(|(to, msg)| (to, NotificationEvent::read(&mut Reader::new(&Request::decode(&msg).unwrap().params)).unwrap().kind))
+            .collect();
+        assert_eq!(
+            told,
+            [(a, kind::PARTICIPANT_JOINED), (b, kind::PARTICIPANT_JOINED), (a, kind::PARTICIPANT_JOINED), (b, kind::PARTICIPANT_JOINED)],
+            "the creator told of its own join; the joiner of the creator; both of the join"
+        );
+
+        // Player 3 auto-matchmakes targeting that room: passwords block auto-join, so a new room.
+        let auto = AutoParam {
+            session: session(4, 1, vec![]),
+            criteria: vec![SearchCriteria { game_mode: "1".into(), ..Default::default() }],
+            target_gids: vec![gid],
+            ..Default::default()
+        };
+        let got = call(c, &p3, m::AUTO_MATCHMAKE_WITH_PARAM_POSTPONE, &|w| auto.write(w)).unwrap();
+        assert_ne!(got.gathering.id, gid);
+        assert_eq!(got.gathering.owner_pid, 3);
+        assert!(pushes.try_recv().is_err(), "creating notifies nobody");
+    }
+
+    #[test]
+    fn party_and_browse_over_rmc() {
+        use crate::matchmaking::{CreateParam, JoinParam, method as m, tests::session};
+        let s = SecureServer::new(KEY.to_vec());
+        let mut pushes = s.take_pushes().unwrap();
+        let (a, b): (SocketAddr, SocketAddr) = ("1.1.1.1:1".parse().unwrap(), "2.2.2.2:2".parse().unwrap());
+        let (p1, p2) = (player(1), player(2));
+        s.event(a, &p1, Event::Connected);
+        s.event(b, &p2, Event::Connected);
+        let call = |addr, p: &Connection, method, write: &dyn Fn(&mut Writer)| {
+            let mut w = Writer::new();
+            write(&mut w);
+            rmc(&s, addr, p, protocol::MATCHMAKE_EXTENSION, method, w.0).unwrap()
+        };
+        let read = |body: Vec<u8>| MatchmakeSession::read(&mut Reader::new(&body)).unwrap();
+
+        // 1 and 2 form a party, then 1 creates a race and brings 2 along.
+        let party = read(call(a, &p1, m::CREATE_MATCHMAKE_SESSION_WITH_PARAM, &|w| CreateParam { session: session(2, 9, vec![]), ..Default::default() }.write(w))).gathering.id;
+        call(b, &p2, m::JOIN_MATCHMAKE_SESSION_WITH_PARAM, &|w| JoinParam { gid: party, ..Default::default() }.write(w));
+        while pushes.try_recv().is_ok() {}
+        let race = read(call(a, &p1, m::CREATE_MATCHMAKE_SESSION_WITH_PARAM, &|w| {
+            CreateParam { session: session(8, 1, vec![]), additional_participants: vec![2], gid_for_participation_check: party, ..Default::default() }.write(w)
+        }));
+        assert_eq!(race.participation_count, 2, "party member joined with the leader");
+        let told: Vec<_> = std::iter::from_fn(|| pushes.try_recv().ok()).map(|(to, _)| to).collect();
+        assert_eq!(told, [a, b, a, b], "the leader's own join, 2 told of the leader, then 2's join to both");
+
+        // Browsing finds the race but not the party (other game mode).
+        let mut w = Writer::new();
+        SearchCriteria { game_mode: "1".into(), ..Default::default() }.write(&mut w);
+        w.structure(0, |w| {
+            w.u32(0).u32(10);
+        });
+        let body = rmc(&s, b, &p2, protocol::MATCHMAKE_EXTENSION, m::BROWSE_MATCHMAKE_SESSION, w.0).unwrap();
+        let found = Reader::new(&body).list(MatchmakeSession::read_holder).unwrap();
+        assert_eq!(found.iter().map(|s| s.gathering.id).collect::<Vec<_>>(), [race.gathering.id]);
+    }
+
+    #[test]
+    fn station_url_params() {
+        // ReplaceURL's old URL as ACNH sends it: the local one with PID and RVCID, reordered.
+        let local = "prudp:/address=192.168.4.165;port=2;Pl=3;Tpt=2;natf=0;natm=0;pmp=0;sid=30;upnp=0";
+        let old = "prudp:/address=192.168.4.165;port=2;PID=7;Pl=3;RVCID=1671;Tpt=2;natf=0;natm=0;pmp=0;sid=30;upnp=0";
+        assert!(same_station(local, old));
+        assert_eq!(with_station_ids(local, 7, 1671), old);
+        assert!(!same_station(local, "prudp:/address=192.168.4.165;port=1;Pl=3"));
+        let u = "prudp:/address=1.2.3.4;port=5;natf=0;natm=0;PID=7";
+        assert_eq!(url_param(u, "pid"), Some("7"));
+        assert_eq!(url_param(u, "missing"), None);
+        assert_eq!(set_url_param(u, "natm", "2"), "prudp:/address=1.2.3.4;port=5;natf=0;natm=2;PID=7");
+        assert_eq!(set_url_param("prudp:/address=x", "sid", "15"), "prudp:/address=x;sid=15");
+    }
+
+    #[test]
+    fn register_keeps_ipv4_for_ipv6_and_unwraps_mapped_peers() {
+        let s = SecureServer::new(KEY.to_vec());
+        for (peer, want) in [("[::ffff:1.2.3.4]:9", "address=1.2.3.4;"), ("[2001:db8::1]:9", "address=10.0.0.1;")] {
+            let addr: SocketAddr = peer.parse().unwrap();
+            let p = player(1);
+            s.event(addr, &p, Event::Connected);
+            let mut w = Writer::new();
+            w.list(&["prudp:/address=10.0.0.1;port=1;PID=1", "prudp:/address=10.0.0.1;port=2;PID=1"], |w, u| {
+                w.string(u);
+            });
+            let body = rmc(&s, addr, &p, PROTOCOL, method::REGISTER, w.0).unwrap();
+            let mut r = Reader::new(&body);
+            r.u32().unwrap();
+            r.u32().unwrap();
+            let public = r.string().unwrap();
+            assert!(public.contains(want) && !public.contains("::"), "{public}");
+        }
+    }
+
+    #[test]
+    fn nat_traversal_over_rmc() {
+        let s = SecureServer::new(KEY.to_vec());
+        let mut pushes = s.take_pushes().unwrap();
+        let (a, b): (SocketAddr, SocketAddr) = ("1.1.1.1:1".parse().unwrap(), "2.2.2.2:2".parse().unwrap());
+        let (p1, p2) = (player(1), player(2));
+        for (addr, p) in [(a, &p1), (b, &p2)] {
+            s.event(addr, p, Event::Connected);
+            let mut w = Writer::new();
+            let local = |port| format!("prudp:/address=10.0.0.{};port={port};PID={}", p.user_pid, p.user_pid);
+            w.list(&[local(1), local(5000)], |w, u| {
+                w.string(u);
+            });
+            rmc(&s, addr, p, PROTOCOL, method::REGISTER, w.0).unwrap();
+        }
+
+        // Player 1 reports its NAT type: its public URL now carries it.
+        let mut w = Writer::new();
+        w.u32(1).u32(2).u32(30);
+        rmc(&s, a, &p1, nat::PROTOCOL, nat::REPORT_NAT_PROPERTIES, w.0).unwrap();
+        let mut w = Writer::new();
+        w.u32(0).u64(1);
+        let body = rmc(&s, b, &p2, PROTOCOL, method::REQUEST_URLS, w.0).unwrap();
+        let mut r = Reader::new(&body);
+        r.bool().unwrap();
+        let urls = r.list(|r| r.string()).unwrap();
+        assert!(urls[1].contains("natm=1") && urls[1].contains("natf=2"), "{}", urls[1]);
+        // Public URL: the local one with the observed address, then PID, RVCID, type and Pa.
+        assert!(urls[1].starts_with("prudp:/address=1.1.1.1;port=1;PID=1;RVCID="), "{}", urls[1]);
+        assert!(urls[1].contains(";type=11;Pa=1.1.1.1"), "{}", urls[1]);
+
+        // Player 2 asks player 1 (named by its URL) to probe it.
+        let mut w = Writer::new();
+        w.list(&["prudp:/address=10.0.0.1;port=5000;PID=1"], |w, u| {
+            w.string(u);
+        });
+        w.string("prudp:/address=2.2.2.2;port=2");
+        rmc(&s, b, &p2, nat::PROTOCOL, nat::REQUEST_PROBE_INITIATION_EXT, w.0).unwrap();
+        let (to, msg) = pushes.try_recv().unwrap();
+        let req = Request::decode(&msg).unwrap();
+        assert_eq!((to, req.protocol, req.method), (a, nat::PROTOCOL, nat::INITIATE_PROBE));
+        assert_eq!(Reader::new(&req.params).string().unwrap(), "prudp:/address=2.2.2.2;port=2;probeinit=1");
+
+        let body = rmc(&s, b, &p2, nat::PROTOCOL, nat::GET_RELAY_SIGNATURE_KEY, vec![]).unwrap();
+        assert_eq!(Reader::new(&body).i32().unwrap(), 0, "relay not offered");
+    }
+
+    #[test]
+    fn presence_follows_the_newest_connection() {
+        let s = SecureServer::new(KEY.to_vec());
+        let mut conn = Connection::server(Arc::new(crate::prudp::Signer::new(b"k")), std::time::Instant::now());
+        conn.user_pid = 42;
+        let (a, b): (SocketAddr, SocketAddr) = ("1.1.1.1:1".parse().unwrap(), "2.2.2.2:2".parse().unwrap());
+        s.stations.lock().unwrap().insert(42, Station { cid: 1, urls: vec![] });
+
+        assert_eq!(s.event(a, &conn, Event::Connected), Some((42, true)));
+        assert_eq!(s.event(b, &conn, Event::Connected), None, "reconnect: already online");
+        assert_eq!(s.event(a, &conn, Event::Closed), None, "old connection closing must not log out");
+        assert!(s.stations.lock().unwrap().contains_key(&42));
+        assert_eq!(s.event(b, &conn, Event::Closed), Some((42, false)));
+        assert!(!s.stations.lock().unwrap().contains_key(&42), "station removed on logout");
+    }
+
+    #[test]
+    fn ticket_check() {
+        let (ticket, sk) = internal(42, 100);
+        let a = check_ticket(KEY, &ticket_payload(&ticket, &sk, 42, 1, 0x1234), 50).unwrap();
+        assert_eq!((a.user_pid, a.session_key.as_slice()), (42, &sk[..]));
+        assert_eq!(a.reply, [4, 0, 0, 0, 0x35, 0x12, 0, 0]);
+
+        assert!(check_ticket(KEY, &ticket_payload(&ticket, &sk, 43, 1, 0), 50).is_none(), "pid must match ticket");
+        assert!(check_ticket(KEY, &ticket_payload(&ticket, &sk, 42, 1, 0), 101).is_none(), "expired");
+        assert!(check_ticket(KEY, &ticket_payload(&ticket, &[1; 32], 42, 1, 0), 50).is_none(), "wrong session key");
+        assert!(check_ticket(b"another-key-0000", &ticket_payload(&ticket, &sk, 42, 1, 0), 50).is_none());
+        assert!(check_ticket(KEY, b"junk", 50).is_none());
+    }
+}

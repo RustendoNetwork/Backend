@@ -1,0 +1,1218 @@
+//! Account service, public build: accounts, friends, the BaaS endpoints the console account
+//! system calls, the JWK Set for id_token checks, `/internal/*` for game servers, and the app API
+//! (OAuth sign-in, game tokens, friends, presence, cloud saves, BCAT).
+//!
+//! The full Rustendo network fronts this service with its own website. This build needs none: it
+//! serves a small sign-in page itself (`/`, `/oauth/authorize`) and keeps everything in SQLite
+//! (`<data>/rustendo.db`, see `rustendo_common::store`). Website-only API (admin panel, email,
+//! Discord, two-factor, developer apps, site content) answers 501 (`not_in_public_build`).
+//!
+//! Identity flow: sign up on the page to get BaaS credentials (id + password) for a console or
+//! emulator. BaaS login with those returns an RS256 id_token carrying the NEX principal id
+//! (`pid`), which game servers verify with the published JWK Set. PC games and launchers sign in
+//! in the browser instead (OAuth 2.0 authorization code with PKCE S256) and get the same id_token
+//! from `/api/game/id-token`.
+//!
+//! Apps: any `client_id` may sign in, with a loopback redirect only
+//! (`http://127.0.0.1:<port>/…` or `http://localhost:<port>/…`), and gets every scope.
+
+mod bcat;
+
+use crate::{
+    http::{ApiError, ApiResult, bearer, err, serve},
+    keys::{Claims, Keys},
+    store::JsonStore,
+    util::{ct_eq, data_dir, env, env_opt, now, random_token, random_u64, token_key},
+};
+use argon2::{
+    Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
+    password_hash::SaltString,
+};
+use axum::{
+    Form, Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::{any, get, post, put},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+const COOKIE: &str = "rustendo_session";
+const SESSION_TTL: u64 = 30 * 86400;
+/// Wrong passwords allowed per account per window.
+const LOGIN_FAILURES: u32 = 10;
+const LOGIN_WINDOW: u64 = 15 * 60;
+const TOKEN_TTL: u64 = 3 * 3600;
+const CODE_TTL: u64 = 300;
+const ACCESS_TTL: u64 = 3600;
+const REFRESH_TTL: u64 = 30 * 86400;
+const FIRST_PID: u64 = 1_000_000;
+const FRIEND_LIMIT: usize = 300; // the console's own friend list limit
+const PENDING_LIMIT: usize = 100;
+const DEFAULT_JKU: &str = "https://e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com/1.0.0/internal_certificates";
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Account {
+    pid: u64,
+    username: String,
+    password_hash: String,
+    baas_id: String,
+    baas_password: String,
+    created: u64,
+    /// 12 digits, shown as `SW-1234-5678-9012`.
+    friend_code: String,
+    /// Banned accounts cannot play online; locked ones cannot sign in at all. No admin panel sets
+    /// these in the public build: edit the document if you need them.
+    #[serde(default)]
+    banned: bool,
+    #[serde(default)]
+    locked: bool,
+    /// Game-specific bans (e.g. `acnh.dream`), passed to game servers.
+    #[serde(default)]
+    restrictions: BTreeSet<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum SessionKind {
+    #[default]
+    Cookie,
+    Access,
+    Refresh,
+}
+
+/// A page cookie session or an app's OAuth token, in one map so deleting an account ends both.
+#[derive(Serialize, Deserialize)]
+struct Session {
+    pid: u64,
+    exp: u64,
+    kind: SessionKind,
+    /// OAuth client the token was issued to (empty for cookies).
+    #[serde(default)]
+    client_id: String,
+}
+
+/// An OAuth authorization code waiting to be exchanged.
+#[derive(Serialize, Deserialize)]
+struct Code {
+    pid: u64,
+    client_id: String,
+    redirect_uri: String,
+    challenge: String,
+    exp: u64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Data {
+    next_pid: u64,
+    accounts: BTreeMap<u64, Account>,
+    /// Keyed by [`token_key`] (SHA-256 of the token), never the token itself.
+    sessions: HashMap<String, Session>,
+    /// Friendships as (lower pid, higher pid).
+    friends: BTreeSet<(u64, u64)>,
+    /// Pending requests as (from, to).
+    requests: BTreeSet<(u64, u64)>,
+    #[serde(default)]
+    oauth_codes: HashMap<String, Code>,
+    /// Player reports from game servers, oldest first, as they sent them (no review queue here).
+    #[serde(default)]
+    reports: Vec<Value>,
+}
+
+fn pair(a: u64, b: u64) -> (u64, u64) {
+    (a.min(b), a.max(b))
+}
+
+/// `SW-1234-5678-9012` from the stored 12 digits.
+fn format_code(digits: &str) -> String {
+    format!("SW-{}-{}-{}", &digits[..4], &digits[4..8], &digits[8..])
+}
+
+/// Accepts `SW-1234-5678-9012`, `sw 1234 5678 9012`, `123456789012`; returns the 12 digits.
+fn parse_code(input: &str) -> Option<String> {
+    let s = input.trim();
+    let s = s.strip_prefix("SW").or_else(|| s.strip_prefix("sw")).unwrap_or(s);
+    let digits: String = s.chars().filter(|c| !matches!(c, '-' | ' ')).collect();
+    (digits.len() == 12 && digits.bytes().all(|b| b.is_ascii_digit())).then_some(digits)
+}
+
+/// The avatar field apps read; the public build has no icon picker.
+fn no_avatar() -> Value {
+    json!({ "icon": null, "background": null, "frame": null })
+}
+
+impl Data {
+    fn by_name(&self, name: &str) -> Option<&Account> {
+        self.accounts.values().find(|a| a.username.eq_ignore_ascii_case(name.trim()))
+    }
+
+    fn new_friend_code(&self) -> String {
+        loop {
+            let code = format!("{:012}", random_u64() % 1_000_000_000_000);
+            if !self.accounts.values().any(|a| a.friend_code == code) {
+                return code;
+            }
+        }
+    }
+
+    fn friends_of(&self, pid: u64) -> Vec<u64> {
+        self.friends
+            .iter()
+            .filter_map(|&(a, b)| if a == pid { Some(b) } else if b == pid { Some(a) } else { None })
+            .collect()
+    }
+
+    fn make_friends(&mut self, a: u64, b: u64) -> ApiResult<()> {
+        if self.friends_of(a).len() >= FRIEND_LIMIT || self.friends_of(b).len() >= FRIEND_LIMIT {
+            return Err(err(StatusCode::CONFLICT, "friend list is full"));
+        }
+        self.requests.remove(&(a, b));
+        self.requests.remove(&(b, a));
+        self.friends.insert(pair(a, b));
+        Ok(())
+    }
+
+    /// The other account for a friend action: by pid, or by friend code.
+    fn target(&self, me: u64, t: &Target) -> ApiResult<u64> {
+        let other = match t.pid {
+            Some(pid) => self.accounts.contains_key(&pid).then_some(pid).ok_or_else(|| err(StatusCode::NOT_FOUND, "no such user"))?,
+            None => {
+                let code = parse_code(&t.friend_code).ok_or_else(|| err(StatusCode::BAD_REQUEST, "friend codes look like SW-1234-5678-9012"))?;
+                self.accounts.values().find(|a| a.friend_code == code).ok_or_else(|| err(StatusCode::NOT_FOUND, "no user has that friend code"))?.pid
+            }
+        };
+        if other == me {
+            return Err(err(StatusCode::BAD_REQUEST, "that is you"));
+        }
+        Ok(other)
+    }
+
+    /// A friend request, or friends at once when they had asked first. True when now friends.
+    fn add_friend(&mut self, me: u64, other: u64) -> ApiResult<bool> {
+        if self.friends.contains(&pair(me, other)) {
+            return Ok(true);
+        }
+        if self.requests.contains(&(other, me)) {
+            self.make_friends(me, other)?;
+            return Ok(true);
+        }
+        if self.requests.iter().filter(|r| r.0 == me).count() >= PENDING_LIMIT {
+            return Err(err(StatusCode::CONFLICT, "too many pending requests"));
+        }
+        self.requests.insert((me, other));
+        Ok(false)
+    }
+
+    fn remove_friend(&mut self, me: u64, other: u64) {
+        self.friends.remove(&pair(me, other));
+        self.requests.remove(&(me, other));
+        self.requests.remove(&(other, me));
+    }
+}
+
+struct App {
+    db: JsonStore<Data>,
+    keys: Keys,
+    /// pid -> title id a game server saw them playing. In memory: stale after a restart anyway.
+    presence: Mutex<HashMap<u64, String>>,
+    /// pid -> until when they are in an online play session (`POST /api/presence` status 2).
+    online_play: Mutex<HashMap<u64, u64>>,
+    /// pid -> (title id, until when) the player's own game says it is online.
+    online: Mutex<HashMap<u64, (String, u64)>>,
+    internal_key: Option<String>,
+    /// pid -> (window start, failed logins).
+    login_failures: Mutex<HashMap<u64, (u64, u32)>>,
+    jku: String,
+    secure_cookie: bool,
+    /// Cloud saves, the store scsi serves too.
+    saves: PathBuf,
+}
+
+impl App {
+    /// Whether `pid` may try a password now: fewer than 10 wrong ones in 15 minutes.
+    fn login_open(&self, pid: u64) -> bool {
+        let t = now();
+        let mut m = self.login_failures.lock().unwrap();
+        m.retain(|_, (start, _)| t - *start < LOGIN_WINDOW);
+        m.get(&pid).is_none_or(|(_, n)| *n < LOGIN_FAILURES)
+    }
+
+    fn login_failed(&self, pid: u64) {
+        self.login_failures.lock().unwrap().entry(pid).or_insert((now(), 0)).1 += 1;
+    }
+}
+
+type S = State<Arc<App>>;
+type Fields = Form<HashMap<String, String>>;
+
+fn field<'a>(f: &'a HashMap<String, String>, name: &str) -> &'a str {
+    f.get(name).map(String::as_str).unwrap_or("")
+}
+
+pub async fn run() -> anyhow::Result<()> {
+    let app = Arc::new(App {
+        db: JsonStore::open(data_dir().join("accounts.json"))?,
+        keys: Keys::load()?,
+        presence: Mutex::default(),
+        online_play: Mutex::default(),
+        online: Mutex::default(),
+        internal_key: env_opt("RUSTENDO_INTERNAL_KEY"),
+        login_failures: Mutex::default(),
+        jku: env("BAAS_JWKS_URL", DEFAULT_JKU),
+        // Off unless asked for: the page is usually opened over plain http://localhost.
+        secure_cookie: env("ACCOUNT_SECURE_COOKIE", "false") == "true",
+        saves: crate::scsi::saves_dir(),
+    });
+    if app.internal_key.is_none() {
+        tracing::warn!("RUSTENDO_INTERNAL_KEY not set: /internal/* is disabled, so game servers cannot ask about accounts");
+    }
+    let router = router(app)?;
+    // The BaaS hosts need TLS with the redirected-hostname certificate (behind sni-router). The
+    // sign-in page and app API are plain HTTP on loopback by default; game servers reach
+    // `/internal/*` there too.
+    let web = env("ACCOUNT_WEB_LISTEN", "127.0.0.1:8080");
+    tracing::info!("sign in and create accounts at http://{web}/");
+    tokio::try_join!(
+        serve("account", router.clone(), env("ACCOUNT_LISTEN", "[::]:8002"), "ACCOUNT"),
+        serve("website", router, web, "ACCOUNT_WEB"),
+    )?;
+    Ok(())
+}
+
+fn router(app: Arc<App>) -> anyhow::Result<Router> {
+    let internal = Router::new()
+        .route("/accounts/{pid}", get(internal_account))
+        .route("/friends/{pid}", get(internal_friends))
+        .route("/presence/{pid}", put(internal_presence).get(internal_presence_state))
+        .route("/reports", post(internal_report).layer(DefaultBodyLimit::max(8 << 20)))
+        .layer(middleware::from_fn_with_state(app.clone(), internal_guard));
+    Ok(Router::new()
+        // the built-in pages
+        .route("/", get(home))
+        .route("/login", post(page_login))
+        .route("/register", post(page_register))
+        .route("/logout", post(page_logout))
+        .route("/friends", post(page_friends))
+        .route("/oauth/authorize", get(authorize_page).post(authorize_answer))
+        .route("/api/oauth/authorize", get(|req: Request| async move {
+            Redirect::to(&format!("/oauth/authorize?{}", req.uri().query().unwrap_or("")))
+        }))
+        // OAuth for apps
+        .route("/oauth/token", post(token))
+        .route("/oauth/revoke", post(revoke))
+        .route("/api/oauth/token", post(token))
+        .route("/api/oauth/revoke", post(revoke))
+        // app API
+        .route("/api/me", get(userinfo))
+        .route("/api/oauth/userinfo", get(userinfo))
+        .route("/api/game/id-token", get(game_id_token))
+        .route("/api/nex-token", post(nex_token))
+        .route("/api/developers/network-config", get(network_config))
+        .route("/api/online-status", get(online_status))
+        .route("/api/presence", post(set_presence))
+        .route("/api/friends", get(friends).post(friend_add))
+        .route("/api/friends/request", post(friend_add))
+        .route("/api/friends/accept", post(friend_accept))
+        .route("/api/friends/remove", post(friend_remove))
+        .route("/api/friends/decline", post(friend_decline))
+        .route("/api/friends/blocked", get(|| async { Json(json!({ "blocked": [] })) }))
+        .route("/api/recent-players", get(|| async { Json(json!({ "players": [] })) }))
+        .route("/api/status/live", get(|| async { Json(json!({ "games": [] })) }))
+        .route("/api/saves", get(saves_list))
+        .route(
+            "/api/saves/{application_id}",
+            get(save_get).put(save_put).delete(save_delete).layer(DefaultBodyLimit::max(crate::scsi::max_save_bytes()?)),
+        )
+        .merge(bcat::routes())
+        // Everything else under /api/ belongs to the Rustendo website (admin, email, Discord, 2FA,
+        // developer apps, site content): not part of this build.
+        .route("/api/{*rest}", any(not_in_public_build))
+        // console account system
+        .route("/1.0.0/application/token", post(baas_application_token))
+        .route("/1.0.0/login", post(baas_login))
+        .route("/1.0.0/internal_certificates", get(jwks))
+        .route("/.well-known/jwks.json", get(jwks))
+        .nest("/internal", internal)
+        .with_state(app))
+}
+
+async fn not_in_public_build() -> ApiError {
+    err(StatusCode::NOT_IMPLEMENTED, "not_in_public_build")
+}
+
+// ---------- accounts and sessions ----------
+
+fn valid_username(u: &str) -> bool {
+    (3..=16).contains(&u.len()) && u.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+async fn hash_password(password: String) -> anyhow::Result<String> {
+    tokio::task::spawn_blocking(move || {
+        let salt = SaltString::generate(&mut rand_core::OsRng);
+        Argon2::default()
+            .hash_password(password.as_bytes(), &salt)
+            .map(|h| h.to_string())
+            .map_err(|e| anyhow::anyhow!("hash password: {e}"))
+    })
+    .await?
+}
+
+async fn verify_password(password: String, hash: String) -> bool {
+    tokio::task::spawn_blocking(move || {
+        PasswordHash::new(&hash).is_ok_and(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
+    })
+    .await
+    .unwrap_or(false)
+}
+
+async fn create_account(app: &App, username: &str, password: String) -> ApiResult<u64> {
+    let username = username.trim().to_string();
+    if !valid_username(&username) {
+        return Err(err(StatusCode::BAD_REQUEST, "username must be 3-16 letters, digits, _ or -"));
+    }
+    if !(8..=128).contains(&password.len()) {
+        return Err(err(StatusCode::BAD_REQUEST, "password must be 8-128 characters"));
+    }
+    let password_hash = hash_password(password).await?;
+    app.db.write(|d| {
+        if d.by_name(&username).is_some() {
+            return Err(err(StatusCode::CONFLICT, "that username is taken"));
+        }
+        let pid = d.next_pid.max(FIRST_PID);
+        d.next_pid = pid + 1;
+        let friend_code = d.new_friend_code();
+        d.accounts.insert(pid, Account {
+            pid,
+            username,
+            password_hash,
+            baas_id: format!("{:016x}", random_u64()),
+            baas_password: random_token(30),
+            created: now(),
+            friend_code,
+            banned: false,
+            locked: false,
+            restrictions: BTreeSet::new(),
+        });
+        Ok(pid)
+    })?
+}
+
+async fn check_login(app: &App, username: &str, password: String) -> ApiResult<u64> {
+    let found = app.db.read(|d| d.by_name(username).map(|a| (a.pid, a.password_hash.clone(), a.locked)));
+    let wrong = || err(StatusCode::UNAUTHORIZED, "wrong username or password");
+    let Some((pid, hash, locked)) = found else { return Err(wrong()) };
+    if !app.login_open(pid) {
+        return Err(err(StatusCode::TOO_MANY_REQUESTS, "too many wrong passwords for this account, wait 15 minutes"));
+    }
+    if !verify_password(password, hash).await {
+        app.login_failed(pid);
+        return Err(wrong());
+    }
+    if locked {
+        return Err(err(StatusCode::FORBIDDEN, "this account is locked"));
+    }
+    Ok(pid)
+}
+
+fn cookie_token(headers: &HeaderMap) -> Option<&str> {
+    headers.get(header::COOKIE)?.to_str().ok()?.split(';').find_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('='))
+}
+
+fn set_cookie(app: &App, token: &str, max_age: u64) -> (header::HeaderName, String) {
+    let secure = if app.secure_cookie { "; Secure" } else { "" };
+    (header::SET_COOKIE, format!("{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{secure}"))
+}
+
+fn new_cookie_session(app: &App, pid: u64) -> ApiResult<(header::HeaderName, String)> {
+    let token = random_token(32);
+    app.db.write(|d| {
+        let t = now();
+        d.sessions.retain(|_, s| s.exp > t);
+        d.sessions.insert(token_key(&token), Session { pid, exp: t + SESSION_TTL, kind: SessionKind::Cookie, client_id: String::new() });
+    })?;
+    Ok(set_cookie(app, &token, SESSION_TTL))
+}
+
+/// The signed-in account: an app's `Authorization: Bearer` access token, else the page cookie.
+/// Each token works only as its own kind (a cookie value is no bearer token, and back).
+fn signed_in(app: &App, headers: &HeaderMap) -> ApiResult<u64> {
+    let (token, kind) = match bearer(headers) {
+        Some(t) => (Some(t), SessionKind::Access),
+        None => (cookie_token(headers), SessionKind::Cookie),
+    };
+    token
+        .and_then(|t| app.db.read(|d| d.sessions.get(&token_key(t)).filter(|s| s.kind == kind && s.exp > now()).map(|s| s.pid)))
+        .filter(|pid| app.db.read(|d| d.accounts.contains_key(pid)))
+        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "not signed in"))
+}
+
+/// Apps only (Bearer access token): a cookie would let any page the player visits use it.
+fn app_pid(app: &App, headers: &HeaderMap) -> ApiResult<u64> {
+    if bearer(headers).is_none() {
+        return Err(err(StatusCode::UNAUTHORIZED, "app access token required"));
+    }
+    signed_in(app, headers)
+}
+
+// ---------- the built-in pages ----------
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
+}
+
+fn page(title: &str, body: &str) -> Html<String> {
+    Html(format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title} - Rustendo</title><style>
+body{{font:16px/1.5 system-ui,sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem;color:#1a1a1a;background:#fafafa}}
+@media(prefers-color-scheme:dark){{body{{color:#eee;background:#161616}}input{{background:#222;color:#eee;border-color:#555}}}}
+form{{margin:.5rem 0}}input{{font:inherit;padding:.3rem .5rem;border:1px solid #aaa;border-radius:4px}}
+button{{font:inherit;padding:.3rem .8rem;cursor:pointer}}code{{font-size:1.05em;user-select:all}}
+.err{{color:#c62828}}table{{border-collapse:collapse}}td{{padding:.2rem .8rem .2rem 0}}
+</style></head><body><h1>{title}</h1>{body}</body></html>"#
+    ))
+}
+
+/// Sign-in and sign-up forms; `next` is where to go after (an authorize request).
+fn login_forms(error: &str, next: &str) -> String {
+    let error = if error.is_empty() { String::new() } else { format!(r#"<p class="err">{}</p>"#, esc(error)) };
+    let next = esc(next);
+    format!(
+        r#"{error}<h2>Sign in</h2><form method="post" action="/login"><input type="hidden" name="next" value="{next}">
+<input name="username" placeholder="Username" autocomplete="username" required> <input name="password" type="password" placeholder="Password" autocomplete="current-password" required> <button>Sign in</button></form>
+<h2>Create an account</h2><form method="post" action="/register"><input type="hidden" name="next" value="{next}">
+<input name="username" placeholder="Username (3-16)" autocomplete="username" required> <input name="password" type="password" placeholder="Password (8+)" autocomplete="new-password" required> <button>Create</button></form>"#
+    )
+}
+
+async fn home(State(app): S, headers: HeaderMap) -> Html<String> {
+    home_page(&app, &headers, "")
+}
+
+fn home_page(app: &App, headers: &HeaderMap, error: &str) -> Html<String> {
+    let Some(pid) = signed_in(app, headers).ok().filter(|_| bearer(headers).is_none()) else {
+        return page("Rustendo", &login_forms(error, "/"));
+    };
+    let body = app.db.read(|d| {
+        let a = &d.accounts[&pid];
+        let name = |p: &u64| d.accounts.get(p).map_or_else(|| "?".into(), |x| format!("{} ({})", esc(&x.username), format_code(&x.friend_code)));
+        let button = |p: u64, action: &str, label: &str| {
+            format!(r#"<form method="post" action="/friends" style="display:inline"><input type="hidden" name="pid" value="{p}"><button name="action" value="{action}">{label}</button></form>"#)
+        };
+        let rows = |items: Vec<(u64, String)>| if items.is_empty() { "<p>None.</p>".to_string() } else {
+            format!("<table>{}</table>", items.into_iter().map(|(p, buttons)| format!("<tr><td>{}</td><td>{buttons}</td></tr>", name(&p))).collect::<String>())
+        };
+        let friends = rows(d.friends_of(pid).into_iter().map(|p| (p, button(p, "remove", "Remove"))).collect());
+        let incoming = rows(d.requests.iter().filter(|r| r.1 == pid).map(|r| (r.0, button(r.0, "accept", "Accept") + &button(r.0, "remove", "Decline"))).collect());
+        let outgoing = rows(d.requests.iter().filter(|r| r.0 == pid).map(|r| (r.1, button(r.1, "remove", "Cancel"))).collect());
+        let error = if error.is_empty() { String::new() } else { format!(r#"<p class="err">{}</p>"#, esc(error)) };
+        format!(
+            r#"<p>Signed in as <b>{user}</b>. Friend code <code>{code}</code>.</p>
+<form method="post" action="/logout"><button>Sign out</button></form>
+<h2>Console sign-in</h2><p>Enter these in your console or emulator's Rustendo account settings:</p>
+<table><tr><td>BaaS ID</td><td><code>{baas_id}</code></td></tr><tr><td>Password</td><td><code>{baas_password}</code></td></tr></table>
+<h2>Friends</h2>{error}<form method="post" action="/friends"><input name="friend_code" placeholder="SW-1234-5678-9012" required> <button name="action" value="add">Add friend</button></form>
+{friends}<h3>Requests for you</h3>{incoming}<h3>Sent</h3>{outgoing}"#,
+            user = esc(&a.username), code = format_code(&a.friend_code), baas_id = a.baas_id, baas_password = a.baas_password,
+        )
+    });
+    page("Rustendo", &body)
+}
+
+/// Only local paths: never an open redirect to another site.
+fn safe_next(next: &str) -> &str {
+    if next.starts_with('/') && !next.starts_with("//") && !next.contains('\\') { next } else { "/" }
+}
+
+fn signed_in_redirect(cookie: (header::HeaderName, String), next: &str) -> Response {
+    ([cookie], Redirect::to(safe_next(next))).into_response()
+}
+
+async fn page_login(State(app): S, Form(f): Fields) -> Response {
+    let next = field(&f, "next");
+    match check_login(&app, field(&f, "username"), field(&f, "password").to_string()).await.and_then(|pid| new_cookie_session(&app, pid)) {
+        Ok(cookie) => signed_in_redirect(cookie, next),
+        Err(e) => (e.0, page("Rustendo", &login_forms(&e.1, next))).into_response(),
+    }
+}
+
+async fn page_register(State(app): S, Form(f): Fields) -> Response {
+    let next = field(&f, "next");
+    match create_account(&app, field(&f, "username"), field(&f, "password").to_string()).await.and_then(|pid| new_cookie_session(&app, pid)) {
+        Ok(cookie) => signed_in_redirect(cookie, next),
+        Err(e) => (e.0, page("Rustendo", &login_forms(&e.1, next))).into_response(),
+    }
+}
+
+async fn page_logout(State(app): S, headers: HeaderMap) -> ApiResult<Response> {
+    if let Some(t) = cookie_token(&headers) {
+        app.db.write(|d| d.sessions.remove(&token_key(t)))?;
+    }
+    Ok(([set_cookie(&app, "", 0)], Redirect::to("/")).into_response())
+}
+
+/// The home page's friend buttons: `action` add (`friend_code`), accept or remove (`pid`).
+async fn page_friends(State(app): S, headers: HeaderMap, Form(f): Fields) -> Response {
+    let Ok(me) = signed_in(&app, &headers) else { return Redirect::to("/").into_response() };
+    let t = Target { friend_code: field(&f, "friend_code").into(), pid: field(&f, "pid").parse().ok() };
+    let action = field(&f, "action").to_string();
+    let done = app.db.write(|d| {
+        let other = d.target(me, &t)?;
+        match action.as_str() {
+            "add" => d.add_friend(me, other).map(drop),
+            "accept" if d.requests.contains(&(other, me)) => d.make_friends(me, other),
+            "remove" => {
+                d.remove_friend(me, other);
+                Ok(())
+            }
+            _ => Err(err(StatusCode::BAD_REQUEST, "nothing to do")),
+        }
+    });
+    match done {
+        Ok(Ok(())) => Redirect::to("/").into_response(),
+        Ok(Err(e)) => (e.0, home_page(&app, &headers, &e.1)).into_response(),
+        Err(e) => ApiError::from(e).into_response(),
+    }
+}
+
+// ---------- OAuth for apps (authorization code + PKCE S256) ----------
+
+/// Only an app on this computer may receive the code: `http://127.0.0.1:<port>/…` or
+/// `http://localhost:<port>/…`.
+fn loopback_redirect(uri: &str) -> bool {
+    let Some(rest) = uri.strip_prefix("http://127.0.0.1:").or_else(|| uri.strip_prefix("http://localhost:")) else {
+        return false;
+    };
+    let port_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    uri.len() <= 256
+        && (1..=5).contains(&port_len)
+        && rest[port_len..].starts_with('/')
+        && !uri.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '#' | '@' | '\\'))
+}
+
+fn percent_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect()
+}
+
+/// The checked parts of an authorize request; `Err` is the message to show (never redirected to).
+fn authorize_request(q: &HashMap<String, String>) -> Result<(), &'static str> {
+    if field(q, "client_id").is_empty() || field(q, "client_id").len() > 128 {
+        return Err("the app sent no client_id");
+    }
+    if !loopback_redirect(field(q, "redirect_uri")) {
+        return Err("this server only signs in apps on this computer (a http://127.0.0.1 or http://localhost redirect)");
+    }
+    if field(q, "code_challenge_method") != "S256" || field(q, "code_challenge").len() != 43 {
+        return Err("the app must use PKCE with S256");
+    }
+    Ok(())
+}
+
+/// The OAuth parameters carried through the page's forms.
+fn hidden_fields(q: &HashMap<String, String>) -> String {
+    ["client_id", "redirect_uri", "state", "scope", "code_challenge", "code_challenge_method"]
+        .iter()
+        .map(|k| format!(r#"<input type="hidden" name="{k}" value="{}">"#, esc(field(q, k))))
+        .collect()
+}
+
+async fn authorize_page(State(app): S, headers: HeaderMap, req: Request) -> Response {
+    let q: HashMap<String, String> = Query::try_from_uri(req.uri()).map(|Query(q)| q).unwrap_or_default();
+    if let Err(e) = authorize_request(&q) {
+        return (StatusCode::BAD_REQUEST, page("Sign-in request not valid", &format!("<p>{e}</p>"))).into_response();
+    }
+    let client = esc(field(&q, "client_id"));
+    let Some(pid) = signed_in(&app, &headers).ok().filter(|_| bearer(&headers).is_none()) else {
+        let here = format!("/oauth/authorize?{}", req.uri().query().unwrap_or(""));
+        return page(&format!("Sign in to {client}"), &login_forms("", &here)).into_response();
+    };
+    let user = app.db.read(|d| esc(&d.accounts[&pid].username));
+    let body = format!(
+        r#"<p><b>{client}</b> wants to use your Rustendo account <b>{user}</b>: your profile, friends, presence, cloud saves and game sign-in.</p>
+<form method="post" action="/oauth/authorize">{fields}<button name="answer" value="allow">Allow</button> <button name="answer" value="deny">Deny</button></form>"#,
+        fields = hidden_fields(&q),
+    );
+    page("Allow this app?", &body).into_response()
+}
+
+async fn authorize_answer(State(app): S, headers: HeaderMap, Form(f): Fields) -> Response {
+    if let Err(e) = authorize_request(&f) {
+        return (StatusCode::BAD_REQUEST, page("Sign-in request not valid", &format!("<p>{e}</p>"))).into_response();
+    }
+    // Page cookie only (SameSite=Strict, so other sites cannot post this form for the player).
+    let Some(pid) = signed_in(&app, &headers).ok().filter(|_| bearer(&headers).is_none()) else {
+        return Redirect::to("/").into_response();
+    };
+    let redirect_uri = field(&f, "redirect_uri");
+    let sep = if redirect_uri.contains('?') { '&' } else { '?' };
+    let state = percent_encode(field(&f, "state"));
+    if field(&f, "answer") != "allow" {
+        return Redirect::to(&format!("{redirect_uri}{sep}error=access_denied&state={state}")).into_response();
+    }
+    let code = random_token(32);
+    let saved = app.db.write(|d| {
+        let t = now();
+        d.oauth_codes.retain(|_, c| c.exp > t);
+        let c = Code { pid, client_id: field(&f, "client_id").into(), redirect_uri: redirect_uri.into(), challenge: field(&f, "code_challenge").into(), exp: t + CODE_TTL };
+        d.oauth_codes.insert(token_key(&code), c);
+    });
+    match saved {
+        Ok(()) => Redirect::to(&format!("{redirect_uri}{sep}code={code}&state={state}")).into_response(),
+        Err(e) => ApiError::from(e).into_response(),
+    }
+}
+
+fn issue(d: &mut Data, pid: u64, client_id: &str) -> Value {
+    let (access, refresh, t) = (random_token(32), random_token(32), now());
+    d.sessions.retain(|_, s| s.exp > t);
+    d.sessions.insert(token_key(&access), Session { pid, exp: t + ACCESS_TTL, kind: SessionKind::Access, client_id: client_id.into() });
+    d.sessions.insert(token_key(&refresh), Session { pid, exp: t + REFRESH_TTL, kind: SessionKind::Refresh, client_id: client_id.into() });
+    json!({ "access_token": access, "token_type": "Bearer", "expires_in": ACCESS_TTL, "refresh_token": refresh, "scope": "identity friends presence saves game" })
+}
+
+fn grant_error() -> ApiError {
+    err(StatusCode::BAD_REQUEST, "invalid_grant")
+}
+
+/// `grant_type=authorization_code` (code, code_verifier, redirect_uri, client_id) or
+/// `grant_type=refresh_token` (refresh_token, client_id).
+async fn token(State(app): S, Form(f): Fields) -> ApiResult<Json<Value>> {
+    let client_id = field(&f, "client_id").to_string();
+    let suspended = |d: &Data, pid: u64| d.accounts.get(&pid).is_none_or(|a| a.banned || a.locked);
+    match field(&f, "grant_type") {
+        "authorization_code" => {
+            let verifier = field(&f, "code_verifier");
+            if !(43..=128).contains(&verifier.len()) {
+                return Err(grant_error());
+            }
+            let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+            app.db.write(|d| {
+                // Removed before checking: a code is used once, right or wrong.
+                let c = d.oauth_codes.remove(&token_key(field(&f, "code"))).ok_or_else(grant_error)?;
+                if c.exp <= now() || c.client_id != client_id || c.redirect_uri != field(&f, "redirect_uri") || !ct_eq(&c.challenge, &challenge) {
+                    return Err(grant_error());
+                }
+                if suspended(d, c.pid) {
+                    return Err(err(StatusCode::FORBIDDEN, "this account is suspended"));
+                }
+                Ok(Json(issue(d, c.pid, &client_id)))
+            })?
+        }
+        "refresh_token" => app.db.write(|d| {
+            let old = &token_key(field(&f, "refresh_token"));
+            let s = d.sessions.get(old).filter(|s| s.kind == SessionKind::Refresh && s.exp > now() && s.client_id == client_id).ok_or_else(grant_error)?;
+            let pid = s.pid;
+            d.sessions.remove(old); // rotation: each refresh token works once
+            if suspended(d, pid) {
+                return Err(err(StatusCode::FORBIDDEN, "this account is suspended"));
+            }
+            Ok(Json(issue(d, pid, &client_id)))
+        })?,
+        _ => Err(err(StatusCode::BAD_REQUEST, "unsupported_grant_type")),
+    }
+}
+
+/// RFC 7009: ends the app sign-in a refresh (or access) token belongs to. Always 200.
+async fn revoke(State(app): S, Form(f): Fields) -> ApiResult<StatusCode> {
+    let key = token_key(field(&f, "token"));
+    app.db.write(|d| {
+        if let Some(s) = d.sessions.get(&key).filter(|s| s.kind != SessionKind::Cookie) {
+            let (pid, client) = (s.pid, s.client_id.clone());
+            d.sessions.retain(|_, x| !(x.pid == pid && x.client_id == client && x.kind != SessionKind::Cookie));
+        }
+    })?;
+    Ok(StatusCode::OK)
+}
+
+// ---------- app API ----------
+
+async fn userinfo(State(app): S, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let pid = signed_in(&app, &headers)?;
+    app.db.read(|d| {
+        let a = d.accounts.get(&pid).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "not signed in"))?;
+        Ok(Json(json!({
+            "pid": a.pid, "username": a.username, "display_name": a.username, "created": a.created,
+            "friend_code": format_code(&a.friend_code), "npln_account_id": a.baas_id, "avatar": no_avatar(),
+        })))
+    })
+}
+
+/// Who an app's token plays as, with a fresh id_token for game servers.
+struct GameIdentity {
+    pid: u64,
+    baas_id: String,
+    username: String,
+    friend_code: String,
+    id_token: String,
+}
+
+fn game_identity(app: &App, headers: &HeaderMap) -> ApiResult<GameIdentity> {
+    let pid = app_pid(app, headers)?;
+    let client_id = app.db.read(|d| bearer(headers).and_then(|t| d.sessions.get(&token_key(t))).map(|s| s.client_id.clone())).unwrap_or_default();
+    let (baas_id, username, friend_code, banned) = app
+        .db
+        .read(|d| d.accounts.get(&pid).map(|a| (a.baas_id.clone(), a.username.clone(), format_code(&a.friend_code), a.banned || a.locked)))
+        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "not signed in"))?;
+    if banned {
+        return Err(err(StatusCode::FORBIDDEN, "this account is suspended"));
+    }
+    let id_token = app.keys.sign(&Claims::new("id_token", &baas_id, &client_id, TOKEN_TTL, Some(pid)), Some(&app.jku))?;
+    Ok(GameIdentity { pid, baas_id, username, friend_code, id_token })
+}
+
+/// The game's BaaS id_token for the account behind an app's access token (as BaaS login gives a
+/// console), plus the nickname for the app to show.
+async fn game_id_token(State(app): S, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let g = game_identity(&app, &headers)?;
+    Ok(Json(json!({ "id_token": g.id_token, "expires_in": TOKEN_TTL, "nickname": g.username })))
+}
+
+async fn nex_token(State(app): S, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let g = game_identity(&app, &headers)?;
+    Ok(Json(json!({
+        "nex_token": g.id_token, "pid": g.pid, "username": g.username, "friend_code": g.friend_code,
+        "expires_in": TOKEN_TTL, "npln_account_id": g.baas_id,
+    })))
+}
+
+/// Where the game connects: `NPLN_SERVER_HOST` (sni-router's :443), `NPLN_NAT_HOST` (nncs) and
+/// the CA the game trusts there (`NPLN_CA_FILE`, else `<data>/certs/ca.pem`).
+async fn network_config(State(app): S, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    signed_in(&app, &headers)?;
+    let ca_file = env_opt("NPLN_CA_FILE").map_or_else(|| data_dir().join("certs").join("ca.pem"), PathBuf::from);
+    let ca_pem = std::fs::read_to_string(&ca_file).map_err(|e| {
+        tracing::error!("network-config: cannot read {}: {e}", ca_file.display());
+        err(StatusCode::SERVICE_UNAVAILABLE, "online play is not set up on this server")
+    })?;
+    Ok(Json(json!({
+        "server_host": env("NPLN_SERVER_HOST", "127.0.0.1"),
+        "nat_host": env("NPLN_NAT_HOST", "127.0.0.2"),
+        "ca_pem": ca_pem,
+    })))
+}
+
+/// Asked with the game token itself (the id_token): may this account go online now.
+async fn online_status(State(app): S, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let claims = bearer(&headers).and_then(|t| app.keys.verify(t, "id_token")).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "invalid game token"))?;
+    let reason = app.db.read(|d| match claims.pid.and_then(|p| d.accounts.get(&p)) {
+        None => Some("unknown"),
+        Some(a) if a.banned || a.locked => Some("suspended"),
+        Some(_) => None,
+    });
+    Ok(Json(match reason {
+        None => json!({ "allow": true }),
+        Some(r) => json!({ "allow": false, "reason": r }),
+    }))
+}
+
+#[derive(Deserialize)]
+struct PresenceUpdate {
+    /// 0 offline, 1 online, 2 in an online play session.
+    status: u32,
+    /// Title being played (hex).
+    #[serde(default)]
+    app_id: String,
+}
+
+/// `{status, app_id}` from the player's game, every minute: a session it never closes (a crash)
+/// ends 150 s after the last post.
+async fn set_presence(State(app): S, headers: HeaderMap, Json(p): Json<PresenceUpdate>) -> ApiResult<StatusCode> {
+    let pid = signed_in(&app, &headers)?;
+    let title = p.app_id.chars().filter(char::is_ascii_hexdigit).take(16).collect::<String>().to_ascii_uppercase();
+    if p.status >= 1 {
+        let title = if title.len() == 16 { title } else { String::new() };
+        app.online.lock().unwrap().insert(pid, (title, now() + 150));
+    } else {
+        app.online.lock().unwrap().remove(&pid);
+    }
+    let mut m = app.online_play.lock().unwrap();
+    if p.status == 2 {
+        m.insert(pid, now() + 150);
+    } else {
+        m.remove(&pid);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn friends(State(app): S, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let pid = signed_in(&app, &headers)?;
+    let presence = app.presence.lock().unwrap().clone();
+    let t = now();
+    let online_play: std::collections::HashSet<u64> = app.online_play.lock().unwrap().iter().filter(|e| *e.1 > t).map(|e| *e.0).collect();
+    let online: HashMap<u64, String> = app.online.lock().unwrap().iter().filter(|e| e.1 .1 > t).map(|(p, (title, _))| (*p, title.clone())).collect();
+    Ok(Json(app.db.read(|d| {
+        let user = |p: u64| {
+            let (name, code, baas_id) = d.accounts.get(&p).map_or_else(
+                || ("?".into(), String::new(), String::new()),
+                |a| (a.username.clone(), format_code(&a.friend_code), a.baas_id.clone()),
+            );
+            // baas_id: what the friend's console announces in games; ACNH and MKW match friends by it.
+            let playing = presence.get(&p).or_else(|| online.get(&p)).filter(|t| !t.is_empty());
+            let in_play = playing.is_some() && online_play.contains(&p);
+            let status = if in_play { 2 } else if playing.is_some() || online.contains_key(&p) { 1 } else { 0 };
+            json!({ "pid": p, "username": name, "friend_code": code, "baas_id": baas_id, "npln_account_id": baas_id, "avatar": no_avatar(),
+                    "playing": playing, "online_play": in_play,
+                    "presence": { "status": status, "app_id": playing.map(|t| t.to_ascii_lowercase()).unwrap_or_default() } })
+        };
+        let incoming: Vec<_> = d.requests.iter().filter(|r| r.1 == pid).map(|r| user(r.0)).collect();
+        let outgoing: Vec<_> = d.requests.iter().filter(|r| r.0 == pid).map(|r| user(r.1)).collect();
+        json!({
+            "friends": d.friends_of(pid).into_iter().map(user).collect::<Vec<_>>(),
+            "requests": incoming, "sent": outgoing,
+            "incoming": incoming, "outgoing": outgoing,
+        })
+    })))
+}
+
+#[derive(Deserialize)]
+struct Target {
+    /// `SW-1234-5678-9012`; dashes, spaces and the `SW` prefix are optional.
+    #[serde(default)]
+    friend_code: String,
+    /// Or the account's pid.
+    #[serde(default)]
+    pid: Option<u64>,
+}
+
+/// `{friend_code}` or `{pid}` -> `{status, friend, already}`: a request, or friends at once when
+/// they had asked first.
+async fn friend_add(State(app): S, headers: HeaderMap, Json(t): Json<Target>) -> ApiResult<Json<Value>> {
+    let me = signed_in(&app, &headers)?;
+    app.db.write(|d| {
+        let other = d.target(me, &t)?;
+        let already = d.add_friend(me, other)?;
+        let a = &d.accounts[&other];
+        let friend = json!({ "pid": a.pid, "username": a.username, "friend_code": format_code(&a.friend_code), "npln_account_id": a.baas_id });
+        Ok(Json(json!({ "status": if already { "friends" } else { "requested" }, "friend": friend, "already": already })))
+    })?
+}
+
+async fn friend_accept(State(app): S, headers: HeaderMap, Json(t): Json<Target>) -> ApiResult<Json<Value>> {
+    let me = signed_in(&app, &headers)?;
+    app.db.write(|d| {
+        let other = d.target(me, &t)?;
+        if !d.requests.contains(&(other, me)) {
+            return Err(err(StatusCode::NOT_FOUND, "no request from that user"));
+        }
+        d.make_friends(me, other)
+    })??;
+    Ok(Json(json!({ "status": "friends" })))
+}
+
+/// Unfriends, declines an incoming request, or cancels an outgoing one.
+async fn friend_remove(State(app): S, headers: HeaderMap, Json(t): Json<Target>) -> ApiResult<Json<Value>> {
+    let me = signed_in(&app, &headers)?;
+    app.db.write(|d| {
+        let other = d.target(me, &t)?;
+        d.remove_friend(me, other);
+        Ok::<_, ApiError>(())
+    })??;
+    Ok(Json(json!({ "status": "removed" })))
+}
+
+async fn friend_decline(State(app): S, headers: HeaderMap, Json(t): Json<Target>) -> ApiResult<StatusCode> {
+    let me = signed_in(&app, &headers)?;
+    let Some(other) = t.pid else { return Err(err(StatusCode::BAD_REQUEST, "pid required")) };
+    if !app.db.write(|d| d.requests.remove(&(other, me)))? {
+        return Err(err(StatusCode::BAD_REQUEST, "no request from that user"));
+    }
+    Ok(StatusCode::OK)
+}
+
+// ---------- cloud saves (scsi.rs's store, for apps) ----------
+
+async fn saves_list(State(app): S, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    crate::scsi::list_saves(&app.saves, app_pid(&app, &headers)?).await
+}
+
+async fn save_get(State(app): S, headers: HeaderMap, Path(id): Path<String>) -> ApiResult<Vec<u8>> {
+    crate::scsi::get_save(&app.saves, app_pid(&app, &headers)?, &id).await
+}
+
+async fn save_put(State(app): S, headers: HeaderMap, Path(id): Path<String>, body: Bytes) -> ApiResult<StatusCode> {
+    crate::scsi::put_save(&app.saves, app_pid(&app, &headers)?, &id, &headers, body).await
+}
+
+async fn save_delete(State(app): S, headers: HeaderMap, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    crate::scsi::delete_save(&app.saves, app_pid(&app, &headers)?, &id).await
+}
+
+// ---------- BaaS (console account system) ----------
+
+/// Device auth token -> application access token.
+async fn baas_application_token(State(app): S, Form(f): Fields) -> ApiResult<Json<Value>> {
+    let device = app
+        .keys
+        .verify(field(&f, "assertion"), "device_auth_token")
+        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "invalid device token"))?;
+    let token = app.keys.sign(&Claims::new("baas_app", &device.sub, &device.aud, TOKEN_TTL, None), None)?;
+    Ok(Json(json!({ "access_token": token, "token_type": "Bearer", "expires_in": TOKEN_TTL })))
+}
+
+/// BaaS user login (id + password from the page) -> id_token for game servers.
+async fn baas_login(State(app): S, headers: HeaderMap, Form(f): Fields) -> ApiResult<Json<Value>> {
+    let client = bearer(&headers)
+        .and_then(|t| app.keys.verify(t, "baas_app"))
+        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "invalid access token"))?;
+    let (id, password) = (field(&f, "id"), field(&f, "password"));
+    let (pid, baas_id, nickname, banned) = app
+        .db
+        .read(|d| {
+            d.accounts
+                .values()
+                .find(|a| a.baas_id.eq_ignore_ascii_case(id) && ct_eq(&a.baas_password, password))
+                .map(|a| (a.pid, a.baas_id.clone(), a.username.clone(), a.banned || a.locked))
+        })
+        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "invalid credentials"))?;
+    if banned {
+        return Err(err(StatusCode::FORBIDDEN, "this account is suspended"));
+    }
+    let id_token = app.keys.sign(&Claims::new("id_token", &baas_id, &client.aud, TOKEN_TTL, Some(pid)), Some(&app.jku))?;
+    let access = app.keys.sign(&Claims::new("baas_access", &baas_id, &client.aud, TOKEN_TTL, Some(pid)), None)?;
+    Ok(Json(json!({
+        "idToken": id_token, "accessToken": access, "expiresIn": TOKEN_TTL,
+        "user": { "id": baas_id, "nickname": nickname },
+    })))
+}
+
+async fn jwks(State(app): S) -> Json<Value> {
+    Json(app.keys.jwks.clone())
+}
+
+// ---------- internal (game servers) ----------
+
+/// `/internal/*` needs `X-Internal-Key: $RUSTENDO_INTERNAL_KEY`; answers 404 otherwise so the
+/// API does not reveal itself. Keep it off the public internet too.
+async fn internal_guard(State(app): S, req: Request, next: Next) -> Response {
+    let given = req.headers().get("x-internal-key").and_then(|v| v.to_str().ok());
+    match (&app.internal_key, given) {
+        (Some(key), Some(given)) if ct_eq(key, given) => next.run(req).await,
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn internal_account(State(app): S, Path(pid): Path<u64>) -> ApiResult<Json<Value>> {
+    app.db
+        .read(|d| d.accounts.get(&pid).map(|a| Json(json!({
+            "pid": a.pid, "username": a.username, "baas_id": a.baas_id,
+            "banned": a.banned, "locked": a.locked, "restrictions": a.restrictions,
+            // No Discord link in the public build: cloud saves are always on.
+            "cloud_saves": true,
+            "dream_banned": a.restrictions.contains("acnh.dream"),
+        }))))
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "no such account"))
+}
+
+async fn internal_friends(State(app): S, Path(pid): Path<u64>) -> Json<Value> {
+    Json(json!({ "friends": app.db.read(|d| d.friends_of(pid)) }))
+}
+
+#[derive(Deserialize)]
+struct PresenceReq {
+    /// Title being played; null means offline.
+    title_id: Option<String>,
+}
+
+/// `{state}`: 0 offline, 1 playing something, 2 in an online play session (NookLink, acnh-api).
+async fn internal_presence_state(State(app): S, Path(pid): Path<u64>) -> Json<Value> {
+    let t = now();
+    let playing = app.presence.lock().unwrap().contains_key(&pid) || app.online.lock().unwrap().get(&pid).is_some_and(|(title, until)| !title.is_empty() && *until > t);
+    let session = app.online_play.lock().unwrap().get(&pid).is_some_and(|until| *until > t);
+    Json(json!({ "state": if !playing { 0 } else if session { 2 } else { 1 } }))
+}
+
+async fn internal_presence(State(app): S, Path(pid): Path<u64>, Json(p): Json<PresenceReq>) -> StatusCode {
+    let mut m = app.presence.lock().unwrap();
+    match p.title_id {
+        Some(t) => m.insert(pid, t),
+        None => m.remove(&pid),
+    };
+    StatusCode::NO_CONTENT
+}
+
+/// A player report from a game server -> `{id}`. Kept as sent (screenshot included) in the
+/// accounts document; the public build has no review queue.
+async fn internal_report(State(app): S, Json(mut r): Json<Value>) -> ApiResult<Json<Value>> {
+    let id = random_u64() >> 12;
+    r["id"] = json!(id);
+    r["created"] = json!(now());
+    tracing::info!("report {id}: {} {} about {}", r["game"], r["kind"], r["target_pid"]);
+    app.db.write(|d| d.reports.push(r))?;
+    Ok(Json(json!({ "id": id })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    fn test_app() -> (Router, Arc<App>) {
+        let dir = std::env::temp_dir().join(format!("rustendo-public-account-{}", random_u64()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = Arc::new(App {
+            db: JsonStore::open_file(dir.join("accounts.json")).unwrap(),
+            keys: Keys::from_file(&dir.join("k.pem")).unwrap(),
+            presence: Mutex::default(),
+            online_play: Mutex::default(),
+            online: Mutex::default(),
+            internal_key: Some("k3y".into()),
+            login_failures: Mutex::default(),
+            jku: DEFAULT_JKU.into(),
+            secure_cookie: false,
+            saves: dir.join("saves"),
+        });
+        (router(app.clone()).unwrap(), app)
+    }
+
+    async fn call(r: &Router, req: axum::http::Request<Body>) -> (StatusCode, HeaderMap, String) {
+        let res = r.clone().oneshot(req).await.unwrap();
+        let (status, headers) = (res.status(), res.headers().clone());
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        (status, headers, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    fn form(uri: &str, body: &str, cookie: Option<&str>) -> axum::http::Request<Body> {
+        let mut b = axum::http::Request::post(uri).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if let Some(c) = cookie {
+            b = b.header(header::COOKIE, c);
+        }
+        b.body(Body::from(body.to_string())).unwrap()
+    }
+
+    fn cookie_of(h: &HeaderMap) -> String {
+        h[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn browser_sign_in_gives_an_app_the_game_token() {
+        let (r, app) = test_app();
+        // Sign up on the page, carried through to the authorize request.
+        let verifier = "v".repeat(43);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let authorize = format!("/oauth/authorize?client_id=mkwmp&redirect_uri=http%3A%2F%2F127.0.0.1%3A5000%2Fcb&state=s1&code_challenge={challenge}&code_challenge_method=S256");
+        let (status, _, body) = call(&r, axum::http::Request::get(&authorize).body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Create an account"), "signed out: the sign-in forms");
+        let next = percent_encode(&authorize);
+        let (status, h, _) = call(&r, form("/register", &format!("username=alice&password=hunter222&next={next}"), None)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(h[header::LOCATION], authorize.as_str());
+        let cookie = cookie_of(&h);
+
+        // Allow -> code at the loopback redirect.
+        let fields = format!("client_id=mkwmp&redirect_uri=http%3A%2F%2F127.0.0.1%3A5000%2Fcb&state=s1&code_challenge={challenge}&code_challenge_method=S256&answer=allow");
+        let (status, h, _) = call(&r, form("/oauth/authorize", &fields, Some(&cookie))).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let loc = h[header::LOCATION].to_str().unwrap();
+        assert!(loc.starts_with("http://127.0.0.1:5000/cb?code=") && loc.ends_with("&state=s1"), "{loc}");
+        let code = loc.split("code=").nth(1).unwrap().split('&').next().unwrap();
+
+        // Code -> tokens; a wrong verifier or a second use fails.
+        let swap = |v: &str| format!("grant_type=authorization_code&client_id=mkwmp&redirect_uri=http%3A%2F%2F127.0.0.1%3A5000%2Fcb&code={code}&code_verifier={v}");
+        let (status, _, body) = call(&r, form("/oauth/token", &swap(&verifier), None)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let tokens: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(call(&r, form("/oauth/token", &swap(&verifier), None)).await.0, StatusCode::BAD_REQUEST, "codes work once");
+
+        // Access token -> id_token the game servers accept.
+        let access = tokens["access_token"].as_str().unwrap();
+        let get = |uri: &str| axum::http::Request::get(uri).header(header::AUTHORIZATION, format!("Bearer {access}")).body(Body::empty()).unwrap();
+        let (status, _, body) = call(&r, get("/api/game/id-token")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let id_token = serde_json::from_str::<Value>(&body).unwrap()["id_token"].as_str().unwrap().to_string();
+        let claims = app.keys.verify(&id_token, "id_token").unwrap();
+        assert_eq!(claims.pid, Some(FIRST_PID));
+        assert_eq!(claims.aud, "mkwmp");
+
+        // A cookie is no app token; website-only API is stubbed.
+        let by_cookie = axum::http::Request::get("/api/game/id-token").header(header::COOKIE, &cookie).body(Body::empty()).unwrap();
+        assert_eq!(call(&r, by_cookie).await.0, StatusCode::UNAUTHORIZED);
+        let (status, _, body) = call(&r, get("/api/admin/users")).await;
+        assert_eq!((status, body.contains("not_in_public_build")), (StatusCode::NOT_IMPLEMENTED, true));
+
+        // Refresh rotates.
+        let refresh = tokens["refresh_token"].as_str().unwrap();
+        let again = format!("grant_type=refresh_token&client_id=mkwmp&refresh_token={refresh}");
+        assert_eq!(call(&r, form("/oauth/token", &again, None)).await.0, StatusCode::OK);
+        assert_eq!(call(&r, form("/oauth/token", &again, None)).await.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn authorize_refuses_remote_redirects_and_plain_pkce() {
+        let (r, _) = test_app();
+        let c = "c".repeat(43);
+        for q in [
+            format!("client_id=x&redirect_uri=https%3A%2F%2Fevil.example%2Fcb&code_challenge={c}&code_challenge_method=S256"),
+            format!("client_id=x&redirect_uri=http%3A%2F%2F127.0.0.1%3A1%2Fcb&code_challenge={c}&code_challenge_method=plain"),
+            format!("redirect_uri=http%3A%2F%2F127.0.0.1%3A1%2Fcb&code_challenge={c}&code_challenge_method=S256"),
+        ] {
+            let (status, h, _) = call(&r, axum::http::Request::get(format!("/oauth/authorize?{q}")).body(Body::empty()).unwrap()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{q}");
+            assert!(h.get(header::LOCATION).is_none(), "never redirected to");
+        }
+        assert_eq!(safe_next("//evil.example"), "/");
+        assert_eq!(safe_next("https://evil.example"), "/");
+        assert_eq!(safe_next("/oauth/authorize?x=1"), "/oauth/authorize?x=1");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn console_login_friends_and_internal_api() {
+        let (r, app) = test_app();
+        let a = create_account(&app, "alice", "hunter222".into()).await.ok().unwrap();
+        let b = create_account(&app, "bob", "hunter222".into()).await.ok().unwrap();
+        assert!(create_account(&app, "ALICE", "hunter222".into()).await.is_err(), "names are case-blind");
+        let (code_b, baas_id, baas_pw) = app.db.read(|d| (d.accounts[&b].friend_code.clone(), d.accounts[&a].baas_id.clone(), d.accounts[&a].baas_password.clone()));
+
+        // Friends through the page's buttons.
+        let (_, h, _) = call(&r, form("/login", "username=alice&password=hunter222&next=/", None)).await;
+        let ca = cookie_of(&h);
+        let (_, h, _) = call(&r, form("/login", "username=bob&password=hunter222&next=/", None)).await;
+        let cb = cookie_of(&h);
+        assert_eq!(call(&r, form("/friends", &format!("action=add&friend_code={}", format_code(&code_b)), Some(&ca))).await.0, StatusCode::SEE_OTHER);
+        assert_eq!(call(&r, form("/friends", &format!("action=accept&pid={a}"), Some(&cb))).await.0, StatusCode::SEE_OTHER);
+        let (_, _, page) = call(&r, axum::http::Request::get("/").header(header::COOKIE, &ca).body(Body::empty()).unwrap()).await;
+        assert!(page.contains(&baas_id) && page.contains("bob ("), "console details and the friend");
+
+        // Console: device token -> app token -> BaaS login.
+        let device = app.keys.sign(&Claims::new("device_auth_token", "dev", "app", 60, None), None).unwrap();
+        let (_, _, body) = call(&r, form("/1.0.0/application/token", &format!("assertion={device}"), None)).await;
+        let app_token = serde_json::from_str::<Value>(&body).unwrap()["access_token"].as_str().unwrap().to_string();
+        let login = axum::http::Request::post("/1.0.0/login")
+            .header(header::AUTHORIZATION, format!("Bearer {app_token}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!("id={baas_id}&password={baas_pw}")))
+            .unwrap();
+        let (status, _, body) = call(&r, login).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let id_token = serde_json::from_str::<Value>(&body).unwrap()["idToken"].as_str().unwrap().to_string();
+        assert_eq!(app.keys.verify(&id_token, "id_token").unwrap().pid, Some(a));
+
+        // Game servers: key needed, then friends and account.
+        let internal = |uri: &str, key: &str| axum::http::Request::get(uri).header("x-internal-key", key).body(Body::empty()).unwrap();
+        assert_eq!(call(&r, internal(&format!("/internal/friends/{a}"), "nope")).await.0, StatusCode::NOT_FOUND);
+        let (_, _, body) = call(&r, internal(&format!("/internal/friends/{a}"), "k3y")).await;
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["friends"], json!([b]));
+        let (_, _, body) = call(&r, internal(&format!("/internal/accounts/{a}"), "k3y")).await;
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["cloud_saves"], json!(true));
+        let report = axum::http::Request::post("/internal/reports")
+            .header("x-internal-key", "k3y")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"game":"acnh","kind":"design","target_pid":1}"#))
+            .unwrap();
+        let (status, _, body) = call(&r, report).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(app.db.read(|d| d.reports.len()), 1);
+    }
+}

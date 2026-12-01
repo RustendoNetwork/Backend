@@ -1,0 +1,120 @@
+# Rustendo (public backend)
+
+A free, community-run replacement for the Nintendo Switch online services, written from
+scratch in Rust. This is the self-hosting build: everything needed to run your own Rustendo
+on your own machine or network, with no separate website to set up.
+
+What differs from the Rustendo network's own deployment:
+
+- **No website needed.** The account service serves a small page itself: create an account,
+  sign in, see your console sign-in details, and add or accept friends. Apps (PC game
+  launchers, ACNHRecomp, the Mario Kart World launcher) sign in through the same page
+  (OAuth 2.0 with PKCE).
+- **SQLite storage.** Every service keeps its records in one file, `data/rustendo.db`. Nothing
+  to install. A PostgreSQL `DATABASE_URL` still works if you want one.
+- **Website-only API is stubbed.** Admin panel, email verification and password reset, Discord
+  linking, two-factor sign-in, developer app registration and site content answer
+  `501 {"error":"not_in_public_build"}`.
+- **Any app may sign in**, as long as its redirect is on this computer
+  (`http://127.0.0.1:<port>/…` or `http://localhost:<port>/…`). There is no app registry.
+
+## Quick start
+
+```bash
+cargo build --release
+sh scripts/dev-certs.sh data/certs          # private CA + a certificate for every hostname
+RUSTENDO_INTERNAL_KEY=change-me ./target/release/rustendo all
+```
+
+Then open <http://127.0.0.1:8080/>, create an account, and enter the **BaaS ID** and
+**password** it shows in your console or emulator. Point the Nintendo hostnames at your server
+(DNS override or the emulator's redirect setting) and make the client trust `data/certs/ca.pem`.
+Keep `ca.key` private: it can sign a certificate for any of those names.
+
+For TLS behind the SNI router, set `SNI_LISTEN=0.0.0.0:443` and point each service's
+`*_CERT_FILE` / `*_KEY_FILE` at `data/certs/server.pem` / `server.key`.
+
+## Services
+
+One binary, one subcommand per service. `rustendo all` runs `sni-router`, `nncs`, `dauth`,
+`account` and `scsi`; the game servers run on their own.
+
+| Subcommand   | What it does | Default listen |
+|--------------|--------------|----------------|
+| `sni-router` | Hands each TLS connection on :443 to the service for its hostname | `[::]:443` |
+| `dauth`      | Device / application auth tokens | `[::]:8001` |
+| `account`    | Accounts, the sign-in page, BaaS login, JWK Set, app API, `/internal/*` for game servers, BCAT | BaaS `[::]:8002`, page and API `127.0.0.1:8080` |
+| `scsi`       | Cloud saves, one archive per account per title | `[::]:8003` |
+| `nncs`       | NAT check for peer-to-peer titles | UDP `10025`, `10125` |
+| `nex-auth` / `nex-secure` | NEX auth and secure servers for one title (`NEX_GAME=acnh` for Animal Crossing: New Horizons) | `[::]:60000` / `[::]:60001` |
+| `acnh-api`   | Animal Crossing: New Horizons' own API (crates/acnh); see [docs/acnh.md](docs/acnh.md) | `[::]:8004` |
+| `npln`       | NPLN for Switch 2 games (Mario Kart World); see [docs/mkw.md](docs/mkw.md) | `[::]:8006` |
+
+Tools: `rustendo acnh-extract <romfs> [out]` (game names and pictures from your own dump),
+`acnh-import-designs <folder>`, `acnh-import-dream <folder>`.
+
+## Account service API
+
+The page (cookie session, `SameSite=Strict`): `GET /`, `POST /login`, `/register`, `/logout`,
+`/friends`, and `GET|POST /oauth/authorize`.
+
+Apps (`Authorization: Bearer <access token>`):
+
+| Method | Path | Answer |
+|--------|------|--------|
+| GET  | `/oauth/authorize?client_id&redirect_uri&state&code_challenge&code_challenge_method=S256` | the sign-in and Allow page; redirects with `code` and `state` |
+| POST | `/oauth/token` | form: `grant_type=authorization_code` (code, code_verifier, redirect_uri, client_id) or `refresh_token` (refresh_token, client_id). Access 1 h, refresh 30 days, rotated on use |
+| POST | `/oauth/revoke` | form: `token` |
+| GET  | `/api/me`, `/api/oauth/userinfo` | `{pid, username, friend_code, npln_account_id, …}` |
+| GET  | `/api/game/id-token` | `{id_token, expires_in, nickname}` for game servers |
+| POST | `/api/nex-token` | `{nex_token, pid, username, friend_code, npln_account_id, expires_in}` |
+| GET  | `/api/developers/network-config` | `{server_host, nat_host, ca_pem}` |
+| GET  | `/api/online-status` | with the id_token: `{allow, reason}` |
+| POST | `/api/presence` | `{status, app_id}` every minute while playing |
+| GET/POST | `/api/friends` | list; `{friend_code}` or `{pid}` sends a request |
+| POST | `/api/friends/{accept,remove,decline}` | `{friend_code}` or `{pid}` |
+| GET/PUT/DELETE | `/api/saves`, `/api/saves/{application_id}` | cloud saves (same store as `scsi`) |
+| GET  | `/api/bcat/{title}`, `/api/bcat/{title}/{dir}/{file}` | BCAT delivery cache from `BCAT_DIR` |
+
+`/api/oauth/authorize`, `/api/oauth/token` and `/api/oauth/revoke` are aliases.
+
+## Configuration
+
+All settings are environment variables.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `RUSTENDO_DATA_DIR` | `data` | The SQLite file, cloud saves, game files and the signing key. JSON files from an older setup at the same paths are read in on first start |
+| `DATABASE_URL` | unset (`$DATA/rustendo.db`) | `sqlite:<path>` for another SQLite file, or `postgres://user:password@host/db` |
+| `RUSTENDO_SIGNING_KEY` | `$DATA/signing_key.pem` | RSA key that signs every token; made on first start |
+| `RUSTENDO_INTERNAL_KEY` | unset (internal API off) | Shared secret for `/internal/*`; game servers need the same value |
+| `ACCOUNT_LISTEN` / `ACCOUNT_WEB_LISTEN` | `[::]:8002` / `127.0.0.1:8080` | BaaS listener; page and app API listener |
+| `ACCOUNT_SECURE_COOKIE` | `false` | `true` when the page is served over HTTPS |
+| `DAUTH_LISTEN`, `SCSI_LISTEN`, `NNCS_LISTEN`, `SNI_LISTEN` / `SNI_ROUTES` | see above | Listen addresses and SNI routes (`host=backend,*.domain=backend`) |
+| `{DAUTH,ACCOUNT,SCSI}_CERT_FILE` / `_KEY_FILE` | unset | Turns on TLS for that service (needed behind `sni-router`) |
+| `NEX_ACCOUNT_URL` | `http://127.0.0.1:8080` | Account service for game servers (presence, reports, account checks) |
+| `NPLN_SERVER_HOST` / `NPLN_NAT_HOST` / `NPLN_CA_FILE` | `127.0.0.1` / `127.0.0.2` / `$DATA/certs/ca.pem` | What `/api/developers/network-config` tells launchers |
+| `BCAT_DIR` | `$DATA/bcat` | `<title id>/<YYYY-MM-DD>/directories/<dir>/files/<file>` |
+| `SCSI_MAX_SAVE_BYTES` | 40 MiB | Upload limit per save |
+
+The game servers' settings (`NEX_*`, `ACNH_*`, `NPLN_*`) are in [docs/acnh.md](docs/acnh.md),
+[docs/mkw.md](docs/mkw.md) and at the top of each service's source file.
+
+## Security notes
+
+- This build is made for a home or LAN server. The page listens on loopback by default; to
+  open it to others, put it behind HTTPS and set `ACCOUNT_SECURE_COOKIE=true`.
+- Keep `/internal/*`, `RUSTENDO_INTERNAL_KEY`, the signing key and `ca.key` private.
+- Passwords are hashed with Argon2id; each account allows 10 wrong passwords per 15 minutes.
+  Session and app tokens are stored as SHA-256 hashes.
+- There is no admin panel: to ban or lock an account, set `banned` / `locked` on it in the
+  `accounts.json` document in `rustendo.db` while the service is stopped.
+
+## License
+
+Licensed under the [GNU Affero General Public License v3.0 only](LICENSE.md) (AGPL-3.0-only),
+with one additional term under its section 7(b): works based on Rustendo must credit it. Anything
+built on Rustendo must be released under the AGPL-3.0 with its full source code, including when
+it is only run as a network service. We also ask, as a request and not a license condition, that
+Rustendo is never sold or put behind a paywall; see [LICENSE.md](LICENSE.md). Versions released
+before this change stay under MIT OR Apache-2.0.

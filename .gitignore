@@ -1,0 +1,11 @@
+# Cargo build output, including extra target dirs (CARGO_TARGET_DIR=target-run, ...) used while
+# Windows Defender quarantines target\debug\rustendo.exe.
+/target*/
+/data
+*.pem
+# Test-only RSA key, safe to publish; the NEX tests embed it.
+!crates/nex/src/testdata/*.pem
+.env
+# Raw network captures hold tokens and passwords.
+*.jsonl
+

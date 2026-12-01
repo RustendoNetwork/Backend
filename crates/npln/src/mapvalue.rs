@@ -1,0 +1,113 @@
+//! nn.npln.common.MapValue, the typed values in game session attributes and Gamesync documents. A oneof: 1 int32,
+//! 2 bool, 3 int64, 4 fixed32, 5 fixed64, 6 Timestamp, 7 and 11 string, 8 bytes, 9 list {1 repeated MapValue},
+//! 10 map; a map is repeated {1 key, 2 MapValue}. Field numbers from Reservoir's notes (read, not copied).
+//!
+//! Integers come back as int64 (3) whatever they were written as: the game's getters read type 3 (Reservoir's
+//! finding). fixed32 and fixed64 stay as their bits (Mario Kart World keeps doubles in fixed64), bytes stay bytes.
+
+use super::pb::{decode, Out, Val};
+use std::collections::BTreeMap;
+
+pub type Map = BTreeMap<String, Value>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Int(i64),
+    Bool(bool),
+    Fixed32(u32),
+    Fixed64(u64),
+    Time(u64),
+    Str(String),
+    Bytes(Vec<u8>),
+    List(Vec<Value>),
+    Map(Map),
+    Null,
+}
+
+impl Value {
+    pub fn int(&self) -> Option<i64> {
+        match self {
+            Value::Int(v) => Some(*v),
+            Value::Fixed32(v) => Some(i64::from(*v)),
+            _ => None,
+        }
+    }
+    /// The value as text, for grouping keys (an attribute that is a string or a number).
+    pub fn text(&self) -> String {
+        match self {
+            Value::Str(s) => s.clone(),
+            Value::Int(v) => v.to_string(),
+            Value::Bool(b) => b.to_string(),
+            _ => String::new(),
+        }
+    }
+}
+
+pub fn value(m: &[u8]) -> Value {
+    for (n, v) in decode(m).unwrap_or_default() {
+        return match (n, v) {
+            (1 | 3, Val::Varint(x)) => Value::Int(x as i64),
+            (2, Val::Varint(x)) => Value::Bool(x != 0),
+            (4, Val::I32(x)) => Value::Fixed32(x),
+            (5, Val::I64(x)) => Value::Fixed64(x),
+            (6, Val::Len(b)) => Value::Time(super::pb::uint(b, 1).unwrap_or(0)),
+            (7 | 11, Val::Len(b)) => Value::Str(String::from_utf8_lossy(b).into_owned()),
+            (8, Val::Len(b)) => Value::Bytes(b.to_vec()),
+            (9, Val::Len(b)) => Value::List(super::pb::all(b, 1).into_iter().map(value).collect()),
+            (10, Val::Len(b)) => Value::Map(map(b)),
+            _ => continue,
+        };
+    }
+    Value::Null
+}
+
+/// A map body (repeated {1 key, 2 MapValue}).
+pub fn map(body: &[u8]) -> Map {
+    super::pb::all(body, 1)
+        .into_iter()
+        .map(|e| (super::pb::string(e, 1), super::pb::first(e, 2).map(value).unwrap_or(Value::Null)))
+        .collect()
+}
+
+pub fn encode(v: &Value) -> Out {
+    match v {
+        Value::Int(x) => Out::new().varint(3, *x as u64),
+        Value::Bool(b) => Out::new().varint(2, u64::from(*b)),
+        Value::Fixed32(x) => Out::new().fixed32(4, *x),
+        Value::Fixed64(x) => Out::new().fixed64(5, *x),
+        Value::Time(s) => Out::new().msg(6, &super::pb::seconds(*s)),
+        Value::Str(s) => Out::new().str(7, s),
+        Value::Bytes(b) => Out::new().bytes(8, b),
+        Value::List(items) => {
+            let list = items.iter().fold(Out::new(), |o, x| o.msg(1, &encode(x)));
+            Out::new().msg(9, &list)
+        }
+        Value::Map(m) => Out::new().msg(10, &encode_map(m)),
+        Value::Null => Out::new(),
+    }
+}
+
+pub fn encode_map(m: &Map) -> Out {
+    m.iter().fold(Out::new(), |o, (k, v)| o.msg(1, &Out::new().str(1, k).msg(2, &encode(v))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_a_map() {
+        let mut inner = Map::new();
+        inner.insert("x".into(), Value::Fixed64(0x4097_7000_0000_0000));
+        let mut m = Map::new();
+        m.insert("cp".into(), Value::Bool(true));
+        m.insert("ussid".into(), Value::Int(2));
+        m.insert("rs".into(), Value::Bytes(vec![1, 2]));
+        m.insert("l".into(), Value::List(vec![Value::Int(0), Value::Str("a".into())]));
+        m.insert("in".into(), Value::Map(inner));
+        assert_eq!(map(&encode_map(&m).0), m);
+        // an int32 (1) reads as an Int and goes back as int64 (3)
+        assert_eq!(value(&[0x08, 5]), Value::Int(5));
+        assert_eq!(encode(&Value::Int(5)).0, vec![0x18, 5]);
+    }
+}

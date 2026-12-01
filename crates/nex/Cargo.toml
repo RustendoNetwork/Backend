@@ -1,0 +1,19 @@
+[package]
+name = "rustendo-nex"
+description = "NEX / PRUDP protocol building blocks for Rustendo game servers"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = "0.22"
+getrandom = "0.2"
+hmac = "0.12"
+jsonwebtoken = "9"
+md-5 = "0.10"
+serde = { version = "1", features = ["derive"] }
+sha1 = "0.10"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+serde_json = "1"

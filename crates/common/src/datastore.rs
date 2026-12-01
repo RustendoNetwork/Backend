@@ -1,0 +1,312 @@
+//! Rustendo's NEX DataStore (protocol 115, see `rustendo_nex::datastore`): ACNH's Slumber Islands.
+//! nex-secure keeps the metadata in `<data>/acnh/datastore.json`; files live in
+//! `<data>/acnh/datastore/`. The game uploads and downloads them through acnh-api at URLs signed
+//! with `RUSTENDO_INTERNAL_KEY`, so acnh-api checks a URL without reading this store.
+//!
+//! An upload goes to `<id>.<version>.part`; CompletePostObject / CompleteUpdateObject turn it into
+//! `<id>.bin`. A post is version 0, each update the next version.
+
+use crate::{store::JsonStore, util::now};
+use hmac::{Hmac, Mac};
+use rustendo_nex::{
+    datastore::{Backend, MetaInfo, PostParam, SearchParam, Transfer, error},
+    kerberos::datetime,
+};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use std::path::{Path, PathBuf};
+
+/// Largest file accepted (Slumber Islands are about 1.3 MB).
+pub const MAX_BYTES: u32 = 16 << 20;
+/// Default upload / download base: a Nintendo name, so the runtime sends it to Rustendo and
+/// sni-router hands it to acnh-api.
+const DEFAULT_URL: &str = "https://api.hac.lp1.acbaa.srv.nintendo.net/datastore";
+/// NEX permission 0: anyone may read.
+const PUBLIC: u8 = 0;
+
+#[derive(Default, Serialize, Deserialize)]
+struct Data {
+    next_id: u64,
+    objects: Vec<Object>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Object {
+    id: u64,
+    owner: u64,
+    size: u32,
+    name: String,
+    data_type: u16,
+    meta_binary: Vec<u8>,
+    permission: u8,
+    del_permission: u8,
+    flag: u32,
+    period: u16,
+    tags: Vec<String>,
+    /// Unix seconds.
+    created: u64,
+    updated: u64,
+    /// The version in `<id>.bin`; posted objects start at 0.
+    version: u32,
+    /// Visible to searches and downloads (its first upload completed).
+    done: bool,
+}
+
+impl Object {
+    fn readable_by(&self, pid: u64) -> bool {
+        // shortcut: only the owner reads anything not public; widen once a second player's
+        // PrepareGetObject on a shared Slumber Island is captured (it fails with PERMISSION_DENIED).
+        self.owner == pid || self.permission == PUBLIC
+    }
+
+    fn meta(&self) -> MetaInfo {
+        MetaInfo {
+            data_id: self.id,
+            owner: self.owner,
+            size: self.size,
+            name: self.name.clone(),
+            data_type: self.data_type,
+            meta_binary: self.meta_binary.clone(),
+            permission: self.permission,
+            del_permission: self.del_permission,
+            created: datetime(self.created),
+            updated: datetime(self.updated),
+            period: self.period,
+            flag: self.flag,
+            tags: self.tags.clone(),
+        }
+    }
+}
+
+/// The store as nex-secure last saved it, for acnh-api (another process): empty when unreadable.
+fn saved(acnh: &Path) -> Data {
+    std::fs::read(acnh.join("datastore.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Who owns object `id` (its NEX pid), as last saved.
+pub fn owner_of(acnh: &Path, id: u64) -> Option<u64> {
+    saved(acnh).objects.into_iter().find(|o| o.id == id).map(|o| o.owner)
+}
+
+/// `pid`'s objects (Slumber Islands), as last saved, for the admin tools.
+pub fn objects_of(acnh: &Path, pid: u64) -> Vec<serde_json::Value> {
+    saved(acnh)
+        .objects
+        .into_iter()
+        .filter(|o| o.owner == pid)
+        .map(|o| serde_json::json!({ "id": o.id, "name": o.name, "size": o.size, "created": o.created, "updated": o.updated, "version": o.version, "public": o.permission == PUBLIC, "uploaded": o.done }))
+        .collect()
+}
+
+/// Upload and download URL signature: hex HMAC-SHA256 of `{op}/{id}/{version}`, op "put" or "get".
+pub fn sign(key: &str, op: &str, id: u64, version: u32) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("any key length");
+    mac.update(format!("{op}/{id}/{version}").as_bytes());
+    mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `acnh` is `<data>/acnh`.
+pub fn files_dir(acnh: &Path) -> PathBuf {
+    acnh.join("datastore")
+}
+
+pub fn part_path(acnh: &Path, id: u64, version: u32) -> PathBuf {
+    files_dir(acnh).join(format!("{id}.{version}.part"))
+}
+
+pub fn file_path(acnh: &Path, id: u64) -> PathBuf {
+    files_dir(acnh).join(format!("{id}.bin"))
+}
+
+pub struct Store {
+    db: JsonStore<Data>,
+    acnh: PathBuf,
+    key: String,
+    url: String,
+}
+
+impl Store {
+    /// `acnh` is `<data>/acnh`; `key` signs the URLs (`RUSTENDO_INTERNAL_KEY`, which acnh-api has
+    /// too); `url` is the base they start with.
+    pub fn open(acnh: &Path, key: String, url: Option<String>) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(files_dir(acnh))?;
+        let db = JsonStore::open(acnh.join("datastore.json"))?;
+        Ok(Store { db, acnh: acnh.to_path_buf(), key, url: url.unwrap_or_else(|| DEFAULT_URL.into()) })
+    }
+
+    fn url(&self, op: &str, id: u64, version: u32) -> Transfer {
+        Transfer { url: format!("{}/{id}/{version}/{}", self.url, sign(&self.key, op, id, version)) }
+    }
+
+    /// Makes the upload of `version` the object's file; its size, or None when nothing was uploaded.
+    fn take_part(&self, id: u64, version: u32) -> Option<u32> {
+        let part = part_path(&self.acnh, id, version);
+        let size = std::fs::metadata(&part).ok()?.len() as u32;
+        std::fs::rename(&part, file_path(&self.acnh, id)).ok()?;
+        Some(size)
+    }
+
+    fn save<R>(&self, f: impl FnOnce(&mut Data) -> Result<R, u32>) -> Result<R, u32> {
+        self.db.write(f).unwrap_or_else(|e| {
+            tracing::error!("datastore: cannot save: {e:#}");
+            Err(error::SYSTEM_FILE_ERROR)
+        })
+    }
+}
+
+fn find(d: &mut Data, id: u64) -> Result<&mut Object, u32> {
+    d.objects.iter_mut().find(|o| o.id == id).ok_or(error::NOT_FOUND)
+}
+
+impl Backend for Store {
+    fn prepare_post(&self, pid: u64, p: &PostParam) -> Result<(u64, Transfer), u32> {
+        if p.size > MAX_BYTES {
+            return Err(error::OVER_CAPACITY);
+        }
+        let id = self.save(|d| {
+            d.next_id = d.next_id.max(1);
+            let id = d.next_id;
+            d.next_id += 1;
+            let t = now();
+            d.objects.push(Object {
+                id,
+                owner: pid,
+                size: p.size,
+                name: p.name.clone(),
+                data_type: p.data_type,
+                meta_binary: p.meta_binary.clone(),
+                permission: p.permission,
+                del_permission: p.del_permission,
+                flag: p.flag,
+                period: p.period,
+                tags: p.tags.clone(),
+                created: t,
+                updated: t,
+                version: 0,
+                done: false,
+            });
+            Ok(id)
+        })?;
+        tracing::info!("datastore: pid {pid} posts {id} {:?} ({} bytes, tags {:?})", p.name, p.size, p.tags);
+        Ok((id, self.url("put", id, 0)))
+    }
+
+    fn complete_post(&self, pid: u64, id: u64, success: bool) -> Result<(), u32> {
+        self.save(|d| {
+            let o = find(d, id)?;
+            if o.owner != pid || o.done {
+                return Err(error::PERMISSION_DENIED);
+            }
+            match success.then(|| self.take_part(id, 0)).flatten() {
+                Some(size) => {
+                    (o.size, o.done) = (size, true);
+                    Ok(())
+                }
+                None => {
+                    d.objects.retain(|o| o.id != id);
+                    let _ = std::fs::remove_file(part_path(&self.acnh, id, 0));
+                    if success { Err(error::NOT_FOUND) } else { Ok(()) }
+                }
+            }
+        })
+    }
+
+    fn prepare_get(&self, pid: u64, id: u64) -> Result<(Transfer, u32), u32> {
+        let o = self.db.read(|d| d.objects.iter().find(|o| o.id == id && o.done).cloned()).ok_or(error::NOT_FOUND)?;
+        if !o.readable_by(pid) {
+            tracing::info!("datastore: pid {pid} may not read {id} (owner {}, permission {})", o.owner, o.permission);
+            return Err(error::PERMISSION_DENIED);
+        }
+        Ok((self.url("get", id, o.version), o.size))
+    }
+
+    fn search(&self, pid: u64, p: &SearchParam) -> (u32, Vec<MetaInfo>) {
+        self.db.read(|d| {
+            let found: Vec<&Object> = d
+                .objects
+                .iter()
+                .filter(|o| o.done && o.readable_by(pid))
+                .filter(|o| p.tags.iter().all(|t| o.tags.contains(t)))
+                .filter(|o| p.data_types.is_empty() || p.data_types.contains(&o.data_type))
+                .collect();
+            let page = found.iter().skip(p.offset as usize).take(p.size.clamp(1, 100) as usize).map(|o| o.meta()).collect();
+            (found.len() as u32, page)
+        })
+    }
+
+    fn prepare_update(&self, pid: u64, id: u64, size: u32) -> Result<(u32, Transfer), u32> {
+        let o = self.db.read(|d| d.objects.iter().find(|o| o.id == id && o.done).cloned()).ok_or(error::NOT_FOUND)?;
+        if o.owner != pid {
+            return Err(error::PERMISSION_DENIED);
+        }
+        if size > MAX_BYTES {
+            return Err(error::OVER_CAPACITY);
+        }
+        let version = o.version + 1;
+        Ok((version, self.url("put", id, version)))
+    }
+
+    fn complete_update(&self, pid: u64, id: u64, version: u32, success: bool) -> Result<(), u32> {
+        self.save(|d| {
+            let o = find(d, id)?;
+            if o.owner != pid || version != o.version + 1 {
+                return Err(error::PERMISSION_DENIED);
+            }
+            if !success {
+                let _ = std::fs::remove_file(part_path(&self.acnh, id, version));
+                return Ok(());
+            }
+            let size = self.take_part(id, version).ok_or(error::NOT_FOUND)?;
+            (o.size, o.version, o.updated) = (size, version, now());
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn post(tags: &[&str]) -> PostParam {
+        PostParam { size: 5, name: "Slot0".into(), data_type: 1, permission: 3, del_permission: 3, tags: tags.iter().map(|t| t.to_string()).collect(), ..Default::default() }
+    }
+
+    fn search(s: &Store, pid: u64, tag: &str) -> Vec<u64> {
+        s.search(pid, &SearchParam { tags: vec![tag.into()], data_types: vec![1], offset: 0, size: 20 }).1.iter().map(|m| m.data_id).collect()
+    }
+
+    #[test]
+    fn post_upload_complete_get_update() {
+        let dir = std::env::temp_dir().join(format!("rustendo-datastore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = Store::open(&dir, "k".into(), Some("https://h/datastore".into())).unwrap();
+
+        let (id, t) = s.prepare_post(7, &post(&["aa", "bb"])).unwrap();
+        assert_eq!(t.url, format!("https://h/datastore/{id}/0/{}", sign("k", "put", id, 0)));
+        assert_eq!(s.complete_post(7, id, true), Err(error::NOT_FOUND), "nothing uploaded");
+
+        let (id, _) = s.prepare_post(7, &post(&["aa", "bb"])).unwrap();
+        assert_eq!(s.complete_post(8, id, true), Err(error::PERMISSION_DENIED), "not the owner");
+        assert!(search(&s, 7, "aa").is_empty(), "hidden until complete");
+        std::fs::write(part_path(&dir, id, 0), b"isle!").unwrap();
+        s.complete_post(7, id, true).unwrap();
+        assert_eq!(std::fs::read(file_path(&dir, id)).unwrap(), b"isle!");
+        assert_eq!((search(&s, 7, "aa"), search(&s, 7, "bb"), search(&s, 7, "cc")), (vec![id], vec![id], vec![]));
+        assert!(search(&s, 8, "aa").is_empty(), "private to its owner");
+
+        let (get, size) = s.prepare_get(7, id).unwrap();
+        assert_eq!((get.url, size), (format!("https://h/datastore/{id}/0/{}", sign("k", "get", id, 0)), 5));
+        assert_eq!(s.prepare_get(8, id).unwrap_err(), error::PERMISSION_DENIED);
+
+        let (v, _) = s.prepare_update(7, id, 3).unwrap();
+        std::fs::write(part_path(&dir, id, v), b"new").unwrap();
+        s.complete_update(7, id, v, true).unwrap();
+        assert_eq!(s.prepare_get(7, id).unwrap().1, 3);
+        assert_eq!(std::fs::read(file_path(&dir, id)).unwrap(), b"new");
+
+        drop(s);
+        let s = Store::open(&dir, "k".into(), None).unwrap();
+        assert_eq!(search(&s, 7, "bb"), vec![id], "kept across restarts");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
