@@ -291,6 +291,7 @@ pub async fn run() -> anyhow::Result<()> {
 fn router(app: Arc<App>) -> anyhow::Result<Router> {
     let internal = Router::new()
         .route("/accounts/{pid}", get(internal_account))
+        .route("/accounts/baas/{baas_id}", get(internal_account_by_baas))
         .route("/friends/{pid}", get(internal_friends))
         .route("/presence/{pid}", put(internal_presence).get(internal_presence_state))
         .route("/reports", post(internal_report).layer(DefaultBodyLimit::max(8 << 20)))
@@ -1014,6 +1015,12 @@ async fn internal_account(State(app): S, Path(pid): Path<u64>) -> ApiResult<Json
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "no such account"))
 }
 
+/// `internal_account` by `baas_id`: npln knows a player only as its NPLN user, `u-<baas_id>`.
+async fn internal_account_by_baas(State(app): S, Path(baas_id): Path<String>) -> ApiResult<Json<Value>> {
+    let pid = app.db.read(|d| d.accounts.values().find(|a| a.baas_id.eq_ignore_ascii_case(&baas_id)).map(|a| a.pid));
+    internal_account(State(app), Path(pid.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such account"))?)).await
+}
+
 async fn internal_friends(State(app): S, Path(pid): Path<u64>) -> Json<Value> {
     Json(json!({ "friends": app.db.read(|d| d.friends_of(pid)) }))
 }
@@ -1206,6 +1213,10 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["friends"], json!([b]));
         let (_, _, body) = call(&r, internal(&format!("/internal/accounts/{a}"), "k3y")).await;
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["cloud_saves"], json!(true));
+        // npln asks by baas_id before ghost and leaderboard uploads.
+        let (_, _, body) = call(&r, internal(&format!("/internal/accounts/baas/{}", baas_id.to_ascii_uppercase()), "k3y")).await;
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["pid"], json!(a));
+        assert_eq!(call(&r, internal("/internal/accounts/baas/0000000000000000", "k3y")).await.0, StatusCode::NOT_FOUND);
         let report = axum::http::Request::post("/internal/reports")
             .header("x-internal-key", "k3y")
             .header(header::CONTENT_TYPE, "application/json")

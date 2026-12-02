@@ -247,11 +247,7 @@ fn apply(s: &mut Store, write: &[u8], uid: &str, now: u64) {
         2 => {
             let name = pb::string(op, 1);
             tracing::info!("npln ugc: {uid} deletes {name}");
-            if let Some(d) = s.docs.remove(&key(&name)) {
-                for t in d.attachments.values() {
-                    let _ = std::fs::remove_file(blob_path(t));
-                }
-            }
+            remove(s, &name);
         }
         5 => attach(s, op, uid, now),
         6 => {
@@ -275,6 +271,47 @@ fn apply(s: &mut Store, write: &[u8], uid: &str, now: u64) {
         }
         _ => tracing::info!("npln ugc: write {case} not handled yet: {}", crate::protobuf_fields(op)),
     }
+}
+
+/// Removes a document and its attachments' bytes; false when there is no such document.
+fn remove(s: &mut Store, name: &str) -> bool {
+    let Some(d) = s.docs.remove(&key(name)) else { return false };
+    for t in d.attachments.values() {
+        let _ = std::fs::remove_file(blob_path(t));
+    }
+    true
+}
+
+/// Mario Kart World's time-trial ghosts (`users/<u>/publicItems/…`), newest first, for the admin tools (internal.rs):
+/// `[{path, user, fields, created, updated, size}]`, size the attachment bytes stored (null: none uploaded).
+pub(crate) fn admin_ghosts() -> Json {
+    with(|s| {
+        let mut ghosts: Vec<(&String, &Doc)> = s.docs.iter().filter(|(k, _)| k.contains("/publicItems/")).collect();
+        ghosts.sort_by(|a, b| b.1.updated.cmp(&a.1.updated).then(a.0.cmp(b.0)));
+        let ghosts = ghosts.into_iter().map(|(k, d)| {
+            let sizes: Vec<u64> = d.attachments.values().filter_map(|t| std::fs::metadata(blob_path(t)).ok()).map(|m| m.len()).collect();
+            json!({
+                "path": k,
+                "user": k.split('/').nth(1),
+                "fields": mapvalue::map_json(&mapvalue::map(&d.fields)),
+                "created": d.created,
+                "updated": d.updated,
+                "size": (!sizes.is_empty()).then(|| sizes.iter().sum::<u64>()),
+            })
+        });
+        Json::Array(ghosts.collect())
+    })
+}
+
+/// Deletes a ghost (any document) and its bytes for an admin; false when there is no such document.
+pub(crate) fn admin_delete(name: &str) -> bool {
+    with(|s| {
+        let gone = remove(s, name);
+        if gone {
+            save(s);
+        }
+        gone
+    })
 }
 
 /// Write 5: the document's attachment is the bytes of an upload: the one whose link a field names, else the

@@ -272,6 +272,12 @@ const RUSTENDO_DREAM: u64 = 100_000_000_000;
 /// The Rustendo player's Happy Home Network designer id, 1000-0000-0000: never handed out at random.
 const RUSTENDO_PLANNER: u64 = 100_000_000_000;
 
+/// A 12-digit id as the game shows it: `dashed("DA", 100000000000)` is `DA-1000-0000-0000`.
+fn dashed(prefix: &str, id: u64) -> String {
+    let a = format!("{id:012}");
+    format!("{prefix}-{}-{}-{}", &a[0..4], &a[4..8], &a[8..12])
+}
+
 type S = State<Arc<App>>;
 
 pub async fn run() -> anyhow::Result<()> {
@@ -535,19 +541,29 @@ struct NewUser {
 }
 
 /// `{name, birth_month, birth_date}` with the id_token -> a new ACNH user's `{id, password}`.
+///
+/// A save relinked to the same account (its online ids cleared) registers its player again: the
+/// account's user with that island, name and birthday is then the one it gets, with a new password,
+/// so the player keeps its creator and designer ids and is not listed twice.
 async fn new_user(State(app): S, headers: HeaderMap, body: Bytes) -> ApiResult<Mp<Credentials>> {
     let pid = account(&app, &headers)?;
     may_play(&app, pid).await?;
     let r: NewUser = mp(&body)?;
-    let (id, password) = new_credentials();
-    app.db.write(|d| {
+    let (fresh, password) = new_credentials();
+    let id = app.db.write(|d| {
+        let land = d.new_lands.remove(&pid);
+        let birthday = (r.birth_month, r.birth_date);
+        let same = |u: &User| u.pid == pid && land.is_some() && u.land == land && u.name == r.name && u.birthday == birthday;
+        if let Some((&id, u)) = d.users.iter_mut().find(|(_, u)| same(u)) {
+            u.password = password.clone();
+            return Ok(id);
+        }
         if d.users.values().filter(|u| u.pid == pid).count() >= 64 {
             return Err(err(StatusCode::CONFLICT, "too many users on this account"));
         }
-        let land = d.new_lands.remove(&pid);
-        let user = User { password: password.clone(), pid, notification_token: String::new(), land, design_player: None, name: r.name, birthday: (r.birth_month, r.birth_date), seen: 0, resort_planner: None };
-        d.users.insert(id, user);
-        Ok(())
+        let user = User { password: password.clone(), pid, notification_token: String::new(), land, design_player: None, name: r.name.clone(), birthday, seen: 0, resort_planner: None };
+        d.users.insert(fresh, user);
+        Ok(fresh)
     })??;
     Ok(Mp(Credentials { id, password }))
 }
@@ -562,18 +578,28 @@ struct NewLand {
 }
 
 /// `{name, display_id, in_app_id, region, hemisphere}` with the id_token -> the island's `{id, password}`.
+///
+/// A save relinked to the same account registers its island again: the account's island with the
+/// same in-game id is then the one it gets, with a new password, so it keeps its dream and is not
+/// listed twice.
 async fn new_land(State(app): S, headers: HeaderMap, body: Bytes) -> ApiResult<Mp<Credentials>> {
     let pid = account(&app, &headers)?;
     let r: NewLand = mp(&body)?;
-    let (id, password) = new_credentials();
-    app.db.write(|d| {
-        if d.lands.values().filter(|l| l.pid == pid).count() >= 16 {
-            return Err(err(StatusCode::CONFLICT, "too many islands on this account"));
-        }
-        let land = Land { password: password.clone(), pid, name: r.name, display_id: r.display_id, in_app_id: r.in_app_id, region: r.region, hemisphere: r.hemisphere };
+    let (fresh, password) = new_credentials();
+    let id = app.db.write(|d| {
+        let land = Land { password: password.clone(), pid, name: r.name.clone(), display_id: r.display_id, in_app_id: r.in_app_id, region: r.region, hemisphere: r.hemisphere };
+        // 0: an island known only from a link (adopted_land), never a match.
+        let same = d.lands.iter().find(|(_, l)| r.in_app_id != 0 && l.pid == pid && l.in_app_id == r.in_app_id).map(|(&id, _)| id);
+        let id = match same {
+            Some(id) => id,
+            None if d.lands.values().filter(|l| l.pid == pid).count() >= 16 => {
+                return Err(err(StatusCode::CONFLICT, "too many islands on this account"));
+            }
+            None => fresh,
+        };
         d.lands.insert(id, land);
         d.new_lands.insert(pid, id);
-        Ok(())
+        Ok(id)
     })??;
     Ok(Mp(Credentials { id, password }))
 }
@@ -1924,6 +1950,13 @@ async fn upload_dream_at(State(app): S, headers: HeaderMap, Path(id): Path<u64>,
     save_dream(&app, &headers, Some(id), &body)
 }
 
+/// Whether user `me` (on island `land`, 0 if none) may write dream `x`: its uploader, anyone on its
+/// island, or another of the same Rustendo account's players (a relinked save is a new player).
+fn my_dream(d: &Data, me: u64, land: u64, x: &Dream) -> bool {
+    let pid = |user: u64| d.users.get(&user).map(|u| u.pid);
+    x.owner == me || (land != 0 && x.land == land) || (pid(me).is_some() && pid(x.owner) == pid(me))
+}
+
 /// `POST dream_lands` (or `PUT dream_lands/{id}`): stores the island's dream, replacing the one
 /// its island already has (same address), and answers `{id}`, the dream address.
 /// shortcut: no upload was ever captured. Guess: a map with a binary `meta` (MessagePack, as
@@ -1950,13 +1983,12 @@ fn save_dream(app: &App, headers: &HeaderMap, at: Option<u64>, body: &[u8]) -> A
     let recommend = rmp_serde::from_slice::<DreamMeta>(&meta).unwrap_or_default().recommend;
     let id = app.db.write(|d| {
         let land = d.users.get(&me).and_then(|u| u.land).unwrap_or(0);
-        let mine = |x: &Dream| x.owner == me || (land != 0 && x.land == land);
         let old = match at {
             Some(id) => match d.dreams.iter().position(|x| x.id == id) {
-                Some(i) if mine(&d.dreams[i]) => Some(i),
+                Some(i) if my_dream(d, me, land, &d.dreams[i]) => Some(i),
                 _ => return Err(err(StatusCode::NOT_FOUND, "no such dream")),
             },
-            None => d.dreams.iter().position(mine),
+            None => d.dreams.iter().position(|x| x.owner == me || (land != 0 && x.land == land)),
         };
         // Re-uploads move to the end: the list is newest first.
         let id = match old {
@@ -1982,9 +2014,9 @@ fn save_dream_meta(app: &App, me: u64, id: u64, meta: &[u8]) -> ApiResult<Mp<Id>
     let recommend = rmp_serde::from_slice::<DreamMeta>(meta).unwrap_or_default().recommend;
     app.db.write(|d| {
         let land = d.users.get(&me).and_then(|u| u.land).unwrap_or(0);
-        match d.dreams.iter_mut().find(|x| x.id == id && (x.owner == me || (land != 0 && x.land == land))) {
-            Some(x) => {
-                x.recommend = recommend;
+        match d.dreams.iter().position(|x| x.id == id && my_dream(d, me, land, x)) {
+            Some(i) => {
+                d.dreams[i].recommend = recommend;
                 Ok(())
             }
             None => Err(err(StatusCode::NOT_FOUND, "no such dream")),
@@ -2043,7 +2075,17 @@ async fn dream_storage(State(app): S, headers: HeaderMap, Path(id): Path<u64>, b
     }
     let token = app.db.write(|d| {
         let land = d.users.get(&me).and_then(|u| u.land).unwrap_or(0);
-        let x = d.dreams.iter_mut().find(|x| x.id == id && (x.owner == me || (land != 0 && x.land == land))).ok_or_else(|| err(StatusCode::NOT_FOUND, "no such dream"))?;
+        // A save whose island got its dream address elsewhere (Nextendo, Nintendo) uploads to that
+        // address without asking for one: it becomes this island's, as islands are adopted
+        // (set_land), unless the island already has a dream here.
+        let known = d.dreams.iter().any(|x| x.id == id);
+        let has_one = d.dreams.iter().any(|x| x.owner == me || (land != 0 && x.land == land));
+        if !known && !has_one && (100_000_000_000..1_000_000_000_000).contains(&id) && id != RUSTENDO_DREAM {
+            d.dreams.push(Dream { id, owner: me, land, created_at: now(), digest: String::new(), size: 0, recommend: false, upload_token: String::new() });
+        }
+        let i = d.dreams.iter().position(|x| x.id == id && my_dream(d, me, land, x)).ok_or_else(|| err(StatusCode::NOT_FOUND, "no such dream"))?;
+        let x = &mut d.dreams[i];
+        (x.owner, x.land) = (me, if land != 0 { land } else { x.land });  // listed under the player uploading it
         if x.upload_token.is_empty() {
             x.upload_token = random_token(24);
         }
@@ -2332,7 +2374,10 @@ async fn account_summary(State(app): S, headers: HeaderMap, Path(pid): Path<u64>
             .iter()
             .map(|id| {
                 let u = &d.users[id];
-                json!({ "user_id": id.to_string(), "name": u.name, "island": u.land.and_then(land_name), "last_seen": u.seen })
+                // Both ids exist only once the player registers in game (Custom Designs Portal / Happy Home Network).
+                let creator = u.design_player.as_ref().map(|p| dashed("MA", p.0));
+                let designer = u.resort_planner.as_ref().map(|p| dashed("DS", p.id));
+                json!({ "user_id": id.to_string(), "name": u.name, "island": u.land.and_then(land_name), "last_seen": u.seen, "creator_id": creator, "designer_id": designer })
             })
             .collect();
         let islands: Vec<Value> = d.lands.iter().filter(|(_, l)| l.pid == pid).map(|(id, l)| json!({ "id": id.to_string(), "name": l.name, "hemisphere": l.hemisphere })).collect();
@@ -2341,8 +2386,7 @@ async fn account_summary(State(app): S, headers: HeaderMap, Path(pid): Path<u64>
             .iter()
             .filter(|x| users.contains(&x.owner))
             .map(|x| {
-                let a = format!("{:012}", x.id);
-                json!({ "address": format!("DA-{}-{}-{}", &a[0..4], &a[4..8], &a[8..12]), "island": land_name(x.land), "uploaded": x.created_at, "size": x.size })
+                json!({ "address": dashed("DA", x.id), "island": land_name(x.land), "uploaded": x.created_at, "size": x.size })
             })
             .collect();
         let designs: Vec<Value> = d.designs.iter().filter(|x| users.contains(&x.owner) && !x.removed).map(|x| json!({ "id": x.id.to_string(), "name": x.name, "pro": x.pro, "updated": x.updated_at })).collect();
@@ -2624,6 +2668,8 @@ mod tests {
         assert_eq!(summary("wrong").await.0, StatusCode::NOT_FOUND);
         let (s, v) = summary("secret").await;
         assert_eq!((s, v["players"][0]["name"].as_str(), v["dreams"].as_array().map(Vec::len)), (StatusCode::OK, Some("P"), Some(1)));
+        assert!(v["dreams"][0]["address"].as_str().is_some_and(|a| a.starts_with("DA-") && a.len() == 17));
+        assert_eq!(dashed("DS", 1), "DS-0000-0000-0001");
 
         // Ban: the account service revokes; the token stops at once, and a new one is refused
         // although the id_token is still valid.
@@ -2653,6 +2699,63 @@ mod tests {
         let status = res.status();
         let raw = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
         (status, rmp_serde::from_slice(&raw).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn dream_address_from_elsewhere_or_another_player_of_the_account() {
+        let (app, keys) = app();
+        let sign_in = |pid: u64, in_app_id: u64| {
+            let (app, id_token) = (app.clone(), keys.sign(&Claims::new("id_token", "x", "app", 60, Some(pid)), None).unwrap());
+            async move {
+                let land = json!({"name": "Isle", "display_id": 2, "in_app_id": in_app_id, "region": 1, "hemisphere": 0});
+                call(&app, "POST", "/api/v1/lands", Some(&id_token), Some(land)).await;
+                let (_, u) = call(&app, "POST", "/api/v1/users", Some(&id_token), Some(json!({"name": "P", "birth_month": 1, "birth_date": 2}))).await;
+                let (_, r) = call(&app, "POST", "/api/v1/auth_token", Some(&id_token), Some(json!({"id": u["id"], "password": u["password"]}))).await;
+                r["token"].as_str().unwrap().to_string()
+            }
+        };
+        let storage = |t: String, id: u64| {
+            let app = app.clone();
+            async move { call(&app, "POST", &format!("/api/v1/dream_lands/{id}/storage"), Some(&t), Some(json!({"count": 1, "endpoint": "auto"}))).await.0 }
+        };
+        let (me, other) = (sign_in(1_000_005, 7).await, sign_in(1_000_006, 9).await);
+        // An address the island got elsewhere: adopted on its first upload, not by anyone else after.
+        assert_eq!(storage(me.clone(), 123_456_789_012).await, StatusCode::OK);
+        assert_eq!(storage(other.clone(), 123_456_789_012).await, StatusCode::NOT_FOUND);
+        // Not an address (out of range), or a second one for an island that has a dream: refused.
+        assert_eq!(storage(other, 5).await, StatusCode::NOT_FOUND);
+        assert_eq!(storage(me, 223_456_789_012).await, StatusCode::NOT_FOUND);
+        // The same account's other player (a relinked save) may upload to it.
+        let second = sign_in(1_000_005, 8).await;
+        assert_eq!(storage(second, 123_456_789_012).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn relinked_save_keeps_its_island_and_player() {
+        let (app, keys) = app();
+        let token = |pid| keys.sign(&Claims::new("id_token", "x", "app", 60, Some(pid)), None).unwrap();
+        let (me, other) = (token(1_000_001), token(1_000_002));
+        let land = json!({"name": "Isle", "display_id": 2, "in_app_id": 7, "region": 1, "hemisphere": 0});
+        let player = json!({"name": "Player", "birth_month": 1, "birth_date": 2});
+        let (_, l1) = call(&app, "POST", "/api/v1/lands", Some(&me), Some(land.clone())).await;
+        let (_, u1) = call(&app, "POST", "/api/v1/users", Some(&me), Some(player.clone())).await;
+
+        // The same save registers again (relinked): the same ids, new passwords; the old ones stop working.
+        let (_, l2) = call(&app, "POST", "/api/v1/lands", Some(&me), Some(land.clone())).await;
+        let (_, u2) = call(&app, "POST", "/api/v1/users", Some(&me), Some(player.clone())).await;
+        assert_eq!((l2["id"].clone(), u2["id"].clone()), (l1["id"].clone(), u1["id"].clone()));
+        assert_ne!(u2["password"], u1["password"]);
+        let auth = |u: &Value| json!({"id": u["id"], "password": u["password"]});
+        assert_eq!(call(&app, "POST", "/api/v1/auth_token", Some(&me), Some(auth(&u2))).await.0, StatusCode::OK);
+        assert_ne!(call(&app, "POST", "/api/v1/auth_token", Some(&me), Some(auth(&u1))).await.0, StatusCode::OK);
+
+        // Another player on that island, another island, or another account: new ids.
+        call(&app, "POST", "/api/v1/lands", Some(&me), Some(land.clone())).await;
+        let second = json!({"name": "Second", "birth_month": 3, "birth_date": 4});
+        assert_ne!(call(&app, "POST", "/api/v1/users", Some(&me), Some(second)).await.1["id"], u1["id"]);
+        let isle2 = json!({"name": "Isle", "display_id": 2, "in_app_id": 8, "region": 1, "hemisphere": 0});
+        assert_ne!(call(&app, "POST", "/api/v1/lands", Some(&me), Some(isle2)).await.1["id"], l1["id"]);
+        assert_ne!(call(&app, "POST", "/api/v1/lands", Some(&other), Some(land)).await.1["id"], l1["id"]);
     }
 
     #[tokio::test]

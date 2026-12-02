@@ -14,12 +14,15 @@
 mod auth;
 mod friends;
 mod gamesync;
+mod internal;
 mod leaderboard;
 mod mapvalue;
 mod matchmaking;
 mod pb;
 mod services;
 mod ugc;
+
+pub use internal::router as internal_router;
 
 use anyhow::Context;
 use axum::{
@@ -44,6 +47,8 @@ const OK: &str = "0";
 const NOT_FOUND: &str = "5";
 const INVALID_ARGUMENT: &str = "3";
 const FAILED_PRECONDITION: &str = "9";
+const PERMISSION_DENIED: &str = "7";
+const UNAVAILABLE: &str = "14";
 const MAX_BODY: usize = 16 << 20;
 
 /// Checks a network service account id token the account service signed; Some(account id) when it is one (the
@@ -69,8 +74,14 @@ where
         tokio::spawn(latency_udp(udp));
     }
     for port in NAT_CHECK_PORTS {
-        let udp = tokio::net::UdpSocket::bind(("0.0.0.0", port)).await.with_context(|| format!("binding UDP {port}"))?;
-        tokio::spawn(nat_check(udp));
+        // nncs (`rustendo all`) holds 10025/10125 on a shared host and answers the same probes: leave those to it.
+        match tokio::net::UdpSocket::bind(("0.0.0.0", port)).await {
+            Ok(udp) => drop(tokio::spawn(nat_check(udp))),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                tracing::warn!("npln NAT check: UDP {port} already in use (nncs?), not answering it here")
+            }
+            Err(e) => return Err(e).with_context(|| format!("binding UDP {port}")),
+        }
     }
     let udp = tokio::net::UdpSocket::bind(("0.0.0.0", MONITORING_PORT)).await.context("binding UDP 34343")?;
     tokio::spawn(monitoring(udp));
@@ -221,6 +232,12 @@ async fn capture(dir: Arc<PathBuf>, req: Request) -> Response {
         let presences = path == PRESENCES;
         return follow(move || if presences { friends::presences(&uid) } else { friends::friend_users(&uid) });
     }
+    if let Some(restriction) = upload_restriction(&path, messages.first().copied().unwrap_or_default()) {
+        if let Err((code, message)) = may_upload(&caller.uid, restriction).await {
+            tracing::info!("npln   -> status {code}: {message} ({} has {restriction})", caller.uid);
+            return grpc_status(code, message);
+        }
+    }
     match dispatch(&path, &messages, &caller) {
         Some(Reply::Unary(reply)) => {
             tracing::info!("npln   -> OK, {} B reply", reply.len());
@@ -245,6 +262,47 @@ async fn capture(dir: Arc<PathBuf>, req: Request) -> Response {
             grpc_ok(&[])
         }
         None => grpc_status(UNIMPLEMENTED, "not implemented by Rustendo yet"),
+    }
+}
+
+/// The admin upload ban (the account service's `RESTRICTIONS`) that stops this call, if any: new scores and new
+/// ghosts. Ghosts are `users/<u>/publicItems/…` documents; the player's other documents stay writable.
+fn upload_restriction(path: &str, request: &[u8]) -> Option<&'static str> {
+    match path.strip_prefix("/nn.npln.")? {
+        "leaderboard.v1.LeaderboardService/RegisterScore" => Some("mkw.leaderboard"),
+        "ugcstore.v1.Ugcstore/IssueUploadUri" => Some("mkw.ghost"),
+        "ugcstore.v1.Ugcstore/CommitDocuments" if request.windows(13).any(|w| w == b"/publicItems/") => Some("mkw.ghost"),
+        _ => None,
+    }
+}
+
+/// Refuses an upload when an admin banned the player's account from it. Asks the account service every time
+/// (`NEX_ACCOUNT_URL`, `RUSTENDO_INTERNAL_KEY`), as acnh-api does: a sign-in outlives a ban. No key: allows all.
+async fn may_upload(uid: &str, restriction: &str) -> Result<(), (&'static str, &'static str)> {
+    let Ok(key) = std::env::var("RUSTENDO_INTERNAL_KEY") else { return Ok(()) };
+    // Only `u-<baas_id>` is an account (NPLN_OPEN_SIGN_IN users are not); also keeps the request line whole.
+    let Some(baas_id) = uid.strip_prefix("u-").filter(|b| b.len() == 16 && b.bytes().all(|c| c.is_ascii_hexdigit())) else {
+        return Ok(());
+    };
+    let url = env("NEX_ACCOUNT_URL", "http://127.0.0.1:8080");
+    let host = url.trim_start_matches("http://").trim_end_matches('/');
+    let unavailable = (UNAVAILABLE, "account service unavailable");
+    let (status, body) = rustendo_common::internal::request_raw(host, &key, "GET", &format!("/internal/accounts/baas/{baas_id}"), "")
+        .await
+        .map_err(|e| {
+            tracing::warn!("npln: account status of {uid}: {e:#}");
+            unavailable
+        })?;
+    match status {
+        404 => Ok(()),
+        200..300 => {
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            match v["restrictions"].as_array().is_some_and(|r| r.iter().any(|x| x == restriction)) {
+                true => Err((PERMISSION_DENIED, "this account may not upload this")),
+                false => Ok(()),
+            }
+        }
+        _ => Err(unavailable),
     }
 }
 
@@ -785,6 +843,17 @@ fn truncate(s: &str, n: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_bans_stop_scores_and_ghosts_only() {
+        let r = |m: &str, body: &[u8]| upload_restriction(&format!("/nn.npln.{m}"), body);
+        assert_eq!(r("leaderboard.v1.LeaderboardService/RegisterScore", b""), Some("mkw.leaderboard"));
+        assert_eq!(r("leaderboard.v1.LeaderboardService/BrowseLeaderboard", b""), None);
+        assert_eq!(r("ugcstore.v1.Ugcstore/IssueUploadUri", b""), Some("mkw.ghost"));
+        assert_eq!(r("ugcstore.v1.Ugcstore/CommitDocuments", b"\x0a\x20users/u-1/publicItems/ghost-1"), Some("mkw.ghost"));
+        assert_eq!(r("ugcstore.v1.Ugcstore/CommitDocuments", b"\x0a\x10users/u-1/profile"), None);
+        assert_eq!(r("ugcstore.v1.Ugcstore/GetDocument", b"users/u-1/publicItems/ghost-1"), None);
+    }
 
     #[test]
     fn splits_grpc_messages() {

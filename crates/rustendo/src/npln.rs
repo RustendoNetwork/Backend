@@ -17,7 +17,18 @@ pub async fn run() -> anyhow::Result<()> {
     let tcp = crate::util::bind_tcp(&listen)?;
     tracing::info!("npln listening on https://{listen} (h2), capturing every call");
     let listener = crate::http::TlsListener::new(tcp, tokio_rustls::TlsAcceptor::from(Arc::new(tls)));
-    rustendo_npln::serve(listener, verifier(keys)).await
+    let npln = rustendo_npln::serve(listener, verifier(keys));
+    // The admin tools' `/internal/*` (MKW leaderboards and ghosts): plain HTTP, like the other services' internal API.
+    match (env_opt("NPLN_INTERNAL_LISTEN"), env_opt("RUSTENDO_INTERNAL_KEY")) {
+        (Some(addr), Some(key)) => {
+            let internal = crate::util::bind_tcp(&addr)?;
+            tracing::info!("npln internal API on http://{addr}");
+            let internal = async { Ok(axum::serve(internal, rustendo_npln::internal_router(key)).await?) };
+            tokio::try_join!(npln, internal).map(drop)
+        }
+        (Some(_), None) => anyhow::bail!("NPLN_INTERNAL_LISTEN needs RUSTENDO_INTERNAL_KEY"),
+        _ => npln.await,
+    }
 }
 
 /// Some(account id, the token's `sub`) for an id token the account service signed.

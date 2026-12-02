@@ -69,6 +69,28 @@ pub fn map(body: &[u8]) -> Map {
         .collect()
 }
 
+/// The value as JSON, for the admin tools: fixed32/fixed64 as the float they hold (MKW keeps doubles there), bytes as
+/// their length.
+pub fn to_json(v: &Value) -> serde_json::Value {
+    use serde_json::json;
+    match v {
+        Value::Int(x) => json!(x),
+        Value::Bool(b) => json!(b),
+        Value::Fixed32(x) => json!(f32::from_bits(*x)),
+        Value::Fixed64(x) => json!(f64::from_bits(*x)),
+        Value::Time(s) => json!(s),
+        Value::Str(s) => json!(s),
+        Value::Bytes(b) => json!(format!("{} bytes", b.len())),
+        Value::List(items) => items.iter().map(to_json).collect(),
+        Value::Map(m) => map_json(m),
+        Value::Null => serde_json::Value::Null,
+    }
+}
+
+pub fn map_json(m: &Map) -> serde_json::Value {
+    serde_json::Value::Object(m.iter().map(|(k, v)| (k.clone(), to_json(v))).collect())
+}
+
 pub fn encode(v: &Value) -> Out {
     match v {
         Value::Int(x) => Out::new().varint(3, *x as u64),

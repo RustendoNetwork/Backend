@@ -244,6 +244,40 @@ pub fn browse(request: &[u8], caller: &str) -> Option<Vec<u8>> {
     })
 }
 
+/// Every category's scores, best first, for the admin tools (internal.rs):
+/// `[{category, scores: [{rank, user, name, value, time, fields}]}]`.
+pub(crate) fn admin_list() -> Json {
+    with(|b| {
+        let categories = b.scores.keys().map(|cat| {
+            let scores: Vec<Json> = ranked(b, cat)
+                .into_iter()
+                .enumerate()
+                .map(|(i, (uid, e))| {
+                    let name = b.holders.get(&uid).map(|h| h.0.clone()).unwrap_or_default();
+                    let fields = crate::mapvalue::map_json(&crate::mapvalue::map(&e.fields));
+                    json!({ "rank": i + 1, "user": uid, "name": name, "value": e.value, "time": e.time, "fields": fields })
+                })
+                .collect();
+            json!({ "category": cat, "scores": scores })
+        });
+        Json::Array(categories.collect())
+    })
+}
+
+/// Takes a user's score off a category (an admin, for a cheated time). Some(the score's ghost document, its
+/// `ugc_path`; "" when it names none) when there was a score.
+pub(crate) fn admin_remove(cat: &str, uid: &str) -> Option<String> {
+    with(|b| {
+        let users = b.scores.get_mut(cat)?;
+        let e = users.remove(uid)?;
+        if users.is_empty() {
+            b.scores.remove(cat);
+        }
+        save(b);
+        Some(crate::mapvalue::map(&e.fields).get("ugc_path").map(|v| v.text()).unwrap_or_default())
+    })
+}
+
 #[cfg(test)]
 pub(crate) fn reset() {
     *BOARDS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Boards::default());

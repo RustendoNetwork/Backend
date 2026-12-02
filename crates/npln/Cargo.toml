@@ -11,6 +11,10 @@ axum = { version = "0.8", features = ["http2"] }
 base64 = "0.22"
 http-body = "1"
 rand_core = { version = "0.6", features = ["getrandom"] }
+rustendo-common = { path = "../common" }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
