@@ -50,7 +50,7 @@ async fn edge_token(State(keys): State<Arc<Keys>>, Form(f): Fields) -> ApiResult
 /// Titles not listed are not checked.
 const MIN_VERSIONS: &[(&str, u32)] = &[
     ("01006f8002326000", 2228224), // Animal Crossing: New Horizons 3.0.3
-    ("0400c3f00006e000", 917504),  // Mario Kart World 1.8.0
+    ("0400c3f00006e000", 983040),  // Mario Kart World 1.9.0 - 983040, 1.8.0 - 917504
 ];
 
 /// `Some((got, min))` when the title is listed and the version is below its minimum.
