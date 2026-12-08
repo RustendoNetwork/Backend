@@ -86,8 +86,8 @@ mod tests {
         assert_eq!(outdated("01006F8002326000", "00210000"), Some((0x210000, 2228224))); // 3.0.2-ish, too old
         assert_eq!(outdated("01006f8002326000", "00220000"), None); // 3.0.3 exactly
         assert_eq!(outdated("01006f8002326000", "00230000"), None);
-        assert_eq!(outdated("0400C3F00006E000", "000d0000"), Some((0xd0000, 917504)));
-        assert_eq!(outdated("0400c3f00006e000", "000e0000"), None); // MKW 1.8.0
+        assert_eq!(outdated("0400C3F00006E000", "000e0000"), Some((0xe0000, 983040))); // MKW 1.8.0, too old
+        assert_eq!(outdated("0400c3f00006e000", "000f0000"), None); // MKW 1.9.0
         assert_eq!(outdated("01006f8002326000", "2228224"), None); // unparsable: fail open
         assert_eq!(outdated("0100000000010000", "00000000"), None); // unlisted title
     }

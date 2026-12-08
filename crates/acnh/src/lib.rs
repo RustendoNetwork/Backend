@@ -59,6 +59,9 @@ struct User {
     /// Happy Home Network designer (`POST /resort_planners`, `PUT /resort_planners/{id}/profile`).
     #[serde(default)]
     resort_planner: Option<ResortPlanner>,
+    /// Taken off the website dashboard by the player; the next sign-in shows it again.
+    #[serde(default)]
+    hidden: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -369,6 +372,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/internal/dreams/{id}", axum::routing::delete(admin_delete_dream))
         .route("/internal/accounts/{pid}/revoke", post(revoke_account))
         .route("/internal/accounts/{pid}/summary", get(account_summary))
+        .route("/internal/accounts/{pid}/players/{id}/hide", post(hide_player))
         .route("/internal/designs", get(design_catalog))
         .route("/internal/designs/{id}", axum::routing::delete(admin_delete_design))
         .route("/internal/acpatterns/designs", get(acpatterns_list).post(acpatterns_export).layer(DefaultBodyLimit::max(64 << 10)))
@@ -459,11 +463,12 @@ async fn auth_token(State(app): S, headers: HeaderMap, body: Bytes) -> ApiResult
             }
             Some(_) => {}
             None => {
-                d.users.insert(r.id, User { password: r.password.clone(), pid, notification_token: String::new(), land: None, design_player: None, name: String::new(), birthday: (0, 0), seen: 0, resort_planner: None });
+                d.users.insert(r.id, User { password: r.password.clone(), pid, notification_token: String::new(), land: None, design_player: None, name: String::new(), birthday: (0, 0), seen: 0, resort_planner: None, hidden: false });
             }
         }
         if let Some(u) = d.users.get_mut(&r.id) {
             u.seen = now();
+            u.hidden = false;
         }
         let t = now_ms();
         d.tokens.retain(|_, (_, exp)| *exp > t);
@@ -556,12 +561,13 @@ async fn new_user(State(app): S, headers: HeaderMap, body: Bytes) -> ApiResult<M
         let same = |u: &User| u.pid == pid && land.is_some() && u.land == land && u.name == r.name && u.birthday == birthday;
         if let Some((&id, u)) = d.users.iter_mut().find(|(_, u)| same(u)) {
             u.password = password.clone();
+            u.hidden = false;
             return Ok(id);
         }
         if d.users.values().filter(|u| u.pid == pid).count() >= 64 {
             return Err(err(StatusCode::CONFLICT, "too many users on this account"));
         }
-        let user = User { password: password.clone(), pid, notification_token: String::new(), land, design_player: None, name: r.name.clone(), birthday, seen: 0, resort_planner: None };
+        let user = User { password: password.clone(), pid, notification_token: String::new(), land, design_player: None, name: r.name.clone(), birthday, seen: 0, resort_planner: None, hidden: false };
         d.users.insert(fresh, user);
         Ok(fresh)
     })??;
@@ -2377,7 +2383,7 @@ async fn account_summary(State(app): S, headers: HeaderMap, Path(pid): Path<u64>
                 // Both ids exist only once the player registers in game (Custom Designs Portal / Happy Home Network).
                 let creator = u.design_player.as_ref().map(|p| dashed("MA", p.0));
                 let designer = u.resort_planner.as_ref().map(|p| dashed("DS", p.id));
-                json!({ "user_id": id.to_string(), "name": u.name, "island": u.land.and_then(land_name), "last_seen": u.seen, "creator_id": creator, "designer_id": designer })
+                json!({ "user_id": id.to_string(), "name": u.name, "island": u.land.and_then(land_name), "last_seen": u.seen, "creator_id": creator, "designer_id": designer, "hidden": u.hidden })
             })
             .collect();
         let islands: Vec<Value> = d.lands.iter().filter(|(_, l)| l.pid == pid).map(|(id, l)| json!({ "id": id.to_string(), "name": l.name, "hemisphere": l.hemisphere })).collect();
@@ -2396,6 +2402,20 @@ async fn account_summary(State(app): S, headers: HeaderMap, Path(pid): Path<u64>
     });
     v["slumber_islands"] = json!(crate::datastore::objects_of(&app.dir, pid));
     Ok(axum::Json(v))
+}
+
+/// `POST /internal/accounts/{pid}/players/{id}/hide` (`X-Internal-Key`): takes one of the
+/// account's players off its website dashboard. The player keeps its data and ids; its next
+/// sign-in in game (`auth_token`, or `POST /users` of a relinked save) lists it again.
+async fn hide_player(State(app): S, headers: HeaderMap, Path((pid, id)): Path<(u64, u64)>) -> ApiResult<StatusCode> {
+    internal(&app, &headers)?;
+    app.db.write(|d| match d.users.get_mut(&id) {
+        Some(u) if u.pid == pid => {
+            u.hidden = true;
+            Ok(StatusCode::NO_CONTENT)
+        }
+        _ => Err(err(StatusCode::NOT_FOUND, "no such player on this account")),
+    })?
 }
 
 fn dream_file(app: &App, id: u64, part: &str) -> ApiResult<Response> {
@@ -2669,6 +2689,17 @@ mod tests {
         let (s, v) = summary("secret").await;
         assert_eq!((s, v["players"][0]["name"].as_str(), v["dreams"].as_array().map(Vec::len)), (StatusCode::OK, Some("P"), Some(1)));
         assert!(v["dreams"][0]["address"].as_str().is_some_and(|a| a.starts_with("DA-") && a.len() == 17));
+
+        // Delink: the player leaves the dashboard (another account's cannot); signing in brings it back.
+        let hide = |pid: u64, key: &'static str| {
+            let (app, uri) = (app.clone(), format!("/internal/accounts/{pid}/players/{}/hide", u["id"]));
+            async move { app.oneshot(axum::http::Request::builder().method("POST").uri(uri).header("x-internal-key", key).body(Body::empty()).unwrap()).await.unwrap().status() }
+        };
+        assert_eq!(hide(1000002, "secret").await, StatusCode::NOT_FOUND);
+        assert_eq!(hide(1000001, "secret").await, StatusCode::NO_CONTENT);
+        assert_eq!(summary("secret").await.1["players"][0]["hidden"], true);
+        sign_in().await;
+        assert_eq!(summary("secret").await.1["players"][0]["hidden"], false);
         assert_eq!(dashed("DS", 1), "DS-0000-0000-0001");
 
         // Ban: the account service revokes; the token stops at once, and a new one is refused

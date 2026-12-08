@@ -199,6 +199,7 @@ pub(super) fn ensure_acpatterns(d: &mut Data) {
         birthday: (1, 1),
         seen: 0,
         resort_planner: None,
+        hidden: false,
     });
     link_acpatterns(d, acpatterns_pid());
 }
@@ -223,6 +224,7 @@ pub(super) fn ensure_rustendo(d: &mut Data) {
         birthday: (1, 1),
         seen: 0,
         resort_planner: None,
+        hidden: false,
     });
     let u = d.users.get_mut(&RUSTENDO_USER).expect("just inserted");
     if u.resort_planner.is_none() {
@@ -394,7 +396,7 @@ mod tests {
         link_rustendo(&mut d, Some(1_000_042));
         assert!(d.users.is_empty(), "no system player is made by linking alone");
         let password = String::new();
-        d.users.insert(RUSTENDO_USER, User { password: password.clone(), pid: 0, notification_token: String::new(), land: Some(RUSTENDO_LAND), design_player: None, name: String::new(), birthday: (1, 1), seen: 0, resort_planner: None });
+        d.users.insert(RUSTENDO_USER, User { password: password.clone(), pid: 0, notification_token: String::new(), land: Some(RUSTENDO_LAND), design_player: None, name: String::new(), birthday: (1, 1), seen: 0, resort_planner: None, hidden: false });
         d.lands.insert(RUSTENDO_LAND, Land { password, pid: 0, name: String::new(), display_id: 2, in_app_id: 1, region: 0, hemisphere: 0 });
         link_rustendo(&mut d, None);
         assert_eq!(d.users[&RUSTENDO_USER].pid, 0, "unset: left alone");
