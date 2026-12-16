@@ -7,12 +7,67 @@ use crate::{
     keys::{Claims, Keys},
     util::{env, random_bytes, random_token},
 };
-use axum::{Form, Json, Router, extract::State, http::StatusCode, routing::post};
+use axum::{Form, Json, Router, extract::State, http::HeaderMap, http::StatusCode, routing::{get, post}};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::Arc};
 
 const DAY: u64 = 86400;
+
+/// The `x5t#S256` the console's own tokens carry; a real BaaS relays it into the anonymous access
+/// token, so the value dauth signs and the one BaaS relays must agree. We only sign it.
+const DEVICE_THUMBPRINT: &str = "lkYHqHf2uXjNZ2UeDnW83GT_wa3-dH1KtPLVgxao3Rs";
+
+/// Distinct kids for the aauth and device tokens. One key signs everything, but the console binds a
+/// kid to its issuer and rejects a kid it has seen under another issuer, so acert (aauth) and dcert
+/// (device) each get their own, both served at dauth's `/keys`.
+const ACERT_KID: &str = "rustendo-acert-1";
+const DCERT_KID: &str = "rustendo-dcert-1";
+
+/// The console's own device id out of the SDK User-Agent
+/// (`NintendoSDK Firmware/<ver> (platform:NX; did:<hex>; eid:lp1)`); falls back to a constant when
+/// a console carries no `did:`, so every such console shares one id rather than none.
+fn did_from_ua(headers: &HeaderMap) -> String {
+    let ua = headers.get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let did = ua.split_once("did:").map(|(_, rest)| rest.split([';', ' ', ')']).next().unwrap_or("")).unwrap_or("");
+    if did.is_empty() { "rustendo-device".to_string() } else { did.to_string() }
+}
+
+/// A stable per-console serial, shaped like the one the console puts in its own headers (three
+/// letters, eleven digits). The real service reads it off the console certificate; with no PRODINFO
+/// we derive it from the device id. An empty serial travels into the BaaS access token and the
+/// console rejects the result, so it is never empty.
+fn console_serial(device_id: &str) -> String {
+    let sum = Sha256::digest(format!("serial:{device_id}").as_bytes());
+    let n = u64::from_be_bytes(sum[..8].try_into().unwrap()) % 100_000_000_000;
+    format!("XKJ{n:011}")
+}
+
+/// The device auth token the console reads: `sub` is the device id, `nintendo.sn` the serial, and
+/// `aud`/`client_id` the title it was issued to. Carries the fields `Claims::verify` needs (`typ`,
+/// `exp`) so `account` can still verify it when the console replays it as `device_authentication_token`.
+fn device_token(keys: &Keys, device_id: &str, client_id: &str) -> anyhow::Result<String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    keys.sign_value(
+        &json!({
+            "iss": "dauth-lp1.ndas.srv.nintendo.net",
+            "jti": random_token(16),
+            "iat": now - 600,
+            "exp": now + DAY as i64,
+            "sub": device_id,
+            "aud": client_id,
+            "typ": "device_auth_token",
+            "client_id": client_id,
+            "nintendo": {
+                "sn": console_serial(device_id), "did": device_id, "pc": "HAC", "dt": "NX Prod 1",
+                "ist": false, "esv": STANDARD.encode(random_bytes(33)), "x5t#S256": DEVICE_THUMBPRINT,
+            },
+        }),
+        Some("https://dcert-lp1.ndas.srv.nintendo.net/keys"),
+        Some(DCERT_KID),
+    )
+}
 
 pub async fn run() -> anyhow::Result<()> {
     let keys = Arc::new(Keys::load()?);
@@ -20,8 +75,12 @@ pub async fn run() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/{ver}/challenge", post(challenge))
         .route("/{ver}/device_auth_token", post(device_auth_token))
+        .route("/{ver}/device_auth_tokens", post(device_auth_tokens))
         .route("/{ver}/edge_token", post(edge_token))
         .route("/{ver}/application_auth_token", post(application_auth_token))
+        // acert/dcert key sets: the console fetches these (the aauth token's and device token's jku)
+        // to verify those tokens' signatures. Both hosts route here and serve our one JWKS.
+        .route("/keys", get(jwks))
         .with_state(keys);
     serve("dauth", app, env("DAUTH_LISTEN", "[::]:8001"), "DAUTH").await
 }
@@ -32,13 +91,57 @@ async fn challenge() -> Json<Value> {
     Json(json!({ "challenge": random_token(32), "data": STANDARD.encode(random_bytes(16)) }))
 }
 
+/// The JWK set served at acert/dcert `/keys`, so the console can verify the aauth and device tokens.
+async fn jwks(State(keys): State<Arc<Keys>>) -> Json<Value> {
+    // acert and dcert share this route (both hosts -> dauth); serve the key under the default kid and
+    // under each of acert/dcert's own kids, so every token's kid is found whichever host is fetched.
+    let base = keys.jwks["keys"][0].clone();
+    let with_kid = |kid: &str| {
+        let mut k = base.clone();
+        k["kid"] = Value::String(kid.to_string());
+        k
+    };
+    Json(json!({ "keys": [base.clone(), with_kid(ACERT_KID), with_kid(DCERT_KID)] }))
+}
+
 fn field<'a>(f: &'a HashMap<String, String>, name: &str) -> &'a str {
     f.get(name).map(String::as_str).unwrap_or("")
 }
 
-async fn device_auth_token(State(keys): State<Arc<Keys>>, Form(f): Fields) -> ApiResult<Json<Value>> {
-    let claims = Claims::new("device_auth_token", "device", field(&f, "client_id"), DAY, None);
-    Ok(Json(json!({ "device_auth_token": keys.sign(&claims, None)?, "expires_in": DAY })))
+async fn device_auth_token(State(keys): State<Arc<Keys>>, headers: HeaderMap, Form(f): Fields) -> ApiResult<Json<Value>> {
+    let token = device_token(&keys, &did_from_ua(&headers), field(&f, "client_id"))?;
+    Ok(Json(json!({ "device_auth_token": token, "expires_in": DAY })))
+}
+
+/// v8 (system 20.0.0+): one JSON request for several client ids, answered as a `results` list.
+/// shortcut: the request layout is unconfirmed, so every `client_id` string anywhere in the body
+/// is taken; fix the field names from a capture.
+async fn device_auth_tokens(State(keys): State<Arc<Keys>>, headers: HeaderMap, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+    tracing::info!(%body, "dauth v8 request");
+    let device_id = did_from_ua(&headers);
+    let mut ids = Vec::new();
+    collect_client_ids(&body, &mut ids);
+    let results = ids
+        .iter()
+        .map(|id| Ok(json!({ "client_id": id, "device_auth_token": device_token(&keys, &device_id, id)?, "expires_in": DAY })))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(Json(json!({ "results": results })))
+}
+
+fn collect_client_ids(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Object(m) => {
+            for (k, v) in m {
+                match (k.as_str(), v) {
+                    ("client_id", Value::String(s)) if !out.contains(s) => out.push(s.clone()),
+                    ("client_ids", Value::Array(a)) => a.iter().filter_map(Value::as_str).for_each(|s| if !out.iter().any(|o| o == s) { out.push(s.into()) }),
+                    _ => collect_client_ids(v, out),
+                }
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|v| collect_client_ids(v, out)),
+        _ => {}
+    }
 }
 
 async fn edge_token(State(keys): State<Arc<Keys>>, Form(f): Fields) -> ApiResult<Json<Value>> {
@@ -68,17 +171,76 @@ fn outdated(application_id: &str, application_version: &str) -> Option<(u32, u32
 
 async fn application_auth_token(State(keys): State<Arc<Keys>>, Form(f): Fields) -> ApiResult<Json<Value>> {
     let (id, ver) = (field(&f, "application_id"), field(&f, "application_version"));
+    tracing::info!(target: "nalink", application_id = id, application_version = ver, "aauth: application_auth_token");
     if let Some((got, min)) = outdated(id, ver) {
         tracing::info!(application_id = id, got, min, "version gate: rejected outdated title");
         return Err(err(StatusCode::FORBIDDEN, format!("game update required: v{got} is older than the minimum v{min}")));
     }
-    let claims = Claims::new("application_auth_token", "application", id, DAY, None);
-    Ok(Json(json!({ "application_auth_token": keys.sign(&claims, None)?, "expires_in": DAY })))
+    Ok(Json(json!({
+        "expires_in": DAY,
+        "application_auth_token": application_token(&keys, id, ver)?,
+        "settings": [],
+        "online_play_policy": "MEMBERSHIP_REQUIRED",
+        "policy_handler": "SYSTEM",
+    })))
+}
+
+/// The aauth token the console reads before talking to a game/BaaS server. Its `jku` is acert (not
+/// dcert); `iss`/`nintendo` match the shape nn::account validates — a bare token fails the link with
+/// 2124-4798. We sign everything with one key, so acert and dcert serve the same JWKS.
+fn application_token(keys: &Keys, app_id: &str, app_ver: &str) -> anyhow::Result<String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let device = "rustendo-device";
+    let serial = console_serial(device);
+    let b64 = |n| STANDARD.encode(random_bytes(n));
+    keys.sign_value(
+        &json!({
+            "iss": "aauth-lp1.ndas.srv.nintendo.net", "jti": random_token(16),
+            "iat": now - 600, "exp": now + DAY as i64, "sub": app_id, "typ": "application_auth_token",
+            "dvc": { "di": device, "sn": serial },
+            "nintendo": {
+                "ai": app_id, "av": app_ver, "at": now, "edi": b64(60), "tbn": b64(16), "tbh": b64(32),
+                "opp": "MEMBERSHIP_REQUIRED", "ph": "SYSTEM",
+                "di": device, "sn": serial, "pc": "HAC", "dt": "NX Prod 1", "ist": false, "esv": b64(33),
+            },
+        }),
+        Some("https://acert-lp1.ndas.srv.nintendo.net/keys"),
+        Some(ACERT_KID),
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::outdated;
+    use super::{collect_client_ids, console_serial, device_token, outdated};
+    use crate::keys::Keys;
+    use serde_json::json;
+
+    // The console reads the device token's aud, nintendo.sn and type; account must still verify it
+    // when the console replays it as device_authentication_token. An empty serial fails the link.
+    #[test]
+    fn device_token_verifies_and_carries_serial() {
+        let dir = std::env::temp_dir().join(format!("rustendo-dauth-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let keys = Keys::from_file(&dir.join("k.pem")).unwrap();
+        let t = device_token(&keys, "dev-123", "8f849b5d34778d8e").unwrap();
+        let c = keys.verify(&t, "device_auth_token").expect("verifies as a device token");
+        assert_eq!(c.aud, "8f849b5d34778d8e");
+        let claims: serde_json::Value = {
+            let p = t.split('.').nth(1).unwrap();
+            serde_json::from_slice(&base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, p).unwrap()).unwrap()
+        };
+        assert_eq!(claims["nintendo"]["sn"], json!(console_serial("dev-123")));
+        assert!(!console_serial("dev-123").is_empty());
+        assert_ne!(console_serial("dev-123"), console_serial("dev-456"));
+    }
+
+    #[test]
+    fn v8_client_ids() {
+        let mut ids = Vec::new();
+        collect_client_ids(&json!({"requests": [{"client_id": "8f849b5d34778d8e"}, {"client_id": "75fe236362ff5f8b"}], "client_ids": ["8f849b5d34778d8e", "81333c548b2e876d"]}), &mut ids);
+        ids.sort();
+        assert_eq!(ids, ["75fe236362ff5f8b", "81333c548b2e876d", "8f849b5d34778d8e"]);
+    }
 
     #[test]
     fn version_gate() {

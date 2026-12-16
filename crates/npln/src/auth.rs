@@ -51,7 +51,7 @@ fn issue(request: &[u8], verify: Verify, open: bool) -> Option<Vec<u8>> {
         tracing::warn!("npln auth: no tenant in the request parent; answering UNIMPLEMENTED");
         return None;
     };
-    // NPLN user ids are "u-" and a hex or base32 id (Reservoir's u-<16 hex>, Nextendo's u-<base32>; read, not copied).
+    // NPLN user ids are "u-" and a hex or base32 id (u-<16 hex> or u-<base32>).
     // A bare number was accepted by the sign-in, but the lobby still failed after "Please wait...".
     let Some(user_id) = user_id(request, verify, open) else {
         tracing::warn!("npln auth: the id token is not a Rustendo account's; refused");

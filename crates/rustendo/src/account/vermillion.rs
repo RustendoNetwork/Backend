@@ -1,0 +1,113 @@
+//! The vermillion gateway (`gw.hac.<env>.vermillion.srv.nintendo.net`): the pre-gRPC REST
+//! bootstrap a Switch 2 / NPLN title runs before it opens any gRPC connection, and the gate the
+//! console's online bring-up (and the account link behind it) waits on. Stateless.
+//!
+//! The hard rule, from hardware traces: **no reply here may be a bare
+//! 404 or `{}`** on a `gw.` host — either reads as "account setup failed" and the title restarts
+//! its whole bootstrap with a fresh penne id, forever. An empty but correctly *shaped* answer is
+//! fine; a 200 with the right envelope is what breaks the loop.
+
+use super::*;
+use axum::{extract::Path, http::header, response::Response};
+use base64::{Engine, engine::general_purpose::STANDARD};
+
+/// Borealis routes `*.vermillion.srv.nintendo.net` here; these paths are unique to that host, so
+/// gating on `gw.` only guards against another redirected host (accounts.nintendo.com) ever hitting
+/// them. Not a `gw.` host → 404 so it is logged as unexpected rather than silently answered.
+pub(super) fn routes() -> Router<Arc<App>> {
+    Router::new()
+        .route("/v1/accounts/config", get(accounts_config))
+        .route("/v1/accounts/vphyms", get(vphyms).post(vphyms).put(vphyms))
+        .route("/v1/devices/vermillion-device-id", get(vermillion_device_id))
+        .route("/v1/devices/initialize", post(device_ack))
+        .route("/v1/devices/{id}", get(device_get).put(device_ack).post(device_ack))
+        .route("/v1/devices/{id}/penne_id/register", post(device_ack).put(device_ack))
+}
+
+fn host(h: &HeaderMap) -> String {
+    h.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase()
+}
+
+fn is_gw(h: &HeaderMap) -> bool {
+    host(h).starts_with("gw.")
+}
+
+/// `{"payload": "<base64 of the inner object's JSON>"}`, how the vermillion account endpoints wrap
+/// their body. The inner object may be empty; the envelope is what the title needs.
+fn envelope(inner: Value) -> Json<Value> {
+    let b = serde_json::to_vec(&inner).unwrap_or_default();
+    Json(json!({ "payload": STANDARD.encode(b) }))
+}
+
+/// The online-licence gate. `is_available: false` parks the game at the lobby (2321-4992).
+async fn accounts_config(headers: HeaderMap) -> Response {
+    if !is_gw(&headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    tracing::info!(target: "nalink", host = %host(&headers), "vermillion accounts/config -> online_license available");
+    envelope(json!({ "online_license": { "is_available": true } })).into_response()
+}
+
+/// Virtual-card (vphym) family lending. Rustendo has no families; the empty-but-enveloped 200 keeps
+/// the bootstrap from restarting. A 404 here loops forever.
+async fn vphyms(headers: HeaderMap) -> Response {
+    if !is_gw(&headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    tracing::info!(target: "nalink", host = %host(&headers), "vermillion accounts/vphyms -> empty envelope");
+    envelope(json!({})).into_response()
+}
+
+/// `GET /v1/devices/vermillion-device-id` — the earliest defect in the bootstrap: the client stores
+/// the decoded 16 bytes as its device identity and uses the string as a URL path segment, so the
+/// key must be camelCase, the value 16 bytes base64, and the encoding must contain no `/`.
+async fn vermillion_device_id(headers: HeaderMap) -> Response {
+    if !is_gw(&headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let did = device_id_from_ua(headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or(""));
+    let id = derive_device_id(&did);
+    tracing::info!(target: "nalink", host = %host(&headers), "vermillion device-id -> issued");
+    Json(json!({ "vermillionDeviceId": id })).into_response()
+}
+
+/// `PUT`/`POST /v1/devices/...` (initialize, penne_id/register, a device record): acknowledged with
+/// 204. The console carries its own state; nothing is stored here.
+async fn device_ack(headers: HeaderMap) -> Response {
+    if !is_gw(&headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    tracing::info!(target: "nalink", host = %host(&headers), "vermillion device write -> 204");
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `GET /v1/devices/<id>`: an existing device reads back as an empty-but-shaped object (not 404).
+async fn device_get(headers: HeaderMap, Path(_id): Path<String>) -> Response {
+    if !is_gw(&headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Json(json!({})).into_response()
+}
+
+/// The console's own device id out of the SDK User-Agent:
+/// `NintendoSDK Firmware/<ver> (platform:NX; did:<hex>; eid:lp1)`.
+fn device_id_from_ua(ua: &str) -> String {
+    let Some(i) = ua.find("did:") else { return String::new() };
+    let rest = &ua[i + 4..];
+    rest.split(|c| c == ';' || c == ' ' || c == ')').next().unwrap_or("").to_string()
+}
+
+/// 16 bytes, base64, derived (not stored) from the console's own device id so it is stable across
+/// reboots with no state. Re-derive with a counter until the base64 has no `/` (the client uses it
+/// as a URL path segment; a `/` crashes it).
+fn derive_device_id(did: &str) -> String {
+    use sha2::{Digest, Sha256};
+    for i in 0.. {
+        let sum = Sha256::digest(format!("rustendo/vermillion-device-id/{did}/{i}").as_bytes());
+        let v = STANDARD.encode(&sum[..16]);
+        if !v.contains('/') {
+            return v;
+        }
+    }
+    unreachable!()
+}

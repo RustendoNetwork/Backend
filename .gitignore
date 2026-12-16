@@ -8,4 +8,5 @@
 .env
 # Raw network captures hold tokens and passwords.
 *.jsonl
-
+# Test-only self-signed certificate (no key) for the TLS pin test.
+!crates/rustendo/src/account/testdata/*.pem

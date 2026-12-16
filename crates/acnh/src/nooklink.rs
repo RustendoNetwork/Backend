@@ -50,7 +50,13 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/api/sd/v1/rewards/histories", get(reward_histories))
         .route("/api/sd/v1/life_supports", get(life_supports))
         .route("/api/sd/v1/users/{id}/dream_land_history", get(dream_land_history))
-        .route("/api/sd/v1/legacy_designs", get(legacy_designs))
+        .route("/api/sd/v1/legacy_designs", get(legacy_designs).post(save_legacy_design))
+        .route("/api/sd/v1/legacy_designs/{id}", axum::routing::delete(delete_legacy_design))
+        .route("/api/sd/v1/resorts/me", get(my_resorts))
+        .route("/api/sd/v1/resorts", get(planner_resorts))
+        .route("/api/sd/v1/resorts/{id}/image", get(resort_image))
+        .route("/api/sd/v1/resort_planner_follows/{id}", get(follows))
+        .route("/api/sd/v1/resort_planner_histories/{id}", get(follows).delete(forget_visit))
         .route("/api/sd/v1/{*rest}", axum::routing::any(not_built))
         .layer(axum::middleware::from_fn(error_codes))
 }
@@ -358,9 +364,107 @@ async fn catalog_icon(State(app): S, headers: HeaderMap, Path(name): Path<String
 }
 
 /// Designs scanned from QR codes, waiting to be sent to the game. None until uploads are built.
+/// The user's saved design: `data` is its QR codes, comma separated, as NookLink parses them.
 async fn legacy_designs(State(app): S, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let me = web_user(&app, &headers)?;
+    let saved = app.db.read(|d| d.legacy_designs.get(&me).cloned());
+    let list: Vec<Value> = saved.into_iter().map(|x| json!({ "id": x.id.to_string(), "data": x.codes.join(",") })).collect();
+    Ok(Json(json!({ "legacy_designs": list })))
+}
+
+#[derive(Deserialize)]
+struct NewLegacyDesign {
+    body: Vec<String>,
+}
+
+/// `{body: [qrText]}`: 1 code, or a Pro design's 4. Replaces the user's saved design.
+// shortcut: stored for NookLink only; the game's own `legacy_designs` download is not built yet.
+async fn save_legacy_design(State(app): S, headers: HeaderMap, Json(r): Json<NewLegacyDesign>) -> ApiResult<Json<Value>> {
+    let me = web_user(&app, &headers)?;
+    let valid = |c: &String| c.len() <= 1024 && base64::Engine::decode(&base64::engine::general_purpose::STANDARD, c).is_ok_and(|b| b.len() == 627 || b.len() == 563);
+    if !(r.body.len() == 1 || r.body.len() == 4) || !r.body.iter().all(valid) {
+        return Err(err(StatusCode::BAD_REQUEST, "bad design"));
+    }
+    let id = random_u64() >> 1;
+    app.db.write(|d| d.legacy_designs.insert(me, LegacyDesign { id, codes: r.body }))?;
+    Ok(Json(json!({ "id": id.to_string() })))
+}
+
+/// 1201: no such design (the app then reloads the list).
+async fn delete_legacy_design(State(app): S, headers: HeaderMap, Path(id): Path<String>) -> ApiResult<Response> {
+    let me = web_user(&app, &headers)?;
+    let removed = app.db.write(|d| {
+        let mine = d.legacy_designs.get(&me).is_some_and(|x| x.id.to_string() == id);
+        mine && d.legacy_designs.remove(&me).is_some()
+    })?;
+    Ok(if removed { StatusCode::NO_CONTENT.into_response() } else { (StatusCode::NOT_FOUND, Json(json!({ "code": "1201" }))).into_response() })
+}
+
+/// A user's Happy Home Network page: `{userProfile, resortPlannerProfile, resorts, lastResortUpdatedAt}`.
+/// NookLink merges the two profiles and calls `resorts` its constructions.
+// shortcut: a home's theme, villager and room details live in its binary body, which is not parsed
+// yet: each home shows its picture only.
+fn resort_page(app: &App, user: u64) -> Value {
+    let p: Profile = upload(app, user, "profile").unwrap_or_default();
+    app.db.read(|d| {
+        let Some(u) = d.users.get(&user) else { return json!({ "userProfile": {}, "resortPlannerProfile": {}, "resorts": [], "lastResortUpdatedAt": 0 }) };
+        let name = if p.mPNm.is_empty() { u.name.clone() } else { p.mPNm.clone() };
+        let image = if p.mJpeg.is_empty() { String::new() } else { format!("/api/sd/v1/users/{user}/image") };
+        let planner = u.resort_planner.as_ref().map_or(json!({}), |r| {
+            json!({ "resortPlannerId": r.id.to_string(), "resortPlannerGrade": r.grade, "resortPlannerPromotionColor": r.promotion_color, "resortPlannerPromotionDeco": 0 })
+        });
+        let mut homes: Vec<&Resort> = d.resorts.iter().filter(|r| r.owner == user).collect();
+        homes.sort_by_key(|r| r.order);
+        let last = homes.iter().map(|r| r.updated_at).max().unwrap_or(0);
+        let homes: Vec<Value> = homes
+            .iter()
+            .map(|r| {
+                json!({
+                    "resortId": r.id.to_string(), "createdAt": r.created_at, "structureKind": 0,
+                    "resortImages": [format!("/api/sd/v1/resorts/{}/image", r.id)],
+                    "freeTheme": 0, "npcs": [], "gardenId": 0, "gardenImage": "", "roomNum": 0, "season": 0, "facilityId": 0,
+                })
+            })
+            .collect();
+        json!({ "userProfile": { "name": name, "image": image, "screening": false }, "resortPlannerProfile": planner, "resorts": homes, "lastResortUpdatedAt": last })
+    })
+}
+
+async fn my_resorts(State(app): S, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let me = web_user(&app, &headers)?;
+    Ok(Json(resort_page(&app, me)))
+}
+
+/// Another designer's page, by their designer ID (`?resortPlannerId`).
+async fn planner_resorts(State(app): S, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> ApiResult<Json<Value>> {
     web_user(&app, &headers)?;
-    Ok(Json(json!({ "legacy_designs": [] })))
+    let id: u64 = q.get("resortPlannerId").and_then(|v| v.parse().ok()).ok_or_else(|| err(StatusCode::BAD_REQUEST, "bad resortPlannerId"))?;
+    let owner = app.db.read(|d| planner_owner(d, id)).ok_or_else(|| err(StatusCode::NOT_FOUND, "no such designer"))?;
+    Ok(Json(resort_page(&app, owner)))
+}
+
+/// A home's picture (`web_image1` from the game's upload), for any signed-in player.
+async fn resort_image(State(app): S, headers: HeaderMap, Path(id): Path<u64>) -> ApiResult<Response> {
+    account(&app, &headers)?;
+    if !app.db.read(|d| d.resorts.iter().any(|r| r.id == id)) {
+        return Err(err(StatusCode::NOT_FOUND, "no such home"));
+    }
+    jpeg(std::fs::read(app.dir.join("resorts").join(id.to_string()).join("web_image1.bin")).unwrap_or_default())
+}
+
+/// Designers the user follows (`resort_planner_follows`), or whose homes they viewed lately
+/// (`resort_planner_histories`): both `{resortPlanners}`.
+// shortcut: neither following nor visits are stored yet, so both lists are empty and
+// follow/unfollow answer 3005.
+async fn follows(State(app): S, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    web_user(&app, &headers)?;
+    Ok(Json(json!({ "resortPlanners": [] })))
+}
+
+/// Removes a designer from the recently viewed list (`?id=`); there is nothing stored to remove.
+async fn forget_visit(State(app): S, headers: HeaderMap) -> ApiResult<StatusCode> {
+    web_user(&app, &headers)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // What the game uploads. Keys are the game's; everything defaults so older saves still load.
@@ -807,6 +911,42 @@ mod tests {
         let b = chat_body(1, 1, &"a".repeat(34).chars().chain("🍑🍑".chars()).collect::<String>());
         let units: Vec<u16> = b[16..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         assert_eq!((units[33], units[34], units[35]), (u16::from(b'a'), 0, 0));
+    }
+
+    #[tokio::test]
+    async fn designs_from_qr_codes_and_happy_home_page() {
+        use base64::Engine;
+        let (app, keys) = app();
+        let id_token = keys.sign(&Claims::new("id_token", "x", "rustendo-companion", 60, Some(1_000_001)), None).unwrap();
+        let (_, u) = call(&app, "POST", "/api/v1/users", Some(&id_token), Some(json!({"name": "Player", "birth_month": 1, "birth_date": 2}))).await;
+        let uid = u["id"].as_u64().unwrap();
+        let (_, auth) = web(&app, "POST", "/api/sd/v1/auth_token", &id_token, None, Some(json!({"userId": uid.to_string()}))).await;
+        let token = auth["token"].as_str().unwrap();
+        let get = |uri: &'static str| web(&app, "GET", uri, &id_token, Some(token), None);
+
+        assert_eq!(get("/api/sd/v1/legacy_designs").await.1, json!({ "legacy_designs": [] }));
+        let b64 = |n: usize| base64::engine::general_purpose::STANDARD.encode(vec![0x40u8; n]);
+        let bad = json!({ "body": [b64(10)] });
+        assert_eq!(web(&app, "POST", "/api/sd/v1/legacy_designs", &id_token, Some(token), Some(bad)).await.0, StatusCode::BAD_REQUEST);
+        let pro = json!({ "body": [b64(563), b64(563), b64(563), b64(563)] });
+        assert_eq!(web(&app, "POST", "/api/sd/v1/legacy_designs", &id_token, Some(token), Some(pro)).await.0, StatusCode::OK);
+        let normal = json!({ "body": [b64(627)] });
+        let (_, saved) = web(&app, "POST", "/api/sd/v1/legacy_designs", &id_token, Some(token), Some(normal)).await;
+        let (_, list) = get("/api/sd/v1/legacy_designs").await;
+        assert_eq!(list["legacy_designs"], json!([{ "id": saved["id"], "data": b64(627) }]), "a new design replaces the old");
+        let one = format!("/api/sd/v1/legacy_designs/{}", saved["id"].as_str().unwrap());
+        assert_eq!(web(&app, "DELETE", &one, &id_token, Some(token), None).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(web(&app, "DELETE", &one, &id_token, Some(token), None).await, (StatusCode::NOT_FOUND, json!({ "code": "1201" })));
+
+        let (status, page) = get("/api/sd/v1/resorts/me?language=en-US").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!((page["userProfile"]["name"].as_str(), page["resorts"].clone()), (Some("Player"), json!([])));
+        assert_eq!(get("/api/sd/v1/resorts?resortPlannerId=999&language=en-US").await.0, StatusCode::NOT_FOUND);
+        let follows = format!("/api/sd/v1/resort_planner_follows/{uid}");
+        assert_eq!(web(&app, "GET", &follows, &id_token, Some(token), None).await.1, json!({ "resortPlanners": [] }));
+        let viewed = format!("/api/sd/v1/resort_planner_histories/{uid}");
+        assert_eq!(web(&app, "GET", &viewed, &id_token, Some(token), None).await.1, json!({ "resortPlanners": [] }));
+        assert_eq!(web(&app, "DELETE", &format!("{viewed}?id=5"), &id_token, Some(token), None).await.0, StatusCode::NO_CONTENT);
     }
 
     #[tokio::test]

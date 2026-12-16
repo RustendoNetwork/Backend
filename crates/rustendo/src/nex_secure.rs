@@ -84,10 +84,36 @@ pub async fn run() -> anyhow::Result<()> {
 }
 
 /// `POST /internal/messages/{pid}`: body = DeliverMessage parameters (`messaging`) in base64,
-/// pushed to the player's connection. 204 sent, 409 player not online. Needs `X-Internal-Key`; 404 otherwise.
+/// pushed to the player's connection. 204 sent, 409 player not online.
+/// `POST /internal/udp-seen`: `{"ip": "1.2.3.4", "port": 5}` from the NAT check (nncs), the UDP
+/// endpoint a player's Pia probed from; joiners are handed that port. 204, 400 bad body.
+/// Both need `X-Internal-Key`; 404 otherwise.
 fn internal_routes(secure: Arc<SecureServer>, key: String) -> axum::Router {
     use axum::{extract::Path, http::{HeaderMap, StatusCode}, routing::post};
-    axum::Router::new().route(
+    #[derive(serde::Deserialize)]
+    struct Seen {
+        ip: std::net::Ipv4Addr,
+        port: u16,
+    }
+    let (seen_key, seen_secure) = (key.clone(), secure.clone());
+    axum::Router::new()
+        .route(
+            "/internal/udp-seen",
+            post(move |headers: HeaderMap, body: axum::body::Bytes| async move {
+                let given = headers.get("x-internal-key").and_then(|v| v.to_str().ok()).unwrap_or("");
+                if !crate::util::ct_eq(&seen_key, given) {
+                    return StatusCode::NOT_FOUND;
+                }
+                match serde_json::from_slice::<Seen>(&body) {
+                    Ok(s) => {
+                        seen_secure.note_udp(s.ip, s.port);
+                        StatusCode::NO_CONTENT
+                    }
+                    Err(_) => StatusCode::BAD_REQUEST,
+                }
+            }),
+        )
+        .route(
         "/internal/messages/{pid}",
         post(move |Path(pid): Path<u64>, headers: HeaderMap, body: axum::body::Bytes| async move {
             let given = headers.get("x-internal-key").and_then(|v| v.to_str().ok()).unwrap_or("");

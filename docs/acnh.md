@@ -96,6 +96,7 @@ by codeword (not captured: no visitor in this run).
 | `POST /api/v1/users` (id_token) | `{name, birth_month, birth_date}` | `{id, password}` |
 | `POST /api/v1/auth_token` (id_token) | `{id: int, password: str}` | `{token: str, expire_at: int ms}` |
 | `PUT /api/v1/users/{id}/land` | `{id, password}` of the island | `{}` |
+| `POST /api/v1/emigrations` (id_token) | `{land_id, my_user_id, user_ids: [int]}` | `{land: {id, password}, users: [{id, password}]}`: new passwords, same ids |
 | `PUT /api/v1/users/{id}/profile`, `/lands/{id}/profile` | binary | `{id, digest, created_at}` |
 | `POST /api/v1/notification_tokens` | `{token: str}` | `{}` |
 | `GET /api/v1/friend_requests?type=send\|receive` | | `{count, friend_requests: [{id, user_id, sent_at, meta: bin}]}` |
@@ -123,7 +124,6 @@ by codeword (not captured: no visitor in this run).
 Rows not seen in the capture take their response keys from the game's own parser (the `$.key`
 paths next to each call in the recompiled code). Other paths in the game: `designs` (upload),
 `dream_lands` (upload, feedback, storage), `resorts`, `resort_planners`, `legacy_designs`,
-`emigrations` (`{land: {id, password}, users: [{id, password}]}`),
 `rewards/delete`, `dream_land_histories/{id}`.
 
 ## Nintendo Switch Online app token (`znc`)
@@ -180,6 +180,12 @@ bodies are MessagePack maps with NookLink's own keys:
 | `GET users/{id}/dream_land` | dream address; "not found" (3005) means none (Rustendo: always 3005) |
 | `GET users/{id}/dream_land_history` | `{histories: [...]}`, sorted by `visitedAt` (Rustendo: empty) |
 | `GET legacy_designs` | `{legacy_designs: [{id, data}]}` |
+| `POST legacy_designs` `{body: [qrText]}` | saves a design from QR codes (1, or 4 for Pro): each code's data codewords in base64, 627 or 563 bytes; `data` above is them comma separated (Rustendo: one per user, the game cannot download it yet) |
+| `DELETE legacy_designs/{id}` | 204; 1201 when there is no such design |
+| `GET resorts/me?language`, `resorts?resortPlannerId&language` | `{userProfile: {name, image, screening}, resortPlannerProfile: {resortPlannerId, resortPlannerGrade, resortPlannerPromotionColor, resortPlannerPromotionDeco}, resorts: [{resortId, createdAt, structureKind, resortImages, freeTheme, npcs, gardenId, gardenImage, roomNum, season, facilityId}], lastResortUpdatedAt}` (Rustendo: the homes' pictures only, their details are in the unparsed body) |
+| `GET resorts/{id}/image` (cookie) | a home's picture (Rustendo's address, the game's `web_image1`) |
+| `GET resort_planner_follows/{userId}` | `{resortPlanners: [...]}` (Rustendo: empty); `POST` `{id}` and `DELETE ?id=` follow and unfollow (not built) |
+| `GET resort_planner_histories/{userId}` | recently viewed designers, `{resortPlanners: [...]}` (Rustendo: empty, visits are not stored); `DELETE ?id=` removes one (204) |
 | `GET emoticons` | `{language, emoticons: [{label, name, url}]}`: every reaction in the game |
 | `GET catalog_items`, `catalog_items/latest` | `{items: [{unique_id, label, kind_id, ui_category, small_genre, color1, color2, price, can_sell, catalog_type, icon}], is_…}`; `{items: [{unique_id}], updated_at}` |
 | `GET /resources/catalog/icon/{model}` (cookie) | the item's picture (the web app builds this address itself) |
@@ -279,8 +285,8 @@ What points buy, and how a bought item reaches the game, is not known yet:
 - So `reward_items` lists the items, but exchanging them (`POST rewards`) is not built yet.
 
 Not built (answer 3005): reactions into the game (`POST messages` type `emoticon`, below), catalog
-favorites (`POST`/`DELETE`), remake and color variants, exchanging Nook Points, life supports
-and resort planner.
+favorites (`POST`/`DELETE`), remake and color variants, exchanging Nook Points, life supports,
+following designers and keeping viewed designers.
 
 ## NookLink chat (read from the game's code, 3.0.3)
 

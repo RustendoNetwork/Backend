@@ -10,6 +10,7 @@ anyhow = "1"
 argon2 = "0.5"
 axum = { version = "0.8", features = ["http2"] }
 base64 = "0.22"
+futures-core = "0.3"
 md-5 = "0.10"
 rand_core = { version = "0.6", features = ["getrandom"] }
 rustendo-acnh = { path = "../acnh" }
@@ -19,11 +20,13 @@ rustendo-npln = { path = "../npln" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_urlencoded = "0.7"
 sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
+x509-cert = { version = "0.2", default-features = false }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

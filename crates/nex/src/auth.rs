@@ -49,6 +49,10 @@ struct IdClaims {
     typ: String,
 }
 
+fn hex(key: &[u8]) -> String {
+    key.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -120,17 +124,15 @@ impl AuthServer {
         let mut r = Reader::new(params);
         let token = r.string().and_then(|_| token_from_holder(&mut r)).map_err(|_| code::INVALID_ARGUMENT)?;
         let pid = self.verify(&token).ok_or(code::INVALID_TOKEN)?;
-        // shortcut: LoginEx has no field for the client key, and how a Switch client derives
-        // it here is unknown, so it cannot open this ticket yet. Switch titles seen so far use
-        // ValidateAndRequestTicketWithParam, which returns the key.
-        let (ticket, _key) = self.issue(pid);
+        let (ticket, key) = self.issue(pid);
         let mut w = Writer::new();
         w.u32(code::SUCCESS).u64(pid).buffer(&ticket);
         // shortcut: RVConnectionData (NEX 4): url, special protocols list, special url, time.
         w.structure(1, |w| {
             w.string(&self.secure_url).u32(0).string("").u64(datetime(now()));
         });
-        w.string(&self.server_name);
+        // NEX 4 (Mario Kart 8 Deluxe) reads one more string: the key that opens the ticket, as hex.
+        w.string(&self.server_name).string(&hex(&key));
         Ok(w.0)
     }
 
@@ -147,12 +149,11 @@ impl AuthServer {
             .map_err(|_| code::INVALID_ARGUMENT)?;
         let pid = self.verify(&token).ok_or(code::INVALID_TOKEN)?;
         let (ticket, key) = self.issue(pid);
-        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
         let mut w = Writer::new();
         // shortcut: result layout pid, ticket, server URL, server time, server name, source key.
         w.structure(1, |w| {
             w.u64(pid).buffer(&ticket).string(&self.secure_url).u64(datetime(now()));
-            w.string(&self.server_name).string(&hex);
+            w.string(&self.server_name).string(&hex(&key));
         });
         Ok(w.0)
     }
@@ -252,6 +253,19 @@ mod tests {
         let Response::Success { body, .. } = Response::decode(&s.handle(&req.encode()).unwrap()).unwrap() else { panic!() };
         let mut r = Reader::new(&body);
         assert_eq!((r.u32().unwrap(), r.u64().unwrap()), (code::SUCCESS, 1_800_000_007));
+        let sealed = r.buffer().unwrap().to_vec();
+        r.structure(|r, _| {
+            r.string()?;
+            r.u32()?;
+            r.string()?;
+            r.u64()
+        })
+        .unwrap();
+        assert_eq!(r.string().unwrap(), "rustendo");
+        let hex_key = r.string().unwrap();
+        let key: Vec<u8> = (0..64).step_by(2).map(|i| u8::from_str_radix(&hex_key[i..i + 2], 16).unwrap()).collect();
+        assert_eq!(Ticket::open(&key, &sealed).unwrap().target_pid, 2);
+        assert!(r.remaining().is_empty());
 
         let req = Request { protocol: PROTOCOL, call_id: 2, method: 99, params: vec![] };
         let resp = Response::decode(&s.handle(&req.encode()).unwrap()).unwrap();

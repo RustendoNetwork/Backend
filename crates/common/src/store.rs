@@ -1,6 +1,12 @@
 use anyhow::Context;
 use serde::{Serialize, de::DeserializeOwned};
-use std::{path::PathBuf, sync::Mutex};
+use std::{
+    path::PathBuf,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 use tokio_postgres::{Client, Config, NoTls, config::SslMode};
 
 /// Whole-document store: all data in memory, saved in full after every change.
@@ -16,6 +22,11 @@ use tokio_postgres::{Client, Config, NoTls, config::SslMode};
 pub struct JsonStore<T> {
     path: PathBuf,
     data: Mutex<T>,
+    /// Changes made so far: bumped under `data` by every write.
+    changes: AtomicU64,
+    /// The `changes` count the last successful save carried. Held for the whole save, so saves
+    /// run one at a time while reads and writes to `data` go on.
+    saved: Mutex<u64>,
     pg: Option<Pg>,
     sqlite: Option<Sqlite>,
 }
@@ -113,6 +124,14 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
 }
 
+/// Runs blocking work off the async workers where the runtime allows (multi-thread), else in place.
+fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
 impl<T: Serialize + DeserializeOwned + Default> JsonStore<T> {
     pub fn open(path: PathBuf) -> anyhow::Result<Self> {
         match crate::util::env_opt("DATABASE_URL") {
@@ -142,7 +161,11 @@ impl<T: Serialize + DeserializeOwned + Default> JsonStore<T> {
     /// A JSON file store whatever the build and `DATABASE_URL` say (tests, tools).
     pub fn open_file(path: PathBuf) -> anyhow::Result<Self> {
         let data = Self::read_file(&path)?;
-        Ok(JsonStore { path, data: Mutex::new(data), pg: None, sqlite: None })
+        Ok(Self::new(path, data, None, None))
+    }
+
+    fn new(path: PathBuf, data: T, pg: Option<Pg>, sqlite: Option<Sqlite>) -> Self {
+        JsonStore { path, data: Mutex::new(data), changes: AtomicU64::new(0), saved: Mutex::new(0), pg, sqlite }
     }
 
     #[cfg(feature = "sqlite")]
@@ -163,7 +186,7 @@ impl<T: Serialize + DeserializeOwned + Default> JsonStore<T> {
             Err(rusqlite::Error::QueryReturnedNoRows) => (Self::read_file(&path)?, path.exists()),
             Err(e) => return Err(e.into()),
         };
-        let store = JsonStore { path, data: Mutex::new(data), pg: None, sqlite: Some(Sqlite { conn: Mutex::new(conn), name }) };
+        let store = Self::new(path, data, None, Some(Sqlite { conn: Mutex::new(conn), name }));
         if import {
             store.write(|_| ())?;
             tracing::info!("sqlite: imported {} into {}", store.path.display(), db.display());
@@ -183,7 +206,7 @@ impl<T: Serialize + DeserializeOwned + Default> JsonStore<T> {
             }
         };
         tracing::info!("store {} in PostgreSQL", pg.name);
-        Ok(JsonStore { path, data: Mutex::new(data), pg: Some(pg), sqlite: None })
+        Ok(Self::new(path, data, Some(pg), None))
     }
 
     pub fn read<R>(&self, f: impl FnOnce(&T) -> R) -> R {
@@ -192,32 +215,47 @@ impl<T: Serialize + DeserializeOwned + Default> JsonStore<T> {
 
     /// Changes the data and saves it before returning. If saving fails the change stays in
     /// memory and goes out with the next successful save (each save is the whole document).
+    ///
+    /// The data lock is let go before the save, so reads (every signed-in request) never wait on
+    /// the database; writes that pile up behind one save all go out together in the next.
     pub fn write<R>(&self, f: impl FnOnce(&mut T) -> R) -> anyhow::Result<R> {
-        let mut data = self.data.lock().unwrap();
-        let r = f(&mut data);
-        if let Some(db) = &self.sqlite {
-            db.save(&serde_json::to_string(&*data)?)?;
-            return Ok(r);
-        }
-        match &self.pg {
-            Some(pg) => {
-                let doc = serde_json::to_string(&*data)?;
-                block_on(pg.with(async |c| {
-                    c.execute(
-                        "INSERT INTO rustendo_documents (name, data) VALUES ($1, $2::text::jsonb)
-                         ON CONFLICT (name) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
-                        &[&pg.name, &doc],
-                    )
-                    .await
-                }))?;
-            }
-            None => {
-                let tmp = self.path.with_extension("tmp");
-                std::fs::write(&tmp, serde_json::to_vec(&*data)?)?;
-                std::fs::rename(&tmp, &self.path)?;
-            }
-        }
+        let (r, mine) = {
+            let mut data = self.data.lock().unwrap();
+            let r = f(&mut data);
+            (r, self.changes.fetch_add(1, Ordering::SeqCst) + 1)
+        };
+        blocking(|| self.save(mine))?;
         Ok(r)
+    }
+
+    /// Saves the whole document unless a save since change `mine` already carried it.
+    fn save(&self, mine: u64) -> anyhow::Result<()> {
+        let mut saved = self.saved.lock().unwrap();
+        if *saved >= mine {
+            return Ok(());
+        }
+        let (doc, upto) = {
+            let data = self.data.lock().unwrap();
+            (serde_json::to_string(&*data)?, self.changes.load(Ordering::SeqCst))
+        };
+        if let Some(db) = &self.sqlite {
+            db.save(&doc)?;
+        } else if let Some(pg) = &self.pg {
+            tokio::runtime::Handle::current().block_on(pg.with(async |c| {
+                c.execute(
+                    "INSERT INTO rustendo_documents (name, data) VALUES ($1, $2::text::jsonb)
+                     ON CONFLICT (name) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+                    &[&pg.name, &doc],
+                )
+                .await
+            }))?;
+        } else {
+            let tmp = self.path.with_extension("tmp");
+            std::fs::write(&tmp, doc)?;
+            std::fs::rename(&tmp, &self.path)?;
+        }
+        *saved = upto;
+        Ok(())
     }
 }
 
@@ -225,6 +263,25 @@ impl<T: Serialize + DeserializeOwned + Default> JsonStore<T> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    /// Writes racing each other all land, though saves coalesce.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_writes_all_saved() {
+        let path = std::env::temp_dir().join(format!("rustendo-store-{}.json", crate::util::random_u64()));
+        let store = std::sync::Arc::new(JsonStore::<BTreeMap<String, u64>>::open_file(path.clone()).unwrap());
+        let tasks: Vec<_> = (0..64u64)
+            .map(|i| {
+                let s = store.clone();
+                tokio::spawn(async move { s.write(|d| d.insert(i.to_string(), i)).unwrap() })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let again = JsonStore::<BTreeMap<String, u64>>::open_file(path.clone()).unwrap();
+        assert_eq!(again.read(|d| d.len()), 64);
+        let _ = std::fs::remove_file(path);
+    }
 
     #[cfg(feature = "sqlite")]
     #[test]

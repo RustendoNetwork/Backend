@@ -35,6 +35,18 @@ pub mod nat {
     pub const REPORT_NAT_TRAVERSAL_RESULT_DETAIL: u32 = 7;
 }
 
+/// Utility (protocol 110). Mario Kart 8 Deluxe asks for its integer settings right after
+/// registering and stops with 2306-0103 when refused.
+pub mod utility {
+    pub const PROTOCOL: u16 = 110;
+    /// A title asks once, when an account first goes online, and keeps the id: -> u64 id, and
+    /// -> {u64 id, u64 password}.
+    pub const ACQUIRE_NEX_UNIQUE_ID: u32 = 1;
+    pub const ACQUIRE_NEX_UNIQUE_ID_WITH_PASSWORD: u32 = 2;
+    pub const GET_INTEGER_SETTINGS: u32 = 7;
+    pub const GET_STRING_SETTINGS: u32 = 8;
+}
+
 pub mod method {
     pub const REGISTER: u32 = 1;
     pub const REQUEST_CONNECTION_DATA: u32 = 2;
@@ -151,7 +163,13 @@ pub struct SecureServer {
     aliases: Mutex<HashMap<u64, u64>>,
     /// DataStore objects; DataStore calls are not implemented without one.
     datastore: std::sync::OnceLock<Box<dyn crate::datastore::Backend>>,
+    ranking: crate::ranking::Ranking,
+    /// UDP endpoint the NAT check last saw from each address, and when: Pia's real port.
+    udp_seen: Mutex<HashMap<std::net::Ipv4Addr, (u16, std::time::Instant)>>,
 }
+
+/// How long a NAT check observation stands for a player's UDP port.
+const UDP_SEEN_FOR: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl SecureServer {
     pub fn new(secure_key: Vec<u8>) -> Self {
@@ -168,6 +186,38 @@ impl SecureServer {
             push_sink: std::sync::OnceLock::new(),
             aliases: Mutex::default(),
             datastore: std::sync::OnceLock::new(),
+            ranking: Default::default(),
+            udp_seen: Mutex::default(),
+        }
+    }
+
+    fn unique_id_password(&self, pid: u64) -> u64 {
+        use hmac::Mac;
+        let mut mac = hmac::Hmac::<md5::Md5>::new_from_slice(&self.secure_key).expect("HMAC takes any key length");
+        mac.update(b"nex unique id password");
+        mac.update(&pid.to_le_bytes());
+        u64::from_le_bytes(mac.finalize().into_bytes()[..8].try_into().unwrap())
+    }
+
+    /// The NAT check saw a probe from `ip:port`: that is the port the player's Pia uses.
+    pub fn note_udp(&self, ip: std::net::Ipv4Addr, port: u16) {
+        self.udp_seen.lock().unwrap().insert(ip, (port, std::time::Instant::now()));
+    }
+
+    /// A host's station URLs as a joiner needs them. Over WebSocket they carry the host's TCP
+    /// port, which no peer can reach over UDP, and Mario Kart 8 Deluxe never corrects it; the
+    /// NAT check saw the real one, so every URL gets that port.
+    /// shortcut: matched by address only, so two players behind one address (one LAN, or two
+    /// games on one machine) share the last one seen; tell them apart once a title needs it.
+    fn with_udp_port(&self, urls: Vec<String>) -> Vec<String> {
+        let seen = self.udp_seen.lock().unwrap();
+        let port = urls.iter().find_map(|u| {
+            let ip = url_param(u, "address")?.parse().ok()?;
+            seen.get(&ip).filter(|(_, at)| at.elapsed() < UDP_SEEN_FOR).map(|(port, _)| *port)
+        });
+        match port {
+            Some(port) => urls.iter().map(|u| set_url_param(u, "port", &port.to_string())).collect(),
+            None => urls,
         }
     }
 
@@ -320,6 +370,23 @@ impl SecureServer {
             protocol::MATCHMAKING | protocol::MATCHMAKING_EXT | protocol::MATCHMAKE_EXTENSION => {
                 self.call_matchmaking(pid, req.protocol, req.method, &req.params)
             }
+            // (settings index) -> Map<u16, value>.
+            // shortcut: always an empty map (u32 count 0), so the game keeps its built-in values; fill in once
+            // a capture shows which settings it reads.
+            crate::ranking::PROTOCOL => self.ranking.call(pid, req.method, &req.params),
+            // The id is the pid, stable across sessions with nothing to store; its password is
+            // derived from the server's key so it is the same each time and not guessable.
+            utility::PROTOCOL if req.method == utility::ACQUIRE_NEX_UNIQUE_ID => Ok(Writer::new().u64(pid).0.to_vec()),
+            utility::PROTOCOL if req.method == utility::ACQUIRE_NEX_UNIQUE_ID_WITH_PASSWORD => {
+                let mut w = Writer::new();
+                w.structure(0, |w| {
+                    w.u64(pid).u64(self.unique_id_password(pid));
+                });
+                Ok(w.0)
+            }
+            utility::PROTOCOL if matches!(req.method, utility::GET_INTEGER_SETTINGS | utility::GET_STRING_SETTINGS) => {
+                Ok(Writer::new().u32(0).0.to_vec())
+            }
             _ => Err(Some(code::NOT_IMPLEMENTED)),
         }
         .map_err(|e| e.unwrap_or(code::INVALID_ARGUMENT));
@@ -402,9 +469,10 @@ impl SecureServer {
         let (s, notice) = {
             let mut mm = self.matchmaker.lock().unwrap();
             let s = mm.auto_matchmake(pid, criteria, targets, template, Self::new_session_key())?.clone();
-            // A session we did not create is one we joined.
-            let joined = s.gathering.owner_pid != pid;
-            (s.clone(), if joined { Self::joined_notice(&mm, s.gathering.id, pid, message) } else { Vec::new() })
+            // The creator of a new session is told of its own arrival too: Mario Kart 8 Deluxe's
+            // Pia waits for it before hosting, and gives up with a communication error without it.
+            let notice = Self::joined_notice(&mm, s.gathering.id, pid, message);
+            (s, notice)
         };
         for (to, e) in notice {
             self.notify(&to, &e);
@@ -621,6 +689,59 @@ impl SecureServer {
                 let p = UpdateParam::read(&mut r).map_err(bad)?;
                 self.matchmaker.lock().unwrap().update_part(pid, &p).map_err(Some)?;
             }
+            (protocol::MATCHMAKE_EXTENSION, m::MODIFY_CURRENT_GAME_ATTRIBUTE) => {
+                let (gid, index, value) = (r.u32().map_err(bad)?, r.u32().map_err(bad)?, r.u32().map_err(bad)?);
+                self.matchmaker.lock().unwrap().set_attribute(gid, pid, index, value).map_err(Some)?;
+            }
+            (protocol::MATCHMAKE_EXTENSION, m::UPDATE_PROGRESS_SCORE) => {
+                let (gid, score) = (r.u32().map_err(bad)?, r.u8().map_err(bad)?);
+                self.matchmaker.lock().unwrap().set_progress(gid, pid, score).map_err(Some)?;
+            }
+            (protocol::MATCHMAKE_EXTENSION, m::FIND_MATCHMAKE_SESSION_BY_SINGLE_ID) => {
+                let gid = r.u32().map_err(bad)?;
+                self.matchmaker.lock().unwrap().public_view(gid).map_err(Some)?.write(&mut w);
+            }
+            // -> [{pid, gid, game mode, first attribute}] for each asked player in a session.
+            (protocol::MATCHMAKE_EXTENSION, m::GET_PLAYING_SESSION) => {
+                let pids = r.list(|r| r.u64()).map_err(bad)?;
+                let include_self = r.bool().map_err(bad)?;
+                let mm = self.matchmaker.lock().unwrap();
+                let mut found = Vec::new();
+                for &p in pids.iter().take(100).filter(|&&p| include_self || p != pid) {
+                    if let Some(e) = mm.sessions_of(p).into_iter().filter_map(|g| mm.get(g)).next() {
+                        let s = &e.session;
+                        found.push((p, s.gathering.id, s.game_mode, s.attributes.first().copied().unwrap_or(0)));
+                    }
+                }
+                w.list(&found, |w, &(p, gid, mode, attr)| {
+                    w.structure(0, |w| {
+                        w.u64(p).u32(gid).u32(mode).u32(attr);
+                    });
+                });
+            }
+            (protocol::MATCHMAKE_EXTENSION, m::FRIEND_ROOMS) => {
+                w.u32(0);
+            }
+            // shortcut: the session URL and the ownership update are acknowledged, not acted on:
+            // stations come from Register/ReplaceURL, and owners change through the migration below.
+            (protocol::MATCHMAKING, m::UPDATE_SESSION_URL | m::UPDATE_GATHERING_OWNERSHIP) => {
+                w.bool(true);
+            }
+            (protocol::MATCHMAKING, m::MIGRATE_GATHERING_OWNERSHIP) => {
+                let gid = r.u32().map_err(bad)?;
+                let candidates = r.list(|r| r.u64()).map_err(bad)?;
+                let moved = self.matchmaker.lock().unwrap().migrate_owner(gid, pid, &candidates).map_err(Some)?;
+                if let Some((owner, everyone)) = moved {
+                    let event = NotificationEvent {
+                        source_pid: pid,
+                        kind: notification::kind::OWNERSHIP_CHANGED,
+                        param1: gid as u64,
+                        param2: owner,
+                        ..Default::default()
+                    };
+                    self.notify(&everyone, &event);
+                }
+            }
             // gid -> true; the owner ends the session (ACNH: closing the gates).
             (protocol::MATCHMAKING, m::UNREGISTER_GATHERING) => {
                 let gid = r.u32().map_err(bad)?;
@@ -656,6 +777,7 @@ impl SecureServer {
                 let host = self.matchmaker.lock().unwrap().get(gid).map(|e| e.session.gathering.host_pid);
                 let host = host.ok_or(Some(crate::matchmaking::code::SESSION_VOID))?;
                 let urls = self.stations.lock().unwrap().get(&host).map(|s| s.urls.clone()).unwrap_or_default();
+                let urls = self.with_udp_port(urls);
                 w.list(&urls, |w, u| {
                     w.string(u);
                 });
@@ -828,6 +950,13 @@ mod tests {
         let body = rmc(&s, b, &p2, protocol::MATCHMAKING, m::GET_SESSION_URLS, w.0.clone()).unwrap();
         let urls = Reader::new(&body).list(|r| r.string()).unwrap();
         assert_eq!(urls[0], "prudp:/address=10.0.0.1;port=5000;PID=1;RVCID=1", "the host's local URL, with its ids");
+        // Once the NAT check has seen the host's public address, every URL carries the UDP port it saw.
+        s.note_udp("1.1.1.1".parse().unwrap(), 61000);
+        let body = rmc(&s, b, &p2, protocol::MATCHMAKING, m::GET_SESSION_URLS, w.0.clone()).unwrap();
+        let bridged = Reader::new(&body).list(|r| r.string()).unwrap();
+        assert_eq!(bridged.len(), urls.len());
+        assert!(bridged.iter().all(|u| url_param(u, "port") == Some("61000")), "{bridged:?}");
+        assert!(urls.iter().any(|u| url_param(u, "address") == Some("1.1.1.1")), "the public URL is the observed address: {urls:?}");
         assert_eq!(rmc(&s, b, &p2, protocol::MATCHMAKE_EXTENSION, m::CLOSE_PARTICIPATION, w.0.clone()), Err(mm::PERMISSION_DENIED));
 
         // Host disconnects: player 2 takes over and can close the session.
@@ -849,6 +978,13 @@ mod tests {
         assert_eq!(gone, Err(mm::SESSION_VOID));
 
         assert_eq!(rmc(&s, b, &p2, 999, 1, vec![]), Err(code::NOT_IMPLEMENTED));
+        assert_eq!(rmc(&s, b, &p2, utility::PROTOCOL, utility::GET_INTEGER_SETTINGS, vec![1, 0, 0, 0]), Ok(vec![0; 4]));
+        assert_eq!(rmc(&s, b, &p2, utility::PROTOCOL, utility::ACQUIRE_NEX_UNIQUE_ID, vec![]), Ok(2u64.to_le_bytes().to_vec()));
+        let info = |p: &Connection| rmc(&s, b, p, utility::PROTOCOL, utility::ACQUIRE_NEX_UNIQUE_ID_WITH_PASSWORD, vec![]).unwrap();
+        let read = |body: Vec<u8>| Reader::new(&body).structure(|r, _| Ok((r.u64()?, r.u64()?))).unwrap();
+        let (id, password) = read(info(&p2));
+        assert_eq!((id, read(info(&p2)).1), (2, password), "the same id and password each time");
+        assert_ne!(read(info(&p1)).1, password, "another player's password differs");
         assert_eq!(rmc(&s, b, &p2, protocol::MATCHMAKE_EXTENSION, m::CREATE_MATCHMAKE_SESSION, vec![1, 2]), Err(code::INVALID_ARGUMENT));
     }
 
@@ -922,6 +1058,77 @@ mod tests {
     }
 
     #[test]
+    fn mario_kart_lobby_methods() {
+        use crate::matchmaking::{CreateParam, JoinParam, code as mm, method as m, tests::session};
+        use crate::notification::kind;
+        let s = SecureServer::new(KEY.to_vec());
+        let mut pushes = s.take_pushes().unwrap();
+        let (a, b): (SocketAddr, SocketAddr) = ("1.1.1.1:1".parse().unwrap(), "2.2.2.2:2".parse().unwrap());
+        let (p1, p2) = (player(1), player(2));
+        s.event(a, &p1, Event::Connected);
+        s.event(b, &p2, Event::Connected);
+        let ext = |addr, p: &Connection, method, w: Writer| rmc(&s, addr, p, protocol::MATCHMAKE_EXTENSION, method, w.0);
+
+        let mut room = session(4, 1, vec![]);
+        room.user_password_enabled = true;
+        room.user_password = "1234".into();
+        let mut w = Writer::new();
+        CreateParam { session: room, ..Default::default() }.write(&mut w);
+        let gid = MatchmakeSession::read(&mut Reader::new(&ext(a, &p1, m::CREATE_MATCHMAKE_SESSION_WITH_PARAM, w).unwrap())).unwrap().gathering.id;
+        let mut w = Writer::new();
+        JoinParam { gid, user_password: "1234".into(), ..Default::default() }.write(&mut w);
+        ext(b, &p2, m::JOIN_MATCHMAKE_SESSION_WITH_PARAM, w).unwrap();
+
+        // The owner sets an attribute; a guest may not.
+        let attr = |v: u32| {
+            let mut w = Writer::new();
+            w.u32(gid).u32(2).u32(v);
+            w
+        };
+        assert_eq!(ext(a, &p1, m::MODIFY_CURRENT_GAME_ATTRIBUTE, attr(7)), Ok(vec![]));
+        assert_eq!(ext(b, &p2, m::MODIFY_CURRENT_GAME_ATTRIBUTE, attr(8)), Err(mm::PERMISSION_DENIED));
+        let mut w = Writer::new();
+        w.u32(gid).u8(50);
+        assert_eq!(ext(b, &p2, m::UPDATE_PROGRESS_SCORE, w), Ok(vec![]));
+
+        // Looked up by id, without its key or password.
+        let mut w = Writer::new();
+        w.u32(gid);
+        let found = MatchmakeSession::read(&mut Reader::new(&ext(b, &p2, m::FIND_MATCHMAKE_SESSION_BY_SINGLE_ID, w).unwrap())).unwrap();
+        assert_eq!((found.attributes[2], found.progress_score, found.session_key.len(), found.user_password.as_str()), (7, 50, 0, ""));
+
+        // Where players 1, 2 and 9 play, asked by 2 without itself.
+        let mut w = Writer::new();
+        w.list(&[1u64, 2, 9], |w, p| {
+            w.u64(*p);
+        });
+        w.bool(false);
+        let body = ext(b, &p2, m::GET_PLAYING_SESSION, w).unwrap();
+        let mut r = Reader::new(&body);
+        let got = r.list(|r| r.structure(|r, _| Ok((r.u64()?, r.u32()?, r.u32()?, r.u32()?)))).unwrap();
+        assert_eq!(got, [(1, gid, found.game_mode, found.attributes[0])]);
+
+        // Ownership moves to the first candidate taking part; everyone is told.
+        while pushes.try_recv().is_ok() {}
+        let mut w = Writer::new();
+        w.u32(gid).list(&[9u64, 2], |w, p| {
+            w.u64(*p);
+        });
+        w.bool(true);
+        assert_eq!(rmc(&s, a, &p1, protocol::MATCHMAKING, m::MIGRATE_GATHERING_OWNERSHIP, w.0), Ok(vec![]));
+        assert_eq!(s.matchmaker.lock().unwrap().get(gid).unwrap().session.gathering.owner_pid, 2);
+        let told: Vec<_> = std::iter::from_fn(|| pushes.try_recv().ok())
+            .map(|(to, msg)| (to, NotificationEvent::read(&mut Reader::new(&Request::decode(&msg).unwrap().params)).unwrap().kind))
+            .collect();
+        assert_eq!(told, [(a, kind::OWNERSHIP_CHANGED), (b, kind::OWNERSHIP_CHANGED)]);
+
+        let mut w = Writer::new();
+        w.u32(gid).string("prudp:/address=1.1.1.1;port=5");
+        assert_eq!(rmc(&s, a, &p1, protocol::MATCHMAKING, m::UPDATE_SESSION_URL, w.0), Ok(vec![1]));
+        assert_eq!(ext(a, &p1, m::FRIEND_ROOMS, Writer::new()), Ok(vec![0; 4]));
+    }
+
+    #[test]
     fn with_param_methods_over_rmc() {
         use crate::matchmaking::{AutoParam, CreateParam, JoinParam, code as mm, method as m, tests::session};
         use crate::notification::kind;
@@ -970,7 +1177,16 @@ mod tests {
         let got = call(c, &p3, m::AUTO_MATCHMAKE_WITH_PARAM_POSTPONE, &|w| auto.write(w)).unwrap();
         assert_ne!(got.gathering.id, gid);
         assert_eq!(got.gathering.owner_pid, 3);
-        assert!(pushes.try_recv().is_err(), "creating notifies nobody");
+        let (to, msg) = pushes.try_recv().unwrap();
+        let e = NotificationEvent::read(&mut Reader::new(&Request::decode(&msg).unwrap().params)).unwrap();
+        assert_eq!((to, e.kind, e.param2), (c, kind::PARTICIPANT_JOINED, 3), "the creator is told of its own join");
+        assert!(pushes.try_recv().is_err(), "and nobody else");
+
+        // Its owner closes it as the race starts; someone outside it cannot reopen it.
+        let gid3 = got.gathering.id.to_le_bytes().to_vec();
+        assert_eq!(rmc(&s, c, &p3, protocol::MATCHMAKE_EXTENSION, m::CLOSE_PARTICIPATION, gid3.clone()), Ok(vec![]));
+        assert!(!s.matchmaker.lock().unwrap().get(got.gathering.id).unwrap().session.open_participation);
+        assert_eq!(rmc(&s, b, &p2, protocol::MATCHMAKE_EXTENSION, m::OPEN_PARTICIPATION, gid3), Err(mm::PERMISSION_DENIED));
     }
 
     #[test]

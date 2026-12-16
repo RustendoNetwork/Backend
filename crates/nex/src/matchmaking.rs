@@ -20,6 +20,11 @@ pub mod method {
     pub const UNREGISTER_GATHERING: u32 = 2;
     pub const GET_SESSION_URLS: u32 = 41;
     pub const UPDATE_SESSION_HOST: u32 = 42;
+    /// Mario Kart 8 Deluxe: (gid, url) -> true, and handing a session to another player as owner:
+    /// (gid, keep participants) -> true and (gid, candidate pids, participants only) -> nothing.
+    pub const UPDATE_SESSION_URL: u32 = 27;
+    pub const UPDATE_GATHERING_OWNERSHIP: u32 = 43;
+    pub const MIGRATE_GATHERING_OWNERSHIP: u32 = 44;
     /// MatchMakingExt (50).
     pub const END_PARTICIPATION: u32 = 1;
     /// MatchmakeExtension (109).
@@ -44,6 +49,15 @@ pub mod method {
     pub const CREATE_MATCHMAKE_SESSION_WITH_PARAM: u32 = 38;
     pub const JOIN_MATCHMAKE_SESSION_WITH_PARAM: u32 = 39;
     pub const AUTO_MATCHMAKE_WITH_PARAM_POSTPONE: u32 = 40;
+    /// Mario Kart 8 Deluxe in a lobby: (gid, attribute index, value) -> nothing; (gid, score u8)
+    /// -> nothing; gid -> that session; (pids, include self) -> where each one plays.
+    pub const MODIFY_CURRENT_GAME_ATTRIBUTE: u32 = 8;
+    pub const UPDATE_PROGRESS_SCORE: u32 = 34;
+    pub const FIND_MATCHMAKE_SESSION_BY_SINGLE_ID: u32 = 49;
+    pub const GET_PLAYING_SESSION: u32 = 60;
+    /// Mario Kart 8 Deluxe's friends' rooms; an empty list is a valid answer.
+    /// shortcut: always empty; answer from friends' sessions once its parameters are known.
+    pub const FRIEND_ROOMS: u32 = 65;
 }
 
 /// RendezVous error codes (error bit set).
@@ -667,6 +681,55 @@ impl Matchmaker {
     /// Sessions `pid` is in.
     pub fn sessions_of(&self, pid: u64) -> Vec<u32> {
         self.sessions.iter().filter(|(_, e)| e.participants.contains(&pid)).map(|(g, _)| *g).collect()
+    }
+
+    /// Owner or host sets one of the session's attributes, growing the list if needed.
+    pub fn set_attribute(&mut self, gid: u32, pid: u64, index: u32, value: u32) -> std::result::Result<(), u32> {
+        let e = self.sessions.get_mut(&gid).ok_or(code::SESSION_VOID)?;
+        let g = &e.session.gathering;
+        if g.owner_pid != pid && g.host_pid != pid {
+            return Err(code::PERMISSION_DENIED);
+        }
+        // Sessions carry a handful of attributes; a far index is not a real one.
+        if index >= 32 {
+            return Err(crate::auth::code::INVALID_ARGUMENT);
+        }
+        let a = &mut e.session.attributes;
+        if a.len() <= index as usize {
+            a.resize(index as usize + 1, 0);
+        }
+        a[index as usize] = value;
+        Ok(())
+    }
+
+    /// A participant reports how far the session's race or round has got.
+    pub fn set_progress(&mut self, gid: u32, pid: u64, score: u8) -> std::result::Result<(), u32> {
+        let e = self.sessions.get_mut(&gid).ok_or(code::SESSION_VOID)?;
+        if !e.participants.contains(&pid) {
+            return Err(code::NOT_PARTICIPATED);
+        }
+        e.session.progress_score = score;
+        Ok(())
+    }
+
+    /// The session as anyone may see it: without its key or password.
+    pub fn public_view(&self, gid: u32) -> std::result::Result<MatchmakeSession, u32> {
+        let mut s = self.sessions.get(&gid).ok_or(code::SESSION_VOID)?.session.clone();
+        s.session_key.clear();
+        s.user_password.clear();
+        Ok(s)
+    }
+
+    /// The first of `candidates` taking part becomes the owner. A participant asks. Returns the
+    /// new owner and everyone in the session, or None when no candidate takes part.
+    pub fn migrate_owner(&mut self, gid: u32, pid: u64, candidates: &[u64]) -> std::result::Result<Option<(u64, Vec<u64>)>, u32> {
+        let e = self.sessions.get_mut(&gid).ok_or(code::SESSION_VOID)?;
+        if !e.participants.contains(&pid) {
+            return Err(code::NOT_PARTICIPATED);
+        }
+        let Some(&owner) = candidates.iter().find(|c| e.participants.contains(c)) else { return Ok(None) };
+        e.session.gathering.owner_pid = owner;
+        Ok(Some((owner, e.participants.clone())))
     }
 
     /// Owner or host only.

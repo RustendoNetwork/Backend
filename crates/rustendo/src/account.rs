@@ -15,14 +15,27 @@
 //!
 //! Apps: any `client_id` may sign in, with a loopback redirect only
 //! (`http://127.0.0.1:<port>/…` or `http://localhost:<port>/…`), and gets every scope.
+//!
+//! Consoles on custom firmware can also link a user to a Rustendo account from the console's own
+//! "Link Nintendo Account" screen (nalink.rs, with the vermillion/NPLN bootstrap it waits on).
 
 mod bcat;
+mod nalink;
+mod npln;
+mod penne_proto;
+mod tls_pins;
+mod vermillion;
+
+/// nalink.rs calls `oauth::percent_encode` (the full build keeps OAuth in its own module).
+mod oauth {
+    pub(super) use super::percent_encode;
+}
 
 use crate::{
-    http::{ApiError, ApiResult, bearer, err, serve},
+    http::{ApiError, ApiResult, PeerAddr, bearer, err, serve},
     keys::{Claims, Keys},
     store::JsonStore,
-    util::{ct_eq, data_dir, env, env_opt, now, random_token, random_u64, token_key},
+    util::{ct_eq, data_dir, env, env_opt, now, random_bytes, random_token, random_u64, token_key},
 };
 use argon2::{
     Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
@@ -31,7 +44,7 @@ use argon2::{
 use axum::{
     Form, Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
@@ -43,6 +56,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    net::IpAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -80,6 +94,49 @@ struct Account {
     /// Game-specific bans (e.g. `acnh.dream`), passed to game servers.
     #[serde(default)]
     restrictions: BTreeSet<String>,
+    /// ISO 3166-1 alpha-2 code, upper case (`GB`). Games show it as the player's flag (MK8 Deluxe's race roster).
+    #[serde(default = "default_country")]
+    country: String,
+    /// No email or two-factor in the public build; the console link flow (nalink.rs) reads these.
+    #[serde(skip)]
+    email: String,
+    #[serde(skip, default = "yes")]
+    email_verified: bool,
+    #[serde(skip)]
+    two_factor: NoTwoFactor,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Two-factor sign-in is a website feature: never on here.
+#[derive(Clone, Default)]
+struct NoTwoFactor;
+
+impl NoTwoFactor {
+    fn on(&self) -> bool {
+        false
+    }
+
+    fn redeem(&mut self, _code: &str, _at: u64) -> bool {
+        false
+    }
+}
+
+/// New accounts start in the United Kingdom.
+const DEFAULT_COUNTRY: &str = "GB";
+
+fn default_country() -> String {
+    DEFAULT_COUNTRY.into()
+}
+
+/// The country as stored: two ASCII letters, upper-cased. `None` when it is not that shape.
+/// shortcut: checks the shape only, not that ISO assigned the code; check against the ISO list if
+/// this ever takes free text from somewhere other than the player themself.
+fn country_code(c: &str) -> Option<String> {
+    let c = c.trim().to_ascii_uppercase();
+    (c.len() == 2 && c.bytes().all(|b| b.is_ascii_uppercase())).then_some(c)
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -126,6 +183,12 @@ struct Data {
     /// Player reports from game servers, oldest first, as they sent them (no review queue here).
     #[serde(default)]
     reports: Vec<Value>,
+    /// Console BaaS device accounts by id (nalink.rs).
+    #[serde(default)]
+    device_accounts: BTreeMap<String, nalink::DeviceAccount>,
+    /// Codes from the console sign-in page waiting to be swapped (nalink.rs), by token_key.
+    #[serde(default)]
+    na_codes: HashMap<String, nalink::NaCode>,
 }
 
 fn pair(a: u64, b: u64) -> (u64, u64) {
@@ -231,6 +294,10 @@ struct App {
     internal_key: Option<String>,
     /// pid -> (window start, failed logins).
     login_failures: Mutex<HashMap<u64, (u64, u32)>>,
+    /// Client IP -> (window start, console sign-in attempts) (nalink.rs).
+    attempts: Mutex<HashMap<IpAddr, (u64, u32)>>,
+    /// Always false: the public build keeps no email addresses (nalink.rs reads it).
+    require_verified_email: bool,
     jku: String,
     secure_cookie: bool,
     /// Cloud saves, the store scsi serves too.
@@ -248,6 +315,18 @@ impl App {
 
     fn login_failed(&self, pid: u64) {
         self.login_failures.lock().unwrap().entry(pid).or_insert((now(), 0)).1 += 1;
+    }
+
+    /// At most 10 console sign-in attempts per client IP per minute.
+    /// shortcut: the TCP peer only; behind sni-router every console shares its address (and so one
+    /// budget). Read the client address from the proxy if many players share one server.
+    fn allow(&self, peer: IpAddr, _headers: &HeaderMap) -> bool {
+        let t = now();
+        let mut m = self.attempts.lock().unwrap();
+        m.retain(|_, (start, _)| t - *start < 60);
+        let e = m.entry(peer.to_canonical()).or_insert((t, 0));
+        e.1 += 1;
+        e.1 <= 10
     }
 }
 
@@ -267,6 +346,8 @@ pub async fn run() -> anyhow::Result<()> {
         online: Mutex::default(),
         internal_key: env_opt("RUSTENDO_INTERNAL_KEY"),
         login_failures: Mutex::default(),
+        attempts: Mutex::default(),
+        require_verified_email: false,
         jku: env("BAAS_JWKS_URL", DEFAULT_JKU),
         // Off unless asked for: the page is usually opened over plain http://localhost.
         secure_cookie: env("ACCOUNT_SECURE_COOKIE", "false") == "true",
@@ -303,6 +384,7 @@ fn router(app: Arc<App>) -> anyhow::Result<Router> {
         .route("/register", post(page_register))
         .route("/logout", post(page_logout))
         .route("/friends", post(page_friends))
+        .route("/country", post(page_country))
         .route("/oauth/authorize", get(authorize_page).post(authorize_answer))
         .route("/api/oauth/authorize", get(|req: Request| async move {
             Redirect::to(&format!("/oauth/authorize?{}", req.uri().query().unwrap_or("")))
@@ -316,7 +398,7 @@ fn router(app: Arc<App>) -> anyhow::Result<Router> {
         .route("/api/me", get(userinfo))
         .route("/api/oauth/userinfo", get(userinfo))
         .route("/api/game/id-token", get(game_id_token))
-        .route("/api/nex-token", post(nex_token))
+        .route("/api/nex-token", get(nex_token).post(nex_token))
         .route("/api/developers/network-config", get(network_config))
         .route("/api/online-status", get(online_status))
         .route("/api/presence", post(set_presence))
@@ -328,12 +410,15 @@ fn router(app: Arc<App>) -> anyhow::Result<Router> {
         .route("/api/friends/blocked", get(|| async { Json(json!({ "blocked": [] })) }))
         .route("/api/recent-players", get(|| async { Json(json!({ "players": [] })) }))
         .route("/api/status/live", get(|| async { Json(json!({ "games": [] })) }))
+        // shortcut: nex-secure does not tell the account service who is in which session yet.
+        .route("/api/my-lobby", get(|| async { Json(json!({ "in_lobby": false })) }))
         .route("/api/saves", get(saves_list))
         .route(
             "/api/saves/{application_id}",
             get(save_get).put(save_put).delete(save_delete).layer(DefaultBodyLimit::max(crate::scsi::max_save_bytes()?)),
         )
         .merge(bcat::routes())
+        .merge(tls_pins::routes())
         // Everything else under /api/ belongs to the Rustendo website (admin, email, Discord, 2FA,
         // developer apps, site content): not part of this build.
         .route("/api/{*rest}", any(not_in_public_build))
@@ -342,7 +427,15 @@ fn router(app: Arc<App>) -> anyhow::Result<Router> {
         .route("/1.0.0/login", post(baas_login))
         .route("/1.0.0/internal_certificates", get(jwks))
         .route("/.well-known/jwks.json", get(jwks))
+        // the console's own account link (custom firmware), and the bootstrap it waits on
+        .merge(nalink::routes())
+        .merge(vermillion::routes())
+        .merge(npln::routes())
         .nest("/internal", internal)
+        .fallback(nalink::log_unknown)
+        .layer(middleware::from_fn(nalink::log_request))
+        // Holds the Penne push frontline (fro-) open before route matching, whatever path it uses.
+        .layer(middleware::from_fn(npln::frontline_intercept))
         .with_state(app))
 }
 
@@ -402,6 +495,10 @@ async fn create_account(app: &App, username: &str, password: String) -> ApiResul
             banned: false,
             locked: false,
             restrictions: BTreeSet::new(),
+            country: default_country(),
+            email: String::new(),
+            email_verified: true,
+            two_factor: NoTwoFactor,
         });
         Ok(pid)
     })?
@@ -521,9 +618,12 @@ fn home_page(app: &App, headers: &HeaderMap, error: &str) -> Html<String> {
 <form method="post" action="/logout"><button>Sign out</button></form>
 <h2>Console sign-in</h2><p>Enter these in your console or emulator's Rustendo account settings:</p>
 <table><tr><td>BaaS ID</td><td><code>{baas_id}</code></td></tr><tr><td>Password</td><td><code>{baas_password}</code></td></tr></table>
+<p>Or link a console user from the console's own Nintendo Account screen with this username and password.</p>
+<h2>Country</h2><form method="post" action="/country"><input name="country" value="{country}" maxlength="2" size="3" pattern="[A-Za-z]{{2}}" required> <button>Save</button> <small>Two-letter code (GB, US, FR…), shown as your flag in games.</small></form>
 <h2>Friends</h2>{error}<form method="post" action="/friends"><input name="friend_code" placeholder="SW-1234-5678-9012" required> <button name="action" value="add">Add friend</button></form>
 {friends}<h3>Requests for you</h3>{incoming}<h3>Sent</h3>{outgoing}"#,
             user = esc(&a.username), code = format_code(&a.friend_code), baas_id = a.baas_id, baas_password = a.baas_password,
+            country = esc(&a.country),
         )
     });
     page("Rustendo", &body)
@@ -581,6 +681,18 @@ async fn page_friends(State(app): S, headers: HeaderMap, Form(f): Fields) -> Res
     match done {
         Ok(Ok(())) => Redirect::to("/").into_response(),
         Ok(Err(e)) => (e.0, home_page(&app, &headers, &e.1)).into_response(),
+        Err(e) => ApiError::from(e).into_response(),
+    }
+}
+
+/// The home page's country form: `country`, an ISO 3166-1 alpha-2 code (`us` is taken as `US`).
+async fn page_country(State(app): S, headers: HeaderMap, Form(f): Fields) -> Response {
+    let Some(pid) = signed_in(&app, &headers).ok().filter(|_| bearer(&headers).is_none()) else { return Redirect::to("/").into_response() };
+    let Some(country) = country_code(field(&f, "country")) else {
+        return (StatusCode::BAD_REQUEST, home_page(&app, &headers, "Country must be a two-letter code, like GB.")).into_response();
+    };
+    match app.db.write(|d| d.accounts.get_mut(&pid).map(|a| a.country = country)) {
+        Ok(_) => Redirect::to("/").into_response(),
         Err(e) => ApiError::from(e).into_response(),
     }
 }
@@ -745,6 +857,8 @@ async fn userinfo(State(app): S, headers: HeaderMap) -> ApiResult<Json<Value>> {
         Ok(Json(json!({
             "pid": a.pid, "username": a.username, "display_name": a.username, "created": a.created,
             "friend_code": format_code(&a.friend_code), "npln_account_id": a.baas_id, "avatar": no_avatar(),
+            // `account.country` is where MK8-online reads it.
+            "country": a.country, "account": { "country": a.country },
         })))
     })
 }
@@ -787,18 +901,31 @@ async fn nex_token(State(app): S, headers: HeaderMap) -> ApiResult<Json<Value>> 
     })))
 }
 
+#[derive(Deserialize)]
+struct Game {
+    game: Option<String>,
+}
+
 /// Where the game connects: `NPLN_SERVER_HOST` (sni-router's :443), `NPLN_NAT_HOST` (nncs) and
 /// the CA the game trusts there (`NPLN_CA_FILE`, else `<data>/certs/ca.pem`).
-async fn network_config(State(app): S, headers: HeaderMap) -> ApiResult<Json<Value>> {
+/// `?game=mk8dx` (Mario Kart 8 Deluxe, NEX): `MK8DX_SERVER_HOST` (nex-auth behind sni-router) and
+/// `MK8DX_NAT_HOST`, each falling back to the NPLN one, since one host usually serves both games.
+async fn network_config(State(app): S, headers: HeaderMap, Query(q): Query<Game>) -> ApiResult<Json<Value>> {
     signed_in(&app, &headers)?;
+    let prefix = match q.game.as_deref() {
+        None | Some("mkw") => "NPLN",
+        Some("mk8dx") => "MK8DX",
+        Some(_) => return Err(err(StatusCode::NOT_FOUND, "unknown game")),
+    };
+    let host = |name: &str, default: &str| env_opt(&format!("{prefix}_{name}")).unwrap_or_else(|| env(&format!("NPLN_{name}"), default));
     let ca_file = env_opt("NPLN_CA_FILE").map_or_else(|| data_dir().join("certs").join("ca.pem"), PathBuf::from);
     let ca_pem = std::fs::read_to_string(&ca_file).map_err(|e| {
         tracing::error!("network-config: cannot read {}: {e}", ca_file.display());
         err(StatusCode::SERVICE_UNAVAILABLE, "online play is not set up on this server")
     })?;
     Ok(Json(json!({
-        "server_host": env("NPLN_SERVER_HOST", "127.0.0.1"),
-        "nat_host": env("NPLN_NAT_HOST", "127.0.0.2"),
+        "server_host": host("SERVER_HOST", "127.0.0.1"),
+        "nat_host": host("NAT_HOST", "127.0.0.2"),
         "ca_pem": ca_pem,
     })))
 }
@@ -958,33 +1085,24 @@ async fn baas_application_token(State(app): S, Form(f): Fields) -> ApiResult<Jso
         .verify(field(&f, "assertion"), "device_auth_token")
         .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "invalid device token"))?;
     let token = app.keys.sign(&Claims::new("baas_app", &device.sub, &device.aud, TOKEN_TTL, None), None)?;
-    Ok(Json(json!({ "access_token": token, "token_type": "Bearer", "expires_in": TOKEN_TTL })))
+    // BaaS replies in camelCase; snake_case here is a 200 the console cannot parse (2124-3121).
+    Ok(Json(json!({ "accessToken": token, "tokenType": "Bearer", "expiresIn": TOKEN_TTL })))
 }
 
-/// BaaS user login (id + password from the page) -> id_token for game servers.
+/// BaaS user login -> id_token for game servers. Takes the id + password the page shows, or a
+/// console device account made by `POST /1.0.0/users` (nalink.rs).
 async fn baas_login(State(app): S, headers: HeaderMap, Form(f): Fields) -> ApiResult<Json<Value>> {
     let client = bearer(&headers)
         .and_then(|t| app.keys.verify(t, "baas_app"))
         .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "invalid access token"))?;
     let (id, password) = (field(&f, "id"), field(&f, "password"));
-    let (pid, baas_id, nickname, banned) = app
-        .db
-        .read(|d| {
-            d.accounts
-                .values()
-                .find(|a| a.baas_id.eq_ignore_ascii_case(id) && ct_eq(&a.baas_password, password))
-                .map(|a| (a.pid, a.baas_id.clone(), a.username.clone(), a.banned || a.locked))
-        })
+    let page = app.db.read(|d| {
+        d.accounts.values().find(|a| a.baas_id.eq_ignore_ascii_case(id) && ct_eq(&a.baas_password, password)).map(|a| (Some(a.pid), a.baas_id.clone(), a.created))
+    });
+    let (pid, user_id, created) = page
+        .or_else(|| nalink::device_login(&app, id, password))
         .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "invalid credentials"))?;
-    if banned {
-        return Err(err(StatusCode::FORBIDDEN, "this account is suspended"));
-    }
-    let id_token = app.keys.sign(&Claims::new("id_token", &baas_id, &client.aud, TOKEN_TTL, Some(pid)), Some(&app.jku))?;
-    let access = app.keys.sign(&Claims::new("baas_access", &baas_id, &client.aud, TOKEN_TTL, Some(pid)), None)?;
-    Ok(Json(json!({
-        "idToken": id_token, "accessToken": access, "expiresIn": TOKEN_TTL,
-        "user": { "id": baas_id, "nickname": nickname },
-    })))
+    nalink::login_reply(&app, pid, &user_id, id, created, &client.aud)
 }
 
 async fn jwks(State(app): S) -> Json<Value> {
@@ -1029,6 +1147,10 @@ async fn internal_friends(State(app): S, Path(pid): Path<u64>) -> Json<Value> {
 struct PresenceReq {
     /// Title being played; null means offline.
     title_id: Option<String>,
+    /// With null: the title the player left. Then they are only cleared if still in it, as the
+    /// game they switched to may have reported first. Absent: cleared whatever they play.
+    #[serde(default)]
+    left: Option<String>,
 }
 
 /// `{state}`: 0 offline, 1 playing something, 2 in an online play session (NookLink, acnh-api).
@@ -1042,9 +1164,15 @@ async fn internal_presence_state(State(app): S, Path(pid): Path<u64>) -> Json<Va
 async fn internal_presence(State(app): S, Path(pid): Path<u64>, Json(p): Json<PresenceReq>) -> StatusCode {
     let mut m = app.presence.lock().unwrap();
     match p.title_id {
-        Some(t) => m.insert(pid, t),
-        None => m.remove(&pid),
-    };
+        Some(t) => {
+            m.insert(pid, t);
+        }
+        None => {
+            if p.left.as_ref().is_none_or(|left| m.get(&pid).is_some_and(|now| now.eq_ignore_ascii_case(left))) {
+                m.remove(&pid);
+            }
+        }
+    }
     StatusCode::NO_CONTENT
 }
 
@@ -1076,11 +1204,14 @@ mod tests {
             online: Mutex::default(),
             internal_key: Some("k3y".into()),
             login_failures: Mutex::default(),
+            attempts: Mutex::default(),
+            require_verified_email: false,
             jku: DEFAULT_JKU.into(),
             secure_cookie: false,
             saves: dir.join("saves"),
         });
-        (router(app.clone()).unwrap(), app)
+        let router = router(app.clone()).unwrap().layer(axum::extract::connect_info::MockConnectInfo(PeerAddr(std::net::SocketAddr::from(([127, 0, 0, 1], 1)))));
+        (router, app)
     }
 
     async fn call(r: &Router, req: axum::http::Request<Body>) -> (StatusCode, HeaderMap, String) {
@@ -1195,7 +1326,7 @@ mod tests {
         // Console: device token -> app token -> BaaS login.
         let device = app.keys.sign(&Claims::new("device_auth_token", "dev", "app", 60, None), None).unwrap();
         let (_, _, body) = call(&r, form("/1.0.0/application/token", &format!("assertion={device}"), None)).await;
-        let app_token = serde_json::from_str::<Value>(&body).unwrap()["access_token"].as_str().unwrap().to_string();
+        let app_token = serde_json::from_str::<Value>(&body).unwrap()["accessToken"].as_str().unwrap().to_string();
         let login = axum::http::Request::post("/1.0.0/login")
             .header(header::AUTHORIZATION, format!("Bearer {app_token}"))
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -1225,5 +1356,69 @@ mod tests {
         let (status, _, body) = call(&r, report).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(app.db.read(|d| d.reports.len()), 1);
+    }
+
+    /// The console's own link flow: new BaaS user, sign-in page, code -> NA tokens, users/me, link,
+    /// then a game-server id_token carrying the account's pid. Also the country setting.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn console_account_link_and_country() {
+        let (r, app) = test_app();
+        let (_, h, _) = call(&r, form("/register", "username=alice&password=password1&next=/", None)).await;
+        let cookie = cookie_of(&h);
+        let pid = app.db.read(|d| d.by_name("alice").unwrap().pid);
+        let json_of = |b: &str| serde_json::from_str::<Value>(b).unwrap();
+        let bearer_req = |method: &str, uri: &str, token: &str, body: String| {
+            axum::http::Request::builder().method(method).uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body)).unwrap()
+        };
+
+        let device = app.keys.sign(&Claims::new("device_auth_token", "device", "8f849b5d34778d8e", 60, None), None).unwrap();
+        let (_, _, body) = call(&r, form("/1.0.0/application/token", &format!("assertion={device}"), None)).await;
+        let anon = json_of(&body)["accessToken"].as_str().unwrap().to_string();
+        let (s, _, body) = call(&r, bearer_req("POST", "/1.0.0/users", &anon, String::new())).await;
+        assert_eq!(s, StatusCode::CREATED, "{body}");
+        let user = json_of(&body);
+        let (dev_id, dev_pw) = (user["deviceAccounts"][0]["id"].as_str().unwrap(), user["deviceAccounts"][0]["password"].as_str().unwrap());
+        let login = format!("id={dev_id}&password={dev_pw}");
+        let (s, _, body) = call(&r, bearer_req("POST", "/1.0.0/login", &anon, login.clone())).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let unlinked = json_of(&body);
+        assert_eq!(app.keys.verify(unlinked["idToken"].as_str().unwrap(), "id_token").unwrap().pid, None, "no pid before linking");
+
+        // Sign-in page: a web redirect is refused, a wrong password shows the page again.
+        let q = "client_id=75fe236362ff5f8b&redirect_uri=nintendo%3A%2F%2Faccount.nx.sys&response_type=code&scope=nx&state=xyz";
+        let evil = q.replace("nintendo%3A%2F%2Faccount.nx.sys", "https%3A%2F%2Fevil.example");
+        assert_eq!(call(&r, form(&format!("/connect/1.0.0/authorize?{evil}"), "username=alice&password=password1", None)).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(call(&r, form(&format!("/connect/1.0.0/authorize?{q}"), "username=alice&password=nope", None)).await.0, StatusCode::UNAUTHORIZED);
+        let (_, h, _) = call(&r, form(&format!("/connect/1.0.0/authorize?{q}"), "username=alice&password=password1", None)).await;
+        let location = h[header::LOCATION].to_str().unwrap().to_string();
+        assert!(location.starts_with("nintendo://account.nx.sys?code=") && location.ends_with("&state=xyz"), "{location}");
+        let code = location.split("code=").nth(1).unwrap().split('&').next().unwrap();
+
+        let swap = format!("grant_type=authorization_code&code={code}&client_id=75fe236362ff5f8b&device_authentication_token={device}");
+        let (s, _, body) = call(&r, form("/connect/1.0.0/api/token", &swap, None)).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let na = json_of(&body);
+        assert_eq!(call(&r, form("/connect/1.0.0/api/token", &swap, None)).await.0, StatusCode::BAD_REQUEST, "code is one use");
+        let me = axum::http::Request::get("/2.0.0/users/me").header(header::AUTHORIZATION, format!("Bearer {}", na["access_token"].as_str().unwrap()));
+        let (s, _, body) = call(&r, me.body(Body::empty()).unwrap()).await;
+        assert_eq!((s, json_of(&body)["nickname"].as_str().map(str::to_string)), (StatusCode::OK, Some("alice".into())));
+
+        // Link with the user token; then login carries the account's pid.
+        let link = format!("idp=nintendoAccount&idToken={}", na["id_token"].as_str().unwrap());
+        let user_id = unlinked["user"]["id"].as_str().unwrap();
+        assert_eq!(call(&r, bearer_req("POST", &format!("/1.0.0/users/{user_id}/link"), &anon, link.clone())).await.0, StatusCode::UNAUTHORIZED, "needs a user token");
+        let (s, _, body) = call(&r, bearer_req("POST", &format!("/1.0.0/users/{user_id}/link"), unlinked["accessToken"].as_str().unwrap(), link)).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let (_, _, body) = call(&r, bearer_req("POST", "/1.0.0/login", &anon, login)).await;
+        assert_eq!(app.keys.verify(json_of(&body)["idToken"].as_str().unwrap(), "id_token").unwrap().pid, Some(pid));
+
+        // Country: UK until changed on the home page; bad codes are refused.
+        assert_eq!(app.db.read(|d| d.accounts[&pid].country.clone()), "GB");
+        assert_eq!(call(&r, form("/country", "country=GBR", Some(&cookie))).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(call(&r, form("/country", "country=fr", Some(&cookie))).await.0, StatusCode::SEE_OTHER);
+        assert_eq!(app.db.read(|d| d.accounts[&pid].country.clone()), "FR");
     }
 }

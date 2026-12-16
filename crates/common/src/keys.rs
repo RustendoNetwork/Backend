@@ -113,6 +113,28 @@ impl Keys {
         Ok(jsonwebtoken::encode(&header, claims, &self.enc)?)
     }
 
+    /// Signs an arbitrary JSON payload RS256 under `kid` (and `jku` when given), for tokens whose
+    /// claim set does not fit `Claims` (e.g. the device token's `nintendo` block) or that must carry
+    /// a different kid from our other tokens (the console binds kid<->issuer and rejects a shared
+    /// kid). Pass `None` for our default kid. The payload must still carry the fields `Claims` reads
+    /// (`typ`, `exp`, ...) if `verify` will decode it later.
+    pub fn sign_value(&self, claims: &serde_json::Value, jku: Option<&str>, kid: Option<&str>) -> anyhow::Result<String> {
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some(kid.unwrap_or(&self.kid).to_string());
+        header.jku = jku.map(str::to_string);
+        Ok(jsonwebtoken::encode(&header, claims, &self.enc)?)
+    }
+
+    /// The JWK Set relabelled with `kid`: the same key under a different id, for an issuer whose
+    /// tokens must not share a kid with our others. Served at that issuer's certificates URL.
+    pub fn jwks_for(&self, kid: &str) -> serde_json::Value {
+        let mut j = self.jwks.clone();
+        if let Some(k) = j.get_mut("keys").and_then(|ks| ks.get_mut(0)).and_then(|k0| k0.get_mut("kid")) {
+            *k = serde_json::Value::String(kid.to_string());
+        }
+        j
+    }
+
     /// Returns the claims when the signature and expiry are valid and the token is of kind `typ`.
     pub fn verify(&self, token: &str, typ: &str) -> Option<Claims> {
         let mut v = Validation::new(Algorithm::RS256);
@@ -138,6 +160,31 @@ mod tests {
         assert!(keys.verify(&format!("{t}x"), "id_token").is_none());
         // Reloading the saved key gives the same public key.
         assert_eq!(Keys::from_file(&path).unwrap().jwks, keys.jwks);
+    }
+
+    // sign_value signs a foreign-issuer token (the NA id_token carries iss=accounts.nintendo.com
+    // and extra claims for the console) that verify must still decode by typ + pid: that roundtrip
+    // is what lets federation read a token the console accepted.
+    #[test]
+    fn sign_value_roundtrips_through_verify() {
+        let dir = std::env::temp_dir().join(format!("rustendo-signvalue-{}", random_token(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let keys = Keys::from_file(&dir.join("k.pem")).unwrap();
+        let now = now();
+        let t = keys
+            .sign_value(
+                &serde_json::json!({
+                    "iss": "https://accounts.nintendo.com", "aud": "app", "sub": "deadbeef",
+                    "iat": now, "exp": now + 900, "jti": "x", "typ": "na_id_token", "pid": 1000043u64,
+                    "at_hash": "ignored-extra-claim",
+                }),
+                Some("https://accounts.nintendo.com/1.0.0/certificates"),
+                Some("rustendo-na-key-1"),
+            )
+            .unwrap();
+        let c = keys.verify(&t, "na_id_token").expect("verifies by typ despite foreign iss/kid/extra claims");
+        assert_eq!(c.pid, Some(1000043));
+        assert!(keys.verify(&t, "na_access").is_none());
     }
 
     /// Services starting together on a fresh data dir all end up with one key.

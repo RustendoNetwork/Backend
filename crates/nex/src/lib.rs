@@ -10,6 +10,7 @@ pub mod matchmaking;
 pub mod messaging;
 pub mod notification;
 pub mod prudp;
+pub mod ranking;
 pub mod rmc;
 pub mod secure;
 pub mod stream;

@@ -17,6 +17,9 @@ What differs from the Rustendo network's own deployment:
   `501 {"error":"not_in_public_build"}`.
 - **Any app may sign in**, as long as its redirect is on this computer
   (`http://127.0.0.1:<port>/…` or `http://localhost:<port>/…`). There is no app registry.
+- **Consoles on custom firmware can link from the console itself** (System Settings, Users,
+  Link Nintendo Account), signing in with the Rustendo username and password. See
+  [Linking a console](#linking-a-console-custom-firmware).
 
 ## Quick start
 
@@ -46,7 +49,7 @@ One binary, one subcommand per service. `rustendo all` runs `sni-router`, `nncs`
 | `account`    | Accounts, the sign-in page, BaaS login, JWK Set, app API, `/internal/*` for game servers, BCAT | BaaS `[::]:8002`, page and API `127.0.0.1:8080` |
 | `scsi`       | Cloud saves, one archive per account per title | `[::]:8003` |
 | `nncs`       | NAT check for peer-to-peer titles | UDP `10025`, `10125` |
-| `nex-auth` / `nex-secure` | NEX auth and secure servers for one title (`NEX_GAME=acnh` for Animal Crossing: New Horizons) | `[::]:60000` / `[::]:60001` |
+| `nex-auth` / `nex-secure` | NEX auth and secure servers for one title (`NEX_GAME=acnh` for Animal Crossing: New Horizons, `mk8dx` for Mario Kart 8 Deluxe; see [below](#mario-kart-8-deluxe)) | `[::]:60000` / `[::]:60001` |
 | `acnh-api`   | Animal Crossing: New Horizons' own API (crates/acnh); see [docs/acnh.md](docs/acnh.md) | `[::]:8004` |
 | `npln`       | NPLN for Switch 2 games; see [docs/npln.md](docs/npln.md) | `[::]:8006` |
 
@@ -56,7 +59,8 @@ Tools: `rustendo acnh-extract <romfs> [out]` (game names and pictures from your 
 ## Account service API
 
 The page (cookie session, `SameSite=Strict`): `GET /`, `POST /login`, `/register`, `/logout`,
-`/friends`, and `GET|POST /oauth/authorize`.
+`/friends`, `/country` (two-letter ISO code, `GB` by default; games show it as the player's
+flag), and `GET|POST /oauth/authorize`.
 
 Apps (`Authorization: Bearer <access token>`):
 
@@ -65,10 +69,12 @@ Apps (`Authorization: Bearer <access token>`):
 | GET  | `/oauth/authorize?client_id&redirect_uri&state&code_challenge&code_challenge_method=S256` | the sign-in and Allow page; redirects with `code` and `state` |
 | POST | `/oauth/token` | form: `grant_type=authorization_code` (code, code_verifier, redirect_uri, client_id) or `refresh_token` (refresh_token, client_id). Access 1 h, refresh 30 days, rotated on use |
 | POST | `/oauth/revoke` | form: `token` |
-| GET  | `/api/me`, `/api/oauth/userinfo` | `{pid, username, friend_code, npln_account_id, …}` |
+| GET  | `/api/me`, `/api/oauth/userinfo` | `{pid, username, friend_code, npln_account_id, country, account: {country}, …}` |
 | GET  | `/api/game/id-token` | `{id_token, expires_in, nickname}` for game servers |
-| POST | `/api/nex-token` | `{nex_token, pid, username, friend_code, npln_account_id, expires_in}` |
-| GET  | `/api/developers/network-config` | `{server_host, nat_host, ca_pem}` |
+| GET/POST | `/api/nex-token` | `{nex_token, pid, username, friend_code, npln_account_id, expires_in}` |
+| GET  | `/api/developers/network-config[?game=mk8dx]` | `{server_host, nat_host, ca_pem}` |
+| GET  | `/api/my-lobby` | `{in_lobby: false}` (game servers do not report lobbies yet) |
+| GET  | `/api/tls-pins` | no token: the base64 SHA-256 of the game servers' public key (`ACCOUNT_CERT_FILE`), for clients that pin it |
 | GET  | `/api/online-status` | with the id_token: `{allow, reason}` |
 | POST | `/api/presence` | `{status, app_id}` every minute while playing |
 | GET/POST | `/api/friends` | list; `{friend_code}` or `{pid}` sends a request |
@@ -94,11 +100,44 @@ All settings are environment variables.
 | `{DAUTH,ACCOUNT,SCSI}_CERT_FILE` / `_KEY_FILE` | unset | Turns on TLS for that service (needed behind `sni-router`) |
 | `NEX_ACCOUNT_URL` | `http://127.0.0.1:8080` | Account service for game servers (presence, reports, account checks) |
 | `NPLN_SERVER_HOST` / `NPLN_NAT_HOST` / `NPLN_CA_FILE` | `127.0.0.1` / `127.0.0.2` / `$DATA/certs/ca.pem` | What `/api/developers/network-config` tells launchers |
+| `MK8DX_SERVER_HOST` / `MK8DX_NAT_HOST` | the `NPLN_` values | The same for `?game=mk8dx` |
 | `BCAT_DIR` | `$DATA/bcat` | `<title id>/<YYYY-MM-DD>/directories/<dir>/files/<file>` |
 | `SCSI_MAX_SAVE_BYTES` | 40 MiB | Upload limit per save |
 
 The game servers' settings (`NEX_*`, `ACNH_*`, `NPLN_*`) are in [docs/acnh.md](docs/acnh.md),
 [docs/npln.md](docs/npln.md) and at the top of each service's source file.
+
+## Linking a console (custom firmware)
+
+Instead of typing the BaaS ID and password into a sysmodule, a console can link a user from its
+own Nintendo Account screen. The account service answers the hosts that flow uses, and
+`sni-router`'s default routes send them there: `accounts.nintendo.com`,
+`api.accounts.nintendo.com`, `*.baas.nintendo.com`, and the bootstrap the console runs first
+(`*.vermillion.srv.nintendo.net`, `*.penne.srv.nintendo.net`, `*.dragons.nintendo.net`,
+`*.eshop.nintendo.net`). `dauth` also answers `aauth`, `acert` and `dcert`.
+
+1. Redirect those hostnames to your server and make the console trust `data/certs/ca.pem`
+   (`scripts/dev-certs.sh` puts all of them in the certificate).
+2. On the console, link the user and sign in with your Rustendo username and password.
+3. The console's BaaS user now belongs to that account: games get id_tokens with its pid.
+
+Each request is logged (targets `nalink`, `req`, `sni`), so a link that stops shows the last
+endpoint the console reached. eShop and licence lists are empty, and in-game push (the Penne
+frontline) is held open but sends nothing.
+
+## Mario Kart 8 Deluxe
+
+Run a second NEX pair for it next to ACNH's: `NEX_GAME=mk8dx` on both, `NEX_AUTH_LISTEN=[::]:60010`
+for `nex-auth`, and another `NEX_SECURE_LISTEN` (and `NEX_SECURE_INTERNAL_LISTEN`) for its
+`nex-secure`, named in `NEX_SECURE_URL`.
+`sni-router` sends `g2b309e01-lp1.s.n.srv.nintendo.net` (MK8's game server) to `127.0.0.1:60010`.
+Built: login (LoginEx with the ticket key), Utility settings and unique ids, Ranking profile
+blocks and uploads (profiles kept in memory only), auto-matchmaking and the lobby calls, and the
+host's UDP port as the NAT check saw it (`nncs` reports each probe to every
+`NEX_SECURE_INTERNAL_URL`, comma-separated). Not built: tournaments and room codes.
+
+The game server's address and the NAT check's must be two different IPs (locally `127.0.0.1` and
+`127.0.0.2`); one IP for both fails the NAT check (2618-0201).
 
 ## Security notes
 

@@ -205,6 +205,9 @@ struct Data {
     /// ACNH user id -> Nook Points and the latest daily fortune (NookLink).
     #[serde(default)]
     fortunes: BTreeMap<u64, Fortune>,
+    /// ACNH user id -> the design saved from NookLink's QR reader (`POST legacy_designs`).
+    #[serde(default)]
+    legacy_designs: BTreeMap<u64, LegacyDesign>,
     /// Account pid -> the island it created last, not yet given to a user. A save's first
     /// sign-in posts the island, then its first player, and never `PUT /users/{id}/land`.
     #[serde(default)]
@@ -216,6 +219,14 @@ struct Data {
     /// at start so games stay signed in.
     #[serde(default)]
     tokens_hashed: bool,
+}
+
+/// A design read from QR codes in NookLink: one per user, a new one replaces it.
+#[derive(Serialize, Deserialize, Clone)]
+struct LegacyDesign {
+    id: u64,
+    /// The QR codes' data, base64 as NookLink reads them: 1 code, or 4 for a Pro design.
+    codes: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -329,6 +340,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/v1/users", post(new_user))
         .route("/api/v1/lands", post(new_land))
         .route("/api/v1/users/{id}/land", put(set_land))
+        .route("/api/v1/emigrations", post(emigrate))
         .route("/api/v1/notification_tokens", post(notification_tokens))
         .route("/api/v1/friend_requests", get(friend_requests).post(send_friend_request))
         .route("/api/v1/friend_requests/{id}", put(answer_friend_request))
@@ -640,10 +652,59 @@ async fn set_land(State(app): S, headers: HeaderMap, Path(id): Path<u64>, body: 
     Ok(Mp(BTreeMap::new()))
 }
 
-/// An island Rustendo first hears of from a save that registered it elsewhere (Nextendo,
-/// Nintendo): the game sends only its id and password, so the rest stays empty.
+/// An island Rustendo first hears of from a save that registered it elsewhere (another
+/// server, Nintendo): the game sends only its id and password, so the rest stays empty.
 fn adopted_land(pid: u64, password: String) -> Land {
     Land { password, pid, name: String::new(), display_id: 0, in_app_id: 0, region: 0, hemisphere: 0 }
+}
+
+#[derive(Deserialize)]
+struct Emigration {
+    land_id: u64,
+    my_user_id: u64,
+    user_ids: Vec<u64>,
+}
+
+#[derive(Serialize)]
+struct Emigrated {
+    land: Credentials,
+    users: Vec<Credentials>,
+}
+
+/// `{land_id, my_user_id, user_ids}` -> new passwords for the island and each of its residents
+/// (`{land: {id, password}, users: [{id, password}]}`), sent when a player goes online at the airport.
+/// Signed in with the id_token, as `POST /lands` (main+0x5a9a90), before any `auth_token`.
+/// The game fails unless every id it sent comes back with a password (main+0x5a9ca0). Ids stay the
+/// same, as when a save registers again. Ids Rustendo has not seen (registered elsewhere) become
+/// this account's, as in `auth_token`; ones held by another account are refused.
+async fn emigrate(State(app): S, headers: HeaderMap, body: Bytes) -> ApiResult<Mp<Emigrated>> {
+    let pid = account(&app, &headers)?;
+    may_play(&app, pid).await?;
+    let r: Emigration = mp(&body)?;
+    // An island has at most 8 residents.
+    if r.user_ids.len() > 8 {
+        return Err(err(StatusCode::BAD_REQUEST, "too many users"));
+    }
+    let resp = app.db.write(|d| {
+        let theirs = d.lands.get(&r.land_id).is_some_and(|l| l.pid != pid)
+            || r.user_ids.iter().chain([&r.my_user_id]).any(|id| d.users.get(id).is_some_and(|u| u.pid != pid));
+        if theirs {
+            return Err(err(StatusCode::FORBIDDEN, "island or user of another account"));
+        }
+        let password = new_credentials().1;
+        d.lands.entry(r.land_id).or_insert_with(|| adopted_land(pid, String::new())).password = password.clone();
+        let land = Credentials { id: r.land_id, password };
+        let mut users = Vec::new();
+        for &id in &r.user_ids {
+            let password = new_credentials().1;
+            let u = d.users.entry(id).or_insert_with(|| User { password: String::new(), pid, notification_token: String::new(), land: None, design_player: None, name: String::new(), birthday: (0, 0), seen: 0, resort_planner: None, hidden: false });
+            u.password = password.clone();
+            u.land = Some(r.land_id);
+            users.push(Credentials { id, password });
+        }
+        Ok(Emigrated { land, users })
+    })??;
+    Ok(Mp(resp))
 }
 
 #[derive(Deserialize)]
@@ -2081,7 +2142,7 @@ async fn dream_storage(State(app): S, headers: HeaderMap, Path(id): Path<u64>, b
     }
     let token = app.db.write(|d| {
         let land = d.users.get(&me).and_then(|u| u.land).unwrap_or(0);
-        // A save whose island got its dream address elsewhere (Nextendo, Nintendo) uploads to that
+        // A save whose island got its dream address elsewhere (another server, Nintendo) uploads to that
         // address without asking for one: it becomes this island's, as islands are adopted
         // (set_land), unless the island already has a dream here.
         let known = d.dreams.iter().any(|x| x.id == id);
@@ -3209,6 +3270,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn emigration_gives_new_passwords() {
+        let (app, keys) = app();
+        let id_token = keys.sign(&Claims::new("id_token", "x", "app", 60, Some(1_000_001)), None).unwrap();
+        let other = keys.sign(&Claims::new("id_token", "y", "app", 60, Some(1_000_002)), None).unwrap();
+        let sign_in = |token: &str, id: u64| {
+            let (token, body) = (token.to_string(), json!({"id": id, "password": "a".repeat(32)}));
+            let app = app.clone();
+            async move { call(&app, "POST", "/api/v1/auth_token", Some(&token), Some(body)).await.1["token"].as_str().unwrap().to_string() }
+        };
+        sign_in(&id_token, 11).await;
+        sign_in(&other, 33).await;
+        let theirs = other.as_str();
+        // Sent with the id_token. Resident 22 and island 500 were registered elsewhere: they become this account's.
+        let body = json!({"land_id": 500u64, "my_user_id": 11u64, "user_ids": [11u64, 22u64]});
+        assert_eq!(call(&app, "POST", "/api/v1/emigrations", Some("bogus"), Some(body.clone())).await.0, StatusCode::UNAUTHORIZED);
+        let (s, r) = call(&app, "POST", "/api/v1/emigrations", Some(&id_token), Some(body.clone())).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!((r["land"]["id"].clone(), r["land"]["password"].as_str().unwrap().len()), (json!(500), 32));
+        assert_eq!(r["users"].as_array().unwrap().iter().map(|u| u["id"].clone()).collect::<Vec<_>>(), vec![json!(11), json!(22)]);
+        // The new passwords sign in; the old one no longer does.
+        let login = |id: u64, p: &Value| json!({"id": id, "password": p});
+        assert_eq!(call(&app, "POST", "/api/v1/auth_token", Some(&id_token), Some(login(22, &r["users"][1]["password"]))).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", "/api/v1/auth_token", Some(&id_token), Some(login(11, &r["users"][0]["password"]))).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", "/api/v1/auth_token", Some(&id_token), Some(login(11, &json!("a".repeat(32))))).await.0, StatusCode::UNAUTHORIZED);
+        // Another account can neither claim this one's island or residents nor act as its user.
+        let mine = json!({"land_id": 500u64, "my_user_id": 33u64, "user_ids": [33u64]});
+        assert_eq!(call(&app, "POST", "/api/v1/emigrations", Some(theirs), Some(mine)).await.0, StatusCode::FORBIDDEN);
+        let resident = json!({"land_id": 600u64, "my_user_id": 33u64, "user_ids": [33u64, 22u64]});
+        assert_eq!(call(&app, "POST", "/api/v1/emigrations", Some(theirs), Some(resident)).await.0, StatusCode::FORBIDDEN);
+        let as_user = json!({"land_id": 600u64, "my_user_id": 11u64, "user_ids": [33u64]});
+        assert_eq!(call(&app, "POST", "/api/v1/emigrations", Some(theirs), Some(as_user)).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "POST", "/api/v1/emigrations", Some(theirs), Some(body)).await.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
     async fn save_moves_to_the_account_it_signs_in_with() {
         let (app, keys) = app();
         let first = keys.sign(&Claims::new("id_token", "x", "app", 60, Some(1_000_001)), None).unwrap();
@@ -3330,7 +3426,7 @@ mod tests {
         assert_eq!(r, json!({"count": 0, "total": 0, "dreams": []}));
         assert_eq!(call(&app, "GET", "/api/v1/friends", Some("bogus"), None).await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(call(&app, "POST", "/v1/NX/getToken", None, None).await.0, StatusCode::OK, "NSO app token: answered, not refused");
-        assert_eq!(call(&app, "GET", "/api/v1/emigrations", t, None).await.0, StatusCode::NOT_FOUND, "unmapped call");
+        assert_eq!(call(&app, "GET", "/api/v1/legacy_designs", t, None).await.0, StatusCode::NOT_FOUND, "unmapped call");
     }
 
     #[tokio::test]

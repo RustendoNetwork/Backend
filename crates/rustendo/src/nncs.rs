@@ -12,18 +12,23 @@
 //! client port | client IPv4 | this server's IPv4` (big endian, 16 bytes). Test `0x66` was not
 //! answered by the live service either (it is likely "answer from another port").
 
-use crate::util::env;
+use crate::util::{env, env_opt};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use tokio::{net::UdpSocket, task::JoinSet};
+use std::time::{Duration, Instant};
+use tokio::{net::UdpSocket, sync::mpsc, task::JoinSet};
+
+type Report = Option<mpsc::UnboundedSender<(Ipv4Addr, u16)>>;
 
 const NO_REPLY_TEST: u8 = 0x66;
 
 pub async fn run() -> anyhow::Result<()> {
+    let report = reporter();
     let mut tasks = JoinSet::new();
     for addr in env("NNCS_LISTEN", "0.0.0.0:10025").split(',') {
         let sock = crate::util::bind_udp(addr)?;
         tracing::info!("nncs listening on udp://{}", sock.local_addr()?);
-        tasks.spawn(serve(sock));
+        tasks.spawn(serve(sock, report.clone()));
     }
     while let Some(r) = tasks.join_next().await {
         r??;
@@ -31,15 +36,61 @@ pub async fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn serve(sock: UdpSocket) -> anyhow::Result<()> {
-    let me = sock.local_addr()?.ip();
+/// Tells each nex-secure (`NEX_SECURE_INTERNAL_URL`, comma-separated, one per title, with
+/// `RUSTENDO_INTERNAL_KEY`) which UDP endpoint each address probes from: over WebSocket the game
+/// server only knows players' TCP ports, and joiners need the UDP one. An endpoint is sent when it
+/// changes, and again each minute while it is seen.
+fn reporter() -> Report {
+    let (Some(url), Some(key)) = (env_opt("NEX_SECURE_INTERNAL_URL"), env_opt("RUSTENDO_INTERNAL_KEY")) else {
+        tracing::info!("nncs: NEX_SECURE_INTERNAL_URL or RUSTENDO_INTERNAL_KEY not set, so joiners get players' TCP ports");
+        return None;
+    };
+    let Some(hosts) = url
+        .split(',')
+        .map(|u| u.trim().strip_prefix("http://").map(|h| h.trim_end_matches('/').to_string()))
+        .collect::<Option<Vec<_>>>()
+    else {
+        tracing::warn!("nncs: each NEX_SECURE_INTERNAL_URL must start with http://; not reporting");
+        return None;
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel::<(Ipv4Addr, u16)>();
+    tokio::spawn(async move {
+        let mut sent: HashMap<Ipv4Addr, (u16, Instant)> = HashMap::new();
+        while let Some((ip, port)) = rx.recv().await {
+            if sent.get(&ip).is_some_and(|&(p, at)| p == port && at.elapsed() < Duration::from_secs(60)) {
+                continue;
+            }
+            sent.insert(ip, (port, Instant::now()));
+            let body = serde_json::json!({ "ip": ip, "port": port }).to_string();
+            for host in &hosts {
+                if let Err(e) = rustendo_common::internal::request(host, &key, "POST", "/internal/udp-seen", &body).await {
+                    tracing::warn!("nncs: telling nex-secure at {host} about {ip}:{port} failed: {e:#}");
+                }
+            }
+        }
+    });
+    Some(tx)
+}
+
+async fn serve(sock: UdpSocket, report: Report) -> anyhow::Result<()> {
+    let local = sock.local_addr()?;
+    let me = local.ip();
     let mut buf = [0u8; 1500];
+    let mut seen = 0u32;
     loop {
         let (n, peer) = sock.recv_from(&mut buf).await?;
-        if let Some(out) = reply(&buf[..n], peer, me)
-            && let Err(e) = sock.send_to(&out, peer).await
-        {
-            tracing::debug!("nncs reply to {peer}: {e}");
+        // The first probes per socket show which tests a title sends where (each title runs its own mix).
+        seen += 1;
+        if seen <= 12 {
+            tracing::info!("nncs {local} <- {peer}: {n} bytes, test {:#04x}", buf.get(3).copied().unwrap_or(0));
+        }
+        if let Some(out) = reply(&buf[..n], peer, me) {
+            if let Err(e) = sock.send_to(&out, peer).await {
+                tracing::debug!("nncs reply to {peer}: {e}");
+            }
+            if let (Some(tx), IpAddr::V4(ip)) = (&report, peer.ip().to_canonical()) {
+                let _ = tx.send((ip, peer.port()));
+            }
         }
     }
 }

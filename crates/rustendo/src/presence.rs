@@ -34,7 +34,7 @@ pub fn start(on_console_id: impl Fn(u64, u64) + Send + 'static) -> anyhow::Resul
     let (tx, mut rx) = mpsc::unbounded_channel::<(u64, bool)>();
     tokio::spawn(async move {
         while let Some((pid, online)) = rx.recv().await {
-            if let Err(e) = put(&host, &key, pid, online.then_some(title.as_str())).await {
+            if let Err(e) = put(&host, &key, pid, online, &title).await {
                 tracing::warn!("presence update for {pid} failed: {e:#}");
             }
             if online {
@@ -48,8 +48,10 @@ pub fn start(on_console_id: impl Fn(u64, u64) + Send + 'static) -> anyhow::Resul
     Ok(Some(Presence(tx)))
 }
 
-async fn put(host: &str, key: &str, pid: u64, title_id: Option<&str>) -> anyhow::Result<()> {
-    let body = serde_json::json!({ "title_id": title_id }).to_string();
+/// Online: `{title_id}`. Offline: `{title_id: null, left}`, so the account service only clears the
+/// player if they are still in this game: one that already joined another game stays in that one.
+async fn put(host: &str, key: &str, pid: u64, online: bool, title: &str) -> anyhow::Result<()> {
+    let body = if online { serde_json::json!({ "title_id": title }) } else { serde_json::json!({ "title_id": null, "left": title }) }.to_string();
     request(host, key, "PUT", &format!("/internal/presence/{pid}"), &body).await.map(drop)
 }
 
@@ -84,12 +86,12 @@ mod tests {
             }
             got
         });
-        put(&host, "k3y", 1_000_001, Some("0100000000010000")).await.unwrap();
-        assert!(put(&host, "k3y", 1_000_001, None).await.is_err(), "non-2xx must be an error");
+        put(&host, "k3y", 1_000_001, true, "0100000000010000").await.unwrap();
+        assert!(put(&host, "k3y", 1_000_001, false, "0100000000010000").await.is_err(), "non-2xx must be an error");
         let got = server.await.unwrap();
         assert!(got[0].starts_with("PUT /internal/presence/1000001 HTTP/1.1\r\n"), "{}", got[0]);
         assert!(got[0].contains("X-Internal-Key: k3y\r\n"));
         assert!(got[0].ends_with(r#"{"title_id":"0100000000010000"}"#));
-        assert!(got[1].ends_with(r#"{"title_id":null}"#));
+        assert!(got[1].ends_with(r#"{"left":"0100000000010000","title_id":null}"#), "{}", got[1]);
     }
 }

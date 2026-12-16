@@ -14,12 +14,22 @@ use tokio::{
 /// Default table for `rustendo all`: hostnames the console asks for, mapped to local services.
 const DEFAULT_ROUTES: &str = "dauth-lp1.ndas.srv.nintendo.net=127.0.0.1:8001,\
 aauth-lp1.ndas.srv.nintendo.net=127.0.0.1:8001,\
+aauth.hac.lp1.ndas.srv.nintendo.net=127.0.0.1:8001,\
+acert-lp1.ndas.srv.nintendo.net=127.0.0.1:8001,\
+dcert-lp1.ndas.srv.nintendo.net=127.0.0.1:8001,\
 *.baas.nintendo.com=127.0.0.1:8002,\
+accounts.nintendo.com=127.0.0.1:8002,\
+api.accounts.nintendo.com=127.0.0.1:8002,\
+g2b309e01-lp1.s.n.srv.nintendo.net=127.0.0.1:60010,\
 *.s.n.srv.nintendo.net=127.0.0.1:60000,\
 api.hac.lp1.acbaa.srv.nintendo.net=127.0.0.1:8004,\
 api-lp1.znc.srv.nintendo.net=127.0.0.1:8004,\
 web.sd.lp1.acbaa.srv.nintendo.net=127.0.0.1:8004,*.npln.srv.nintendo.net=127.0.0.1:8006,\
-gamesync.npln.nintendo.net=127.0.0.1:8006";
+gamesync.npln.nintendo.net=127.0.0.1:8006,\
+*.vermillion.srv.nintendo.net=127.0.0.1:8002,\
+*.penne.srv.nintendo.net=127.0.0.1:8002,\
+*.dragons.nintendo.net=127.0.0.1:8002,\
+*.eshop.nintendo.net=127.0.0.1:8002";
 
 pub async fn run() -> anyhow::Result<()> {
     let listen = env("SNI_LISTEN", "[::]:443");
@@ -50,8 +60,11 @@ async fn handle(mut client: TcpStream, routes: &[(String, String)], fallback: Op
     buf.resize(5 + len, 0);
     timeout(Duration::from_secs(10), client.read_exact(&mut buf[5..])).await??;
     let host = parse_sni(&buf[5..]).context("no SNI in ClientHello")?;
-    let backend = lookup(routes, &host).or(fallback).with_context(|| format!("no route for {host}"))?;
-    tracing::debug!("{host} -> {backend}");
+    let Some(backend) = lookup(routes, &host).or(fallback) else {
+        tracing::info!(target: "sni", %host, "no route, dropping");
+        bail!("no route for {host}");
+    };
+    tracing::info!(target: "sni", %host, %backend, "routed");
     let mut upstream = TcpStream::connect(backend).await?;
     upstream.write_all(&buf).await?;
     copy_bidirectional(&mut client, &mut upstream).await?;
@@ -175,5 +188,8 @@ mod tests {
         assert_eq!(lookup(&r, "e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com"), Some("127.0.0.1:8002"));
         assert_eq!(lookup(&r, "baas.nintendo.com.evil.net"), None);
         assert_eq!(lookup(&r, "other.example"), None);
+        // One nex-auth per title: MK8 Deluxe's server comes before the catch-all (ACNH's).
+        assert_eq!(lookup(&r, "g2b309e01-lp1.s.n.srv.nintendo.net"), Some("127.0.0.1:60010"));
+        assert_eq!(lookup(&r, "g2ee2e300-lp1.s.n.srv.nintendo.net"), Some("127.0.0.1:60000"));
     }
 }
