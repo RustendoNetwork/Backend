@@ -54,10 +54,25 @@ pub mod method {
     pub const MODIFY_CURRENT_GAME_ATTRIBUTE: u32 = 8;
     pub const UPDATE_PROGRESS_SCORE: u32 = 34;
     pub const FIND_MATCHMAKE_SESSION_BY_SINGLE_ID: u32 = 49;
-    pub const GET_PLAYING_SESSION: u32 = 60;
-    /// Mario Kart 8 Deluxe's friends' rooms; an empty list is a valid answer.
-    /// shortcut: always empty; answer from friends' sessions once its parameters are known.
-    pub const FRIEND_ROOMS: u32 = 65;
+    pub const CUSTOM_GET_SIMPLE_PLAYING_SESSION: u32 = 60;
+    /// Mario Kart 8 Deluxe's saved tournaments -> list of tournament objects.
+    /// shortcut: always empty; tournaments (methods 54-58, 61-64) are not kept yet.
+    pub const GET_FAVORITE_COMPETITION: u32 = 65;
+    /// Mario Kart 8 Deluxe's Room ID, 5 digits (as DeluxeKartMP serves them): gid -> {code, DateTime}; and back,
+    /// {code, DateTime} -> gid. (The docs name neither; the shapes are theirs.)
+    pub const GET_ROOM_CODE: u32 = 68;
+    pub const FIND_ROOM_BY_CODE: u32 = 69;
+}
+
+/// The MatchmakeParam a new session carries when the game sent none: the two entries Nintendo's
+/// servers add (Map<String, Variant>; Variant = type byte + value: 1 Int64, 3 Bool).
+/// shortcut: their meaning is not documented; matched to what servers are known to send.
+pub fn created_session_params() -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u32(2);
+    w.string("@GIR").u8(1).u64(3);
+    w.string("@SR").u8(3).bool(true);
+    w.0
 }
 
 /// RendezVous error codes (error bit set).
@@ -543,6 +558,8 @@ const MAX_OWNED: usize = 16;
 pub struct Entry {
     pub session: MatchmakeSession,
     pub participants: Vec<u64>,
+    /// Its Room ID, once a player in it asked for one.
+    pub room_code: Option<u32>,
     /// Creation order: searches list (and auto-matchmaking joins) the oldest first.
     seq: u64,
 }
@@ -568,9 +585,41 @@ fn new_gid(taken: &BTreeMap<u32, Entry>) -> u32 {
     }
 }
 
+/// MK8 Deluxe's Room IDs: 5 digits, typed in by players (no leading zero).
+const ROOM_CODES: std::ops::Range<u32> = 10_000..100_000;
+
 impl Matchmaker {
     pub fn get(&self, gid: u32) -> Option<&Entry> {
         self.sessions.get(&gid)
+    }
+
+    /// The Room ID of `gid` for `pid`, who must be in it; made on first ask, kept while the session lives.
+    pub fn room_code(&mut self, gid: u32, pid: u64) -> std::result::Result<u32, u32> {
+        let e = self.sessions.get(&gid).ok_or(code::SESSION_VOID)?;
+        if !e.participants.contains(&pid) {
+            return Err(code::NOT_PARTICIPATED);
+        }
+        if let Some(c) = e.room_code {
+            return Ok(c);
+        }
+        let span = ROOM_CODES.end - ROOM_CODES.start;
+        // shortcut: retries until free; with at most 90 000 codes, fine until rooms number in the tens of thousands.
+        let c = loop {
+            let mut b = [0u8; 4];
+            getrandom::getrandom(&mut b).expect("OS random source unavailable");
+            let c = ROOM_CODES.start + u32::from_le_bytes(b) % span;
+            if self.room_by_code(&c.to_string()).is_none() {
+                break c;
+            }
+        };
+        self.sessions.get_mut(&gid).unwrap().room_code = Some(c);
+        Ok(c)
+    }
+
+    /// The session a Room ID names (spaces forgiven).
+    pub fn room_by_code(&self, typed: &str) -> Option<u32> {
+        let c: u32 = typed.split_whitespace().collect::<String>().parse().ok()?;
+        self.sessions.iter().find(|(_, e)| e.room_code == Some(c)).map(|(gid, _)| *gid)
     }
 
     /// Creates a session from the client's template, owned and hosted by `owner`.
@@ -590,7 +639,7 @@ impl Matchmaker {
         s.participation_count = 1;
         s.session_key = session_key;
         self.created += 1;
-        self.sessions.insert(id, Entry { session: s, participants: vec![owner], seq: self.created });
+        self.sessions.insert(id, Entry { session: s, participants: vec![owner], room_code: None, seq: self.created });
         Ok(&self.sessions[&id].session)
     }
 
@@ -869,6 +918,20 @@ pub(crate) mod tests {
         for (spec, v, ok) in [("", 7, true), ("7", 7, true), ("7", 8, false), (",5", 0, true), ("5,", 9, true), ("x", 1, false), ("1,x", 1, false)] {
             assert_eq!(in_range(spec, v), ok, "{spec:?} {v}");
         }
+    }
+
+    #[test]
+    fn room_codes_are_five_digits_for_members() {
+        let mut mm = Matchmaker::default();
+        let mut t = MatchmakeSession::default();
+        t.gathering.max_participants = 12;
+        let gid = mm.create(1, t, vec![0; 32]).unwrap().gathering.id;
+        assert_eq!(mm.room_code(gid, 2), Err(code::NOT_PARTICIPATED));
+        let c = mm.room_code(gid, 1).unwrap();
+        assert!((10_000..100_000).contains(&c));
+        assert_eq!(mm.room_code(gid, 1), Ok(c), "the same code each time");
+        assert_eq!(mm.room_by_code(&format!(" {c} ")), Some(gid));
+        assert_eq!(mm.room_by_code("abcde"), None);
     }
 
     #[test]

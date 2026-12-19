@@ -1,4 +1,4 @@
-//! Protobuf without schemas: NPLN's messages are known by field number only (docs/npln.md), so they are read as lists of
+//! Protobuf without schemas: NPLN's messages are known by field number only (docs/mkw.md), so they are read as lists of
 //! fields and written field by field.
 
 /// One field's value as it is on the wire.

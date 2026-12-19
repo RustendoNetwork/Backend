@@ -50,7 +50,7 @@ One binary, one subcommand per service. `rustendo all` runs `sni-router`, `nncs`
 | `scsi`       | Cloud saves, one archive per account per title | `[::]:8003` |
 | `nncs`       | NAT check for peer-to-peer titles | UDP `10025`, `10125` |
 | `nex-auth` / `nex-secure` | NEX auth and secure servers for one title (`NEX_GAME=acnh` for Animal Crossing: New Horizons, `mk8dx` for Mario Kart 8 Deluxe; see [below](#mario-kart-8-deluxe)) | `[::]:60000` / `[::]:60001` |
-| `acnh-api`   | Animal Crossing: New Horizons' own API (crates/acnh); see [docs/acnh.md](docs/acnh.md) | `[::]:8004` |
+| `datastore-api` | The games' own APIs and NEX DataStore file transfers (crates/datastore; `acnh-api` still works as its old name); ACNH: see [docs/acnh.md](docs/acnh.md) | `[::]:8004` |
 | `npln`       | NPLN for Switch 2 games; see [docs/npln.md](docs/npln.md) | `[::]:8006` |
 
 Tools: `rustendo acnh-extract <romfs> [out]` (game names and pictures from your own dump),
@@ -148,6 +148,10 @@ The game server's address and the NAT check's must be two different IPs (locally
   Session and app tokens are stored as SHA-256 hashes.
 - There is no admin panel: to ban or lock an account, set `banned` / `locked` on it in the
   `accounts.json` document in `rustendo.db` while the service is stopped.
+
+## Credits
+
+- DevilsAvocado: Dream Suite address search (`q[id]` on `GET dream_lands`).
 
 ## License
 

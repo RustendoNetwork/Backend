@@ -3,7 +3,7 @@
 //! 10 map; a map is repeated {1 key, 2 MapValue}. Field numbers from Reservoir's notes (read, not copied).
 //!
 //! Integers come back as int64 (3) whatever they were written as: the game's getters read type 3 (Reservoir's
-//! finding). fixed32 and fixed64 stay as their bits (the game keeps doubles in fixed64), bytes stay bytes.
+//! finding). fixed32 and fixed64 stay as their bits (Mario Kart World keeps doubles in fixed64), bytes stay bytes.
 
 use super::pb::{decode, Out, Val};
 use std::collections::BTreeMap;
@@ -69,7 +69,7 @@ pub fn map(body: &[u8]) -> Map {
         .collect()
 }
 
-/// The value as JSON, for the admin tools: fixed32/fixed64 as the float they hold (the game keeps doubles there), bytes as
+/// The value as JSON, for the admin tools: fixed32/fixed64 as the float they hold (MKW keeps doubles there), bytes as
 /// their length.
 pub fn to_json(v: &Value) -> serde_json::Value {
     use serde_json::json;

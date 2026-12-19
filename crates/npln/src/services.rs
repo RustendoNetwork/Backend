@@ -1,6 +1,6 @@
-//! The NPLN calls the game makes right after sign-in, answered as a new player with nothing stored: no
+//! The NPLN calls Mario Kart World makes right after sign-in, answered as a new player with nothing stored: no
 //! friends, no documents, no maintenance. Each reply's message type is the one the game parses for that call, seen in a
-//! traced run with the plugin's call trace; the classes and field numbers are in docs/npln.md. With these replies (empty
+//! traced run with the plugin's call trace; the classes and field numbers are in docs/mkw.md. With these replies (empty
 //! messages, as the mapping run sent) the game goes on without an error.
 //!
 //! Empty is the honest answer where the player has nothing; fields that need real content (leaderboard ranks) get

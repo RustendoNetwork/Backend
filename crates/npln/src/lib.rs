@@ -1,12 +1,12 @@
-//! NPLN, the online service of Switch 2 games: gRPC over HTTP/2 and TLS at
-//! `<tenant>.lp1.t.npln.srv.nintendo.net:443` (the game's tenant is `t-e96531c6-lp1`). Nothing of its services or messages is
+//! NPLN, the online service of Switch 2 games (Mario Kart World first): gRPC over HTTP/2 and TLS at
+//! `<tenant>.lp1.t.npln.srv.nintendo.net:443` (MKW's tenant is `t-e96531c6-lp1`). Nothing of its services or messages is
 //! public, so this server starts as a capture: every call is logged (path, headers, each gRPC message with its
 //! protobuf fields at the top level) and its body saved under `NPLN_CAPTURE_DIR`, then answered UNIMPLEMENTED unless
 //! implemented (`auth`, `services`). The services get written from those captures, one at a time.
 //!
 //! Needs TLS: `sni-router` forwards the encrypted stream (`NPLN_CERT_FILE`/`NPLN_KEY_FILE`, a certificate for
-//! `*.lp1.t.npln.srv.nintendo.net` from scripts/dev-certs.sh). The game reaches it through the Rustendo game plugin
-//! (the recomp), which trusts Rustendo's CA.
+//! `*.lp1.t.npln.srv.nintendo.net` from scripts/dev-certs.sh). The game reaches it through the Rustendo-MKW-Plugin
+//! (mkw-recomp), which trusts Rustendo's CA.
 //!
 //! This crate is the service; `rustendo npln` (crates/rustendo/src/npln.rs) runs it: it opens the TLS listener and
 //! hands [`serve`] the account service's id token check.
@@ -269,9 +269,9 @@ async fn capture(dir: Arc<PathBuf>, req: Request) -> Response {
 /// ghosts. Ghosts are `users/<u>/publicItems/…` documents; the player's other documents stay writable.
 fn upload_restriction(path: &str, request: &[u8]) -> Option<&'static str> {
     match path.strip_prefix("/nn.npln.")? {
-        "leaderboard.v1.LeaderboardService/RegisterScore" => Some("npln.leaderboard"),
-        "ugcstore.v1.Ugcstore/IssueUploadUri" => Some("npln.ghost"),
-        "ugcstore.v1.Ugcstore/CommitDocuments" if request.windows(13).any(|w| w == b"/publicItems/") => Some("npln.ghost"),
+        "leaderboard.v1.LeaderboardService/RegisterScore" => Some("mkw.leaderboard"),
+        "ugcstore.v1.Ugcstore/IssueUploadUri" => Some("mkw.ghost"),
+        "ugcstore.v1.Ugcstore/CommitDocuments" if request.windows(13).any(|w| w == b"/publicItems/") => Some("mkw.ghost"),
         _ => None,
     }
 }
@@ -320,7 +320,7 @@ enum Reply {
 }
 
 /// The reply for an implemented NPLN method, or None to answer UNIMPLEMENTED. `messages` are the request's gRPC
-/// messages (one, for a unary or server-streaming call). Schemas: docs/npln.md.
+/// messages (one, for a unary or server-streaming call). Schemas: docs/mkw.md.
 fn dispatch(path: &str, messages: &[&[u8]], caller: &Caller) -> Option<Reply> {
     let (tenant, uid) = (caller.tenant.as_str(), caller.uid.as_str());
     let request = messages.first().copied().unwrap_or_default();
@@ -847,10 +847,10 @@ mod tests {
     #[test]
     fn upload_bans_stop_scores_and_ghosts_only() {
         let r = |m: &str, body: &[u8]| upload_restriction(&format!("/nn.npln.{m}"), body);
-        assert_eq!(r("leaderboard.v1.LeaderboardService/RegisterScore", b""), Some("npln.leaderboard"));
+        assert_eq!(r("leaderboard.v1.LeaderboardService/RegisterScore", b""), Some("mkw.leaderboard"));
         assert_eq!(r("leaderboard.v1.LeaderboardService/BrowseLeaderboard", b""), None);
-        assert_eq!(r("ugcstore.v1.Ugcstore/IssueUploadUri", b""), Some("npln.ghost"));
-        assert_eq!(r("ugcstore.v1.Ugcstore/CommitDocuments", b"\x0a\x20users/u-1/publicItems/ghost-1"), Some("npln.ghost"));
+        assert_eq!(r("ugcstore.v1.Ugcstore/IssueUploadUri", b""), Some("mkw.ghost"));
+        assert_eq!(r("ugcstore.v1.Ugcstore/CommitDocuments", b"\x0a\x20users/u-1/publicItems/ghost-1"), Some("mkw.ghost"));
         assert_eq!(r("ugcstore.v1.Ugcstore/CommitDocuments", b"\x0a\x10users/u-1/profile"), None);
         assert_eq!(r("ugcstore.v1.Ugcstore/GetDocument", b"users/u-1/publicItems/ghost-1"), None);
     }

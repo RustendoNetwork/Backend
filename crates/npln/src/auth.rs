@@ -10,7 +10,7 @@
 //! 3: message credential { 1: string id_token }   the network service account id token
 //! ```
 //!
-//! Response, from the game's own code (game version 1.8.0). The handlers that consume it (six `nn::async` work items, vtable
+//! Response, from the game's own code (MKW 1.8.0). The handlers that consume it (six `nn::async` work items, vtable
 //! slot 4: main+0xf4bee0, 0xf516b0, 0xf5ebb0, 0xf63fd0, 0xf692f0, 0xf69f10) copy the response, take its token
 //! submessage (main+0xf7f750 copies it), and validate that message's first string as a
 //! resource name (main+0xfe1dc0 → parser main+0xfe1e20) — aborting when it is missing, as the default instance's empty
@@ -86,10 +86,10 @@ fn issue(request: &[u8], verify: Verify, open: bool) -> Option<Vec<u8>> {
 /// The NPLN user for a sign-in: `u-` and the account's `baas_id` (16 hex digits), from the credential's id token,
 /// which the account service signed (`/api/game/id-token`, or `/api/nex-token` for a PC launcher). The id after `u-`
 /// is the account's id on the game's servers: friends are matched by it. A launcher's game mod may hand the game the
-/// id token inside an unsigned JWT of its own, in the claim `nnex` (a PC launcher's mod does); that inner token is verified.
+/// id token inside an unsigned JWT of its own, in the claim `nnex` (the MKWMP mod does); that inner token is verified.
 ///
 /// With `NPLN_OPEN_SIGN_IN=1` a token that is not an account's still signs in, as a user of its own: "u-" and an
-/// FNV-1a hash of the token (the Rustendo game plugin's placeholder names the player, `;player=`). Off by default.
+/// FNV-1a hash of the token (Rustendo-MKW-Plugin's placeholder names the player, `;player=`). Off by default.
 fn user_id(request: &[u8], verify: Verify, open: bool) -> Option<String> {
     let token = crate::field_bytes(request, 3).and_then(|c| crate::field_bytes(c, 1)).unwrap_or_default();
     let token = std::str::from_utf8(token).unwrap_or_default();

@@ -237,7 +237,7 @@ fn member_entries(gs: &Session) -> Vec<Out> {
 /// A GameSession (class main+0x34c7020): 1 name, 2 capacity, 3 players in it, 4 joinable, 5 visible, 6 "*" when it
 /// has a password, 8/9 the Gamesync host and port, 10 Timestamp, 11 the creator's attributes, 12 members
 /// {1 user session, 2 user, 4 Timestamp}. A friend's card shows "<3>/<2>" and refuses a join ("You can't join now")
-/// unless 4 is set; field meanings from a PC launcher's lobby notes (read, not copied).
+/// unless 4 is set; field meanings from MKWMP's lobby notes (github.com/anarqz/mkwmp, read, not copied).
 /// shortcut: rooms with a password are not kept apart yet (6 is never sent).
 fn session_message(gs: &Session) -> Out {
     let mut m = Out::new()
@@ -294,8 +294,8 @@ fn session_docs(gs: &Session) -> BTreeMap<String, Map> {
 
 /// A room's attributes with the integer `rule` = 3 (a friend room: group play, course vote). The game never writes
 /// `rule` itself; without it a joiner reads rule 0, takes the room for a public Race lobby, and the host's start
-/// waits for the joiner's racer slot until it gives up (ApplicationErrorId 0x46b96f91). Learned from a PC launcher's lobby
-/// notes (`with_room_rule`); written here from that description.
+/// waits for the joiner's racer slot until it gives up (ApplicationErrorId 0x46b96f91). Learned from MKWMP's lobby
+/// notes (github.com/anarqz/mkwmp, `with_room_rule`); written here from that description.
 fn with_room_rule(attributes: &[u8]) -> Vec<u8> {
     if mapvalue::map(attributes).contains_key("rule") {
         return attributes.to_vec();

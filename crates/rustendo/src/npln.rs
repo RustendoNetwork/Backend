@@ -18,7 +18,7 @@ pub async fn run() -> anyhow::Result<()> {
     tracing::info!("npln listening on https://{listen} (h2), capturing every call");
     let listener = crate::http::TlsListener::new(tcp, tokio_rustls::TlsAcceptor::from(Arc::new(tls)));
     let npln = rustendo_npln::serve(listener, verifier(keys));
-    // The admin tools' `/internal/*` (NPLN leaderboards and ghosts): plain HTTP, like the other services' internal API.
+    // The admin tools' `/internal/*` (MKW leaderboards and ghosts): plain HTTP, like the other services' internal API.
     match (env_opt("NPLN_INTERNAL_LISTEN"), env_opt("RUSTENDO_INTERNAL_KEY")) {
         (Some(addr), Some(key)) => {
             let internal = crate::util::bind_tcp(&addr)?;

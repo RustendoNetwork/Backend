@@ -1,12 +1,12 @@
-//! nn.npln.leaderboard.v1.LeaderboardService: rankings (time trials, one category per course,
-//! `TimeAttack_<course hash>`). Message shapes are read off the game's own code (game version 1.8.0, docs/npln.md "Time trials").
+//! nn.npln.leaderboard.v1.LeaderboardService: rankings (Mario Kart World: time trials, one category per course,
+//! `TimeAttack_<course hash>`). Message shapes are read off the game's own code (MKW 1.8.0, docs/mkw.md "Time trials").
 //!
 //! A score is one per user and category: the best one registered (lowest for times). Names follow
 //! `tenants/current/categories/<category>/seasons/<season>/scoreHolders/<user>`; the game says `current` for itself.
 //!
 //! ```text
 //! Score (class main+0x34bc4f0)   1 name   2 holder name ("tenants/current/holders/default")   3 int64 value
-//!                                4 string (not seen set)   5 MapValue fields (time trials: driver, vehicle, course, ugc_path…)
+//!                                4 string (not seen set)   5 MapValue fields (MKW: driver, vehicle, course, ugc_path…)
 //!                                6 Timestamp   7 Holder   8 Rank { 1 int32, 2 int32 }
 //! Holder (main+0x34bc5f0)        1 name   2 int64   3 display_name   4 MapValue fields   5, 6 string   7, 8 Timestamp
 //! ```
@@ -87,7 +87,7 @@ fn holder<'a>(name: &'a str, caller: &'a str) -> &'a str {
     }
 }
 
-/// Lower is better for times (TimeAttack categories); higher for anything else.
+/// Lower is better for times (Mario Kart World's TimeAttack categories); higher for anything else.
 /// shortcut: the order is guessed from the category name; read it from GetCategory once the game is seen to call it.
 fn lower_is_better(category: &str) -> bool {
     category.starts_with("TimeAttack")

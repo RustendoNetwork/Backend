@@ -1,7 +1,7 @@
-//! nn.npln.ugcstore.v1.Ugcstore: documents players write (a time-trial ghost is a document
+//! nn.npln.ugcstore.v1.Ugcstore: documents players write (Mario Kart World: a time-trial ghost is a document
 //! `users/<user>/publicItems/…` with the ghost file as its attachment), and the HTTPS side of attachments: the game's
 //! own HTTP client uploads the bytes to a link IssueUploadUri gives and downloads them from a link IssueAttachmentUri
-//! gives. Shapes from the game's code (game version 1.8.0, docs/npln.md "Time trials"):
+//! gives. Shapes from the game's code (MKW 1.8.0, docs/mkw.md "Time trials"):
 //!
 //! ```text
 //! IssueUploadUri       { 1 parent "tenants/current" }                -> { 1 upload link }
@@ -282,7 +282,7 @@ fn remove(s: &mut Store, name: &str) -> bool {
     true
 }
 
-/// Time-trial ghosts (`users/<u>/publicItems/…`), newest first, for the admin tools (internal.rs):
+/// Mario Kart World's time-trial ghosts (`users/<u>/publicItems/…`), newest first, for the admin tools (internal.rs):
 /// `[{path, user, fields, created, updated, size}]`, size the attachment bytes stored (null: none uploaded).
 pub(crate) fn admin_ghosts() -> Json {
     with(|s| {

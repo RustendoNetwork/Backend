@@ -1,11 +1,11 @@
 //! `/internal/*` (`X-Internal-Key`) for the account service's admin tools, on a plain-HTTP listener of its own
-//! (`NPLN_INTERNAL_LISTEN`; the gRPC one is TLS only): time-trial leaderboards and ghosts, listed
+//! (`NPLN_INTERNAL_LISTEN`; the gRPC one is TLS only): Mario Kart World's time-trial leaderboards and ghosts, listed
 //! and taken down (cheated times). 404 without the key, like the other services' `/internal`.
 //!
 //! ```text
-//! GET    /internal/npln                              {leaderboards: [{category, scores}], ghosts: [...]}
-//! DELETE /internal/npln/scores/{category}/{user}     the score and the ghost its ugc_path names
-//! DELETE /internal/npln/ghosts/{path}                one ghost document and its bytes (users/<u>/publicItems/…)
+//! GET    /internal/mkw                              {leaderboards: [{category, scores}], ghosts: [...]}
+//! DELETE /internal/mkw/scores/{category}/{user}     the score and the ghost its ugc_path names
+//! DELETE /internal/mkw/ghosts/{path}                one ghost document and its bytes (users/<u>/publicItems/…)
 //! ```
 
 use axum::{
@@ -21,9 +21,9 @@ use serde_json::{Value, json};
 /// The internal API; every route needs `X-Internal-Key: <key>`.
 pub fn router(key: String) -> Router {
     Router::new()
-        .route("/internal/npln", get(list))
-        .route("/internal/npln/scores/{category}/{user}", delete(remove_score))
-        .route("/internal/npln/ghosts/{*path}", delete(remove_ghost))
+        .route("/internal/mkw", get(list))
+        .route("/internal/mkw/scores/{category}/{user}", delete(remove_score))
+        .route("/internal/mkw/ghosts/{*path}", delete(remove_ghost))
         .layer(middleware::from_fn_with_state(key, guard))
 }
 
@@ -105,9 +105,9 @@ mod tests {
         register("u-a", 90_000, "users/u-a/publicItems/gs_1");
         write("users/u-a/publicItems/gs_1");
 
-        assert_eq!(call("GET", "/internal/npln", None).await.0, StatusCode::NOT_FOUND, "no key");
-        assert_eq!(call("GET", "/internal/npln", Some("wrong")).await.0, StatusCode::NOT_FOUND, "wrong key");
-        let (s, all) = call("GET", "/internal/npln", Some("secret")).await;
+        assert_eq!(call("GET", "/internal/mkw", None).await.0, StatusCode::NOT_FOUND, "no key");
+        assert_eq!(call("GET", "/internal/mkw", Some("wrong")).await.0, StatusCode::NOT_FOUND, "wrong key");
+        let (s, all) = call("GET", "/internal/mkw", Some("secret")).await;
         assert_eq!(s, StatusCode::OK);
         let score = &all["leaderboards"][0]["scores"][0];
         assert_eq!((score["user"].as_str(), score["value"].as_i64()), (Some("u-a"), Some(90_000)));
@@ -115,11 +115,11 @@ mod tests {
         assert_eq!(all["ghosts"][0]["path"], "users/u-a/publicItems/gs_1");
 
         let cat = all["leaderboards"][0]["category"].as_str().unwrap().to_owned();
-        let (s, r) = call("DELETE", &format!("/internal/npln/scores/{cat}/u-a"), Some("secret")).await;
+        let (s, r) = call("DELETE", &format!("/internal/mkw/scores/{cat}/u-a"), Some("secret")).await;
         assert_eq!((s, r["ghost_deleted"].as_bool()), (StatusCode::OK, Some(true)));
-        let (_, all) = call("GET", "/internal/npln", Some("secret")).await;
+        let (_, all) = call("GET", "/internal/mkw", Some("secret")).await;
         assert_eq!(all, json!({ "leaderboards": [], "ghosts": [] }));
-        assert_eq!(call("DELETE", &format!("/internal/npln/scores/{cat}/u-a"), Some("secret")).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(call("DELETE", &format!("/internal/mkw/scores/{cat}/u-a"), Some("secret")).await.0, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -128,11 +128,11 @@ mod tests {
         crate::ugc::reset();
         write("users/u-b/publicItems/gs_2");
         write("users/u-b/profile");
-        let (s, _) = call("DELETE", "/internal/npln/ghosts/users/u-b/profile", Some("secret")).await;
+        let (s, _) = call("DELETE", "/internal/mkw/ghosts/users/u-b/profile", Some("secret")).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "not a ghost");
-        let (s, _) = call("DELETE", "/internal/npln/ghosts/users/u-b/publicItems/gs_2", Some("secret")).await;
+        let (s, _) = call("DELETE", "/internal/mkw/ghosts/users/u-b/publicItems/gs_2", Some("secret")).await;
         assert_eq!(s, StatusCode::OK);
-        let (_, all) = call("GET", "/internal/npln", Some("secret")).await;
+        let (_, all) = call("GET", "/internal/mkw", Some("secret")).await;
         assert!(all["ghosts"].as_array().unwrap().iter().all(|g| g["path"] != "users/u-b/publicItems/gs_2"));
         assert!(crate::ugc::admin_delete("users/u-b/profile"), "the profile stays");
     }

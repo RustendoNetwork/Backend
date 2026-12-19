@@ -17,10 +17,14 @@ const SECURE_SUPPORTED_FUNCTIONS: u32 = 0;
 pub async fn run() -> anyhow::Result<()> {
     let access_key = required("NEX_ACCESS_KEY")?;
     let secure = Arc::new(SecureServer::new(secure_key()?.into_bytes()));
-    // DataStore (Slumber Islands): its file URLs are signed with the internal key acnh-api checks.
+    // DataStore (Slumber Islands, MK8 ghosts), one store per game: its file URLs are signed with
+    // the internal key datastore-api checks.
+    let game = env("NEX_GAME", "acnh");
+    anyhow::ensure!(game.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()), "NEX_GAME {game:?}: lower-case letters and digits only");
     match env_opt("RUSTENDO_INTERNAL_KEY") {
         Some(key) => secure.set_datastore(crate::datastore::Store::open(
-            &crate::util::data_dir().join("acnh"),
+            &crate::util::data_dir().join(&game),
+            &game,
             key,
             env_opt("DATASTORE_URL"),
         )?),

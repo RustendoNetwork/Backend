@@ -13,12 +13,13 @@ mod npln;
 mod presence;
 mod scsi;
 mod sni_router;
+mod znc;
 
 // Shared with the game server crates; `crate::util` and friends resolve here.
 use rustendo_common::{datastore, http, keys, store, util};
-use rustendo_acnh as acnh_api; // crates/acnh
+use rustendo_datastore as datastore_api; // crates/datastore
 
-const USAGE: &str = "usage: rustendo <sni-router|nncs|dauth|account|scsi|all|nex-auth|nex-secure|acnh-api|npln|acnh-import-designs <folder>|acnh-import-dream <folder>|acnh-extract <romfs> [out]>";
+const USAGE: &str = "usage: rustendo <sni-router|nncs|dauth|account|scsi|all|nex-auth|nex-secure|datastore-api|npln|acnh-import-designs <folder>|acnh-import-dream <folder>|acnh-extract <romfs> [out]>";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -36,12 +37,13 @@ async fn main() -> anyhow::Result<()> {
         // Not part of `all`: it runs once per title, each with its own keys.
         Some("nex-auth") => nex_auth::run().await,
         Some("nex-secure") => nex_secure::run().await,
-        Some("acnh-api") => acnh_api::run().await,
+        // The game APIs and NEX DataStore transfers; `acnh-api` is its name from before.
+        Some("datastore-api" | "acnh-api") => datastore_api::run().await,
         // Not part of `all`: it needs its own certificate (NPLN_CERT_FILE/KEY_FILE).
         Some("npln") => npln::run().await,
-        Some("acnh-import-designs") => acnh_api::import_designs().await,
-        Some("acnh-import-dream") => acnh_api::import_dream().await,
-        Some("acnh-extract") => acnh_api::extract_game_data().await,
+        Some("acnh-import-designs") => datastore_api::acnh::import_designs().await,
+        Some("acnh-import-dream") => datastore_api::acnh::import_dream().await,
+        Some("acnh-extract") => datastore_api::acnh::extract_game_data().await,
         Some("all") => {
             tokio::try_join!(
                 sni_router::run(),

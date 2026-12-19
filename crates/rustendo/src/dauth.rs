@@ -3,7 +3,7 @@
 //! client certificates cannot be checked. Accounts are what gets protected (see account.rs).
 
 use crate::{
-    http::{ApiResult, err, serve},
+    http::{ApiResult, serve},
     keys::{Claims, Keys},
     util::{env, random_bytes, random_token},
 };
@@ -22,7 +22,7 @@ const DEVICE_THUMBPRINT: &str = "lkYHqHf2uXjNZ2UeDnW83GT_wa3-dH1KtPLVgxao3Rs";
 /// Distinct kids for the aauth and device tokens. One key signs everything, but the console binds a
 /// kid to its issuer and rejects a kid it has seen under another issuer, so acert (aauth) and dcert
 /// (device) each get their own, both served at dauth's `/keys`.
-const ACERT_KID: &str = "rustendo-acert-1";
+pub(crate) const ACERT_KID: &str = "rustendo-acert-1";
 const DCERT_KID: &str = "rustendo-dcert-1";
 
 /// The console's own device id out of the SDK User-Agent
@@ -38,7 +38,7 @@ fn did_from_ua(headers: &HeaderMap) -> String {
 /// letters, eleven digits). The real service reads it off the console certificate; with no PRODINFO
 /// we derive it from the device id. An empty serial travels into the BaaS access token and the
 /// console rejects the result, so it is never empty.
-fn console_serial(device_id: &str) -> String {
+pub(crate) fn console_serial(device_id: &str) -> String {
     let sum = Sha256::digest(format!("serial:{device_id}").as_bytes());
     let n = u64::from_be_bytes(sum[..8].try_into().unwrap()) % 100_000_000_000;
     format!("XKJ{n:011}")
@@ -81,7 +81,8 @@ pub async fn run() -> anyhow::Result<()> {
         // acert/dcert key sets: the console fetches these (the aauth token's and device token's jku)
         // to verify those tokens' signatures. Both hosts route here and serve our one JWKS.
         .route("/keys", get(jwks))
-        .with_state(keys);
+        .with_state(keys)
+        .merge(crate::znc::routes()); // (Switch Online app room service: same console-facing listener)
     serve("dauth", app, env("DAUTH_LISTEN", "[::]:8001"), "DAUTH").await
 }
 
@@ -153,6 +154,7 @@ async fn edge_token(State(keys): State<Arc<Keys>>, Form(f): Fields) -> ApiResult
 /// Titles not listed are not checked.
 const MIN_VERSIONS: &[(&str, u32)] = &[
     ("01006f8002326000", 2228224), // Animal Crossing: New Horizons 3.0.3
+    ("0400c3f00006e000", 983040),  // Mario Kart World 1.9.0 - 983040, 1.8.0 - 917504
 ];
 
 /// `Some((got, min))` when the title is listed and the version is below its minimum.
@@ -169,20 +171,36 @@ fn outdated(application_id: &str, application_version: &str) -> Option<(u32, u32
     (got < min).then_some((got, min))
 }
 
-async fn application_auth_token(State(keys): State<Arc<Keys>>, Form(f): Fields) -> ApiResult<Json<Value>> {
+async fn application_auth_token(State(keys): State<Arc<Keys>>, Form(f): Fields) -> axum::response::Response {
+    use axum::response::IntoResponse;
     let (id, ver) = (field(&f, "application_id"), field(&f, "application_version"));
     tracing::info!(target: "nalink", application_id = id, application_version = ver, "aauth: application_auth_token");
     if let Some((got, min)) = outdated(id, ver) {
         tracing::info!(application_id = id, got, min, "version gate: rejected outdated title");
-        return Err(err(StatusCode::FORBIDDEN, format!("game update required: v{got} is older than the minimum v{min}")));
+        // AAuth error contract (AAuth-Server wiki): HTTP 400 with {"errors":[{"code","message"}]}.
+        // A plain-text body is unparseable and shows 2124-4798 ("invalid error code") instead of the
+        // clean update prompt (0111 -> 2124-4611).
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "errors": [{ "code": "0111", "message": "Application update is required." }] })),
+        )
+            .into_response();
     }
-    Ok(Json(json!({
+    let token = match application_token(&keys, id, ver) {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!(target: "nalink", error = %e, "aauth sign failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    Json(json!({
         "expires_in": DAY,
-        "application_auth_token": application_token(&keys, id, ver)?,
+        "application_auth_token": token,
         "settings": [],
         "online_play_policy": "MEMBERSHIP_REQUIRED",
         "policy_handler": "SYSTEM",
-    })))
+    }))
+    .into_response()
 }
 
 /// The aauth token the console reads before talking to a game/BaaS server. Its `jku` is acert (not
@@ -247,6 +265,8 @@ mod tests {
         assert_eq!(outdated("01006F8002326000", "00210000"), Some((0x210000, 2228224))); // 3.0.2-ish, too old
         assert_eq!(outdated("01006f8002326000", "00220000"), None); // 3.0.3 exactly
         assert_eq!(outdated("01006f8002326000", "00230000"), None);
+        assert_eq!(outdated("0400C3F00006E000", "000e0000"), Some((0xe0000, 983040))); // MKW 1.8.0, too old
+        assert_eq!(outdated("0400c3f00006e000", "000f0000"), None); // MKW 1.9.0
         assert_eq!(outdated("01006f8002326000", "2228224"), None); // unparsable: fail open
         assert_eq!(outdated("0100000000010000", "00000000"), None); // unlisted title
     }

@@ -23,7 +23,7 @@ api.accounts.nintendo.com=127.0.0.1:8002,\
 g2b309e01-lp1.s.n.srv.nintendo.net=127.0.0.1:60010,\
 *.s.n.srv.nintendo.net=127.0.0.1:60000,\
 api.hac.lp1.acbaa.srv.nintendo.net=127.0.0.1:8004,\
-api-lp1.znc.srv.nintendo.net=127.0.0.1:8004,\
+api-lp1.znc.srv.nintendo.net=127.0.0.1:8001,\
 web.sd.lp1.acbaa.srv.nintendo.net=127.0.0.1:8004,*.npln.srv.nintendo.net=127.0.0.1:8006,\
 gamesync.npln.nintendo.net=127.0.0.1:8006,\
 *.vermillion.srv.nintendo.net=127.0.0.1:8002,\

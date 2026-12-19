@@ -19,6 +19,7 @@ const FRONTLINE: &str = "fro-3.hac.lp1.penne.srv.nintendo.net";
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
         // dragons: the licence service.
+        .route("/v2/contents_authorization_token_for_aauth/issue", post(contents_authorization_token))
         .route("/v2/elicense_archives/publish", post(elicense_archives))
         .route("/v2/rights/publish_device_linked_elicenses", post(elicense_archives))
         .route("/v2/elicense_archives/{id}/report", post(empty_obj).put(empty_obj))
@@ -48,6 +49,43 @@ fn gate(h: &HeaderMap, prefix: &str) -> bool {
 
 fn deny() -> Response {
     StatusCode::NOT_FOUND.into_response()
+}
+
+/// The AAuth `cert` the console fetches from the licence service before an application_auth_token.
+/// A 404 here is 2124-4798, shown before the Nintendo Account login (dismissable, but better gone).
+/// Shape and signing follow nextendo's dragons issue endpoint: a JWT whose `jku`/`kid` point at the
+/// acert key set (dauth's /keys serves ACERT_KID under the one signing key), so the console verifies
+/// it against the same key as the aauth token.
+async fn contents_authorization_token(State(app): S, headers: HeaderMap) -> Response {
+    if !gate(&headers, "dragons.") {
+        return deny();
+    }
+    let app_id = headers
+        .get("nintendo-application-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("0100f8f0000a2000")
+        .to_string();
+    let device = "rustendo-device";
+    let serial = crate::dauth::console_serial(device);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
+    let token = app.keys.sign_value(
+        &json!({
+            "sub": app_id, "iss": "dragons.hac.lp1.dragons.nintendo.net",
+            "iat": now - 600, "exp": now + 86400, "jti": random_token(16),
+            "typ": "contents_authorization_token",
+            "nintendo": { "ai": app_id, "di": device, "sn": serial },
+        }),
+        Some("https://acert-lp1.ndas.srv.nintendo.net/keys"),
+        Some(crate::dauth::ACERT_KID),
+    );
+    match token {
+        Ok(t) => Json(json!({ "contents_authorization_token": t })).into_response(),
+        Err(e) => {
+            tracing::error!(target: "npln", error = %e, "contents_authorization_token sign failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 /// Nothing to verify: an empty archive list means no licence archive is pending.

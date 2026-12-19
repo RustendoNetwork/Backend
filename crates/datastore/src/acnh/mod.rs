@@ -3,9 +3,8 @@
 //! docs/acnh.md). Calls whose bodies were not captured answer the captured empty shape so the
 //! game carries on; anything not mapped is logged with its size so a capture can fill it in.
 
-use rustendo_common::{datastore, http, internal, keys, store, util};
 use crate::{
-    http::{ApiResult, bearer, err, serve},
+    http::{ApiResult, bearer, err},
     keys::Keys,
     store::JsonStore,
     util::{ct_eq, data_dir, env, now, random_token, random_u64, token_key},
@@ -32,6 +31,10 @@ mod design_import;
 mod dream_import;
 mod game_data;
 mod nooklink;
+pub(crate) mod slumber;
+
+/// ACNH's folder under `<data>`, and its name in DataStore URLs (none: see `datastore::scope`).
+pub(crate) const GAME: &str = "acnh";
 
 const TOKEN_TTL_MS: u64 = 24 * 3600 * 1000;
 
@@ -294,13 +297,14 @@ fn dashed(prefix: &str, id: u64) -> String {
 
 type S = State<Arc<App>>;
 
-pub async fn run() -> anyhow::Result<()> {
+/// The ACNH API, after bringing its store up to date; datastore-api serves it.
+pub async fn api() -> anyhow::Result<Router> {
     let dir = data_dir().join("acnh");
     std::fs::create_dir_all(&dir)?;
     let game = game_data::GameData::from_env(dir.join("game"));
     let app = Arc::new(App { db: JsonStore::open(dir.join("api.json"))?, keys: Keys::load()?, dir, game,
         internal_key: crate::util::env_opt("RUSTENDO_INTERNAL_KEY"),
-        account_host: env("NEX_ACCOUNT_URL", "http://127.0.0.1:8080").strip_prefix("http://").map(|h| h.trim_end_matches('/').to_owned()),
+        account_host: account_host(),
         rustendo_pid: design_import::rustendo_pid(),
     });
     app.db.write(|d| {
@@ -324,14 +328,7 @@ pub async fn run() -> anyhow::Result<()> {
             }
         }
     })?;
-    // A second, plain-HTTP listener for local clients that cannot trust the TLS one's private CA
-    // (Rustendo Companion); its prefix has no cert variables, so it never turns on TLS.
-    let plain = crate::util::env_opt("ACNH_API_PLAIN_LISTEN").map(|addr| serve("acnh-api (plain)", router(app.clone()), addr, "ACNH_API_PLAIN"));
-    let main = serve("acnh-api", router(app), env("ACNH_API_LISTEN", "[::]:8004"), "ACNH_API");
-    match plain {
-        Some(plain) => tokio::try_join!(main, plain).map(drop),
-        None => main.await,
-    }
+    Ok(router(app))
 }
 
 fn router(app: Arc<App>) -> Router {
@@ -379,8 +376,6 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/v1/dream_land_histories/{id}", post(dream_noted))
         .route("/api/v1/dream_lands/{id}/storage/{n}/{token}", put(dream_part).post(dream_part).layer(DefaultBodyLimit::max(MAX_DREAM_BYTES)))
         .route("/api/v1/dream_lands/{id}/contents/{n}", get(dream_body_file))
-        .route("/datastore/{id}/{version}/{sig}", get(datastore_get).put(datastore_put).post(datastore_put).layer(DefaultBodyLimit::max(crate::datastore::MAX_BYTES as usize)))
-        .route("/v1/NX/getToken", post(nso_app_token))
         .route("/internal/dreams/{id}", axum::routing::delete(admin_delete_dream))
         .route("/internal/accounts/{pid}/revoke", post(revoke_account))
         .route("/internal/accounts/{pid}/summary", get(account_summary))
@@ -493,6 +488,11 @@ async fn auth_token(State(app): S, headers: HeaderMap, body: Bytes) -> ApiResult
 /// The account's status from the account service (`{banned, locked, restrictions, ...}`), or
 /// `None` when this server is not set up to ask (no internal key). An unreachable account
 /// service refuses, so a ban cannot be skipped by it being down.
+/// The account service's internal API, `host:port` (`NEX_ACCOUNT_URL`).
+pub(crate) fn account_host() -> Option<String> {
+    env("NEX_ACCOUNT_URL", "http://127.0.0.1:8080").strip_prefix("http://").map(|h| h.trim_end_matches('/').to_owned())
+}
+
 async fn account_status(app: &App, pid: u64) -> ApiResult<Option<Value>> {
     let (Some(key), Some(host)) = (&app.internal_key, &app.account_host) else { return Ok(None) };
     let body = crate::internal::request(host, key, "GET", &format!("/internal/accounts/{pid}"), "").await.map_err(|e| {
@@ -962,12 +962,18 @@ async fn save_resort_planner_profile(State(app): S, headers: HeaderMap, Path(id)
     let me = user(&app, &headers)?;
     let r: PlannerProfileBody = mp(&body)?;
     app.db.write(|d| {
-        if planner_owner(d, id) != Some(me) {
+        let owner = planner_owner(d, id);
+        if owner.is_some_and(|o| o != me) || (owner.is_none() && id == RUSTENDO_PLANNER) {
             return Err(err(StatusCode::FORBIDDEN, "not your designer"));
         }
         let u = d.users.get_mut(&me).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "no such user"))?;
         // A save holding its user id as designer id (see `planner_owner`) gets its record here, under that id.
         let p = u.resort_planner.get_or_insert_with(|| ResortPlanner { id, registered_at: now(), ..Default::default() });
+        // An id Rustendo never gave out: the save registered on another network, and the game sends it on every
+        // connect, ending it with 2219-2403 when refused. It becomes this user's, as unknown ids do in `auth_token`.
+        if owner.is_none() {
+            p.id = id;
+        }
         p.name = r.name.chars().take(32).collect();
         (p.gender, p.grade, p.promotion_color, p.disclose_recommend) = (r.gender, r.grade, r.promotion_color, r.disclose_recommend);
         Ok(())
@@ -1969,14 +1975,36 @@ struct Dreams {
     dreams: Vec<DreamEntry>,
 }
 
-/// `?offset&limit&q[search_type]=recommend&q[lang]`: dreams whose meta allows recommending,
-/// newest first.
-/// shortcut: every search type answers the recommendations and `q[lang]` is ignored; other
-/// search types wait for a capture.
+// The direct route can read a body as soon as it is uploaded, even before the metadata arrives.
+fn dream_by_id(app: &App, id: u64) -> Option<DreamEntry> {
+    app.db.read(|d| d.dreams.iter().find(|x| x.id == id && x.size > 0).map(dream_entry))
+}
+
+// List entries need both files. Check them outside the database lock, only for an exact match.
+async fn dream_search_hit(app: &App, raw: &str) -> Option<DreamEntry> {
+    if raw.len() != 12 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let entry = dream_by_id(app, raw.parse().ok()?)?;
+    let dir = dream_dir(&app.dir, entry.id);
+    let meta = tokio::fs::metadata(dir.join("meta.bin")).await.ok()?;
+    let body = tokio::fs::metadata(dir.join("body.bin")).await.ok()?;
+    (meta.is_file() && meta.len() > 0 && body.is_file() && body.len() == entry.contents.first()?.size).then_some(entry)
+}
+
+/// An exact `q[id]` lookup still uses the list response. Without an address, list
+/// recommendations newest first. Other search types and `q[lang]` await a capture.
 async fn dream_lands(State(app): S, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> ApiResult<Mp<Dreams>> {
     user(&app, &headers)?;
     let num = |k: &str| q.get(k).and_then(|v| v.parse::<usize>().ok());
     let (offset, limit) = (num("offset").unwrap_or(0), num("limit").unwrap_or(150).min(256));
+    if let Some(raw) = q.get("q[id]") {
+        // An explicit address never falls back to unrelated recommendations.
+        let hit = dream_search_hit(&app, raw).await;
+        let total = hit.iter().len();
+        let dreams: Vec<_> = hit.into_iter().skip(offset).take(limit).collect();
+        return Ok(Mp(Dreams { count: dreams.len(), total, dreams }));
+    }
     let (total, dreams) = app.db.read(|d| {
         let all: Vec<&Dream> = d.dreams.iter().rev().filter(|x| x.recommend).collect();
         (all.len(), all.iter().skip(offset).take(limit).map(|x| dream_entry(x)).collect::<Vec<_>>())
@@ -1989,7 +2017,7 @@ async fn dream_lands(State(app): S, headers: HeaderMap, Query(q): Query<HashMap<
 /// `$.digest`, `$.created_at`); check it against a capture of a dream address search.
 async fn dream_land(State(app): S, headers: HeaderMap, Path(id): Path<u64>) -> ApiResult<Mp<DreamEntry>> {
     user(&app, &headers)?;
-    app.db.read(|d| d.dreams.iter().find(|x| x.id == id && x.size > 0).map(dream_entry)).map(Mp).ok_or_else(|| err(StatusCode::NOT_FOUND, "no such dream"))
+    dream_by_id(&app, id).map(Mp).ok_or_else(|| err(StatusCode::NOT_FOUND, "no such dream"))
 }
 
 /// A field of an upload: binaries are kept, anything else is skipped.
@@ -2015,6 +2043,17 @@ async fn upload_dream(State(app): S, headers: HeaderMap, body: Bytes) -> ApiResu
 async fn upload_dream_at(State(app): S, headers: HeaderMap, Path(id): Path<u64>, body: Bytes) -> ApiResult<Mp<Id>> {
     may_upload(&app, user(&app, &headers)?, "acnh.dream").await?;
     save_dream(&app, &headers, Some(id), &body)
+}
+
+/// A save whose island got its dream address elsewhere (another server, Nintendo) uploads to that address without
+/// asking for one: it becomes this island's, as islands are adopted (set_land), unless the island already has a
+/// dream here.
+fn adopt_dream(d: &mut Data, me: u64, land: u64, id: u64) {
+    let known = d.dreams.iter().any(|x| x.id == id);
+    let has_one = d.dreams.iter().any(|x| x.owner == me || (land != 0 && x.land == land));
+    if !known && !has_one && (100_000_000_000..1_000_000_000_000).contains(&id) && id != RUSTENDO_DREAM {
+        d.dreams.push(Dream { id, owner: me, land, created_at: now(), digest: String::new(), size: 0, recommend: false, upload_token: String::new() });
+    }
 }
 
 /// Whether user `me` (on island `land`, 0 if none) may write dream `x`: its uploader, anyone on its
@@ -2050,6 +2089,9 @@ fn save_dream(app: &App, headers: &HeaderMap, at: Option<u64>, body: &[u8]) -> A
     let recommend = rmp_serde::from_slice::<DreamMeta>(&meta).unwrap_or_default().recommend;
     let id = app.db.write(|d| {
         let land = d.users.get(&me).and_then(|u| u.land).unwrap_or(0);
+        if let Some(id) = at {
+            adopt_dream(d, me, land, id);
+        }
         let old = match at {
             Some(id) => match d.dreams.iter().position(|x| x.id == id) {
                 Some(i) if my_dream(d, me, land, &d.dreams[i]) => Some(i),
@@ -2081,6 +2123,7 @@ fn save_dream_meta(app: &App, me: u64, id: u64, meta: &[u8]) -> ApiResult<Mp<Id>
     let recommend = rmp_serde::from_slice::<DreamMeta>(meta).unwrap_or_default().recommend;
     app.db.write(|d| {
         let land = d.users.get(&me).and_then(|u| u.land).unwrap_or(0);
+        adopt_dream(d, me, land, id);
         match d.dreams.iter().position(|x| x.id == id && my_dream(d, me, land, x)) {
             Some(i) => {
                 d.dreams[i].recommend = recommend;
@@ -2142,14 +2185,7 @@ async fn dream_storage(State(app): S, headers: HeaderMap, Path(id): Path<u64>, b
     }
     let token = app.db.write(|d| {
         let land = d.users.get(&me).and_then(|u| u.land).unwrap_or(0);
-        // A save whose island got its dream address elsewhere (another server, Nintendo) uploads to that
-        // address without asking for one: it becomes this island's, as islands are adopted
-        // (set_land), unless the island already has a dream here.
-        let known = d.dreams.iter().any(|x| x.id == id);
-        let has_one = d.dreams.iter().any(|x| x.owner == me || (land != 0 && x.land == land));
-        if !known && !has_one && (100_000_000_000..1_000_000_000_000).contains(&id) && id != RUSTENDO_DREAM {
-            d.dreams.push(Dream { id, owner: me, land, created_at: now(), digest: String::new(), size: 0, recommend: false, upload_token: String::new() });
-        }
+        adopt_dream(d, me, land, id);
         let i = d.dreams.iter().position(|x| x.id == id && my_dream(d, me, land, x)).ok_or_else(|| err(StatusCode::NOT_FOUND, "no such dream"))?;
         let x = &mut d.dreams[i];
         (x.owner, x.land) = (me, if land != 0 { land } else { x.land });  // listed under the player uploading it
@@ -2271,10 +2307,12 @@ async fn revoke_account(State(app): S, headers: HeaderMap, Path(pid): Path<u64>)
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `GET /internal/designs?offset&limit[&q][&pro][&use][&id]` (`X-Internal-Key`): Rustendo's design
-/// catalog for the website, in catalog order: `{total, designs: [{id, code, name, pro, use,
-/// creator}]}`. `q` matches the name as the portal's search does; `use` is the design type
-/// (`mMtUse`); `creator` is the part's Creator ID to search in the game.
+/// `GET /internal/designs?offset&limit[&q][&pro][&use][&id][&creator][&all]` (`X-Internal-Key`):
+/// Rustendo's design catalog for the website, in catalog order: `{total, designs: [{id, code,
+/// name, pro, use, creator}]}`. `q` matches the name as the portal's search does; `use` is the
+/// design type (`mMtUse`); `creator` is the part's Creator ID to search in the game. `all=true`
+/// (admins) adds players' own uploads, under their Creator ID; `creator` filters by Creator ID
+/// (a part's or the main one).
 async fn design_catalog(State(app): S, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> ApiResult<axum::Json<Value>> {
     internal(&app, &headers)?;
     let num = |k: &str| q.get(k).and_then(|v| v.parse::<u64>().ok());
@@ -2283,12 +2321,16 @@ async fn design_catalog(State(app): S, headers: HeaderMap, Query(q): Query<HashM
     let pro = q.get("pro").map(|v| v == "true");
     let usage = num("use");
     let id = num("id");
+    let creator = num("creator");
+    let all = q.get("all").is_some_and(|v| v == "true");
     Ok(axum::Json(app.db.read(|d| {
         let parts = system_parts(d);
+        let main = |x: &Design| d.users.get(&x.owner).and_then(|u| u.design_player.as_ref()).map(|p| p.0);
         let matching: Vec<(&Design, u64)> = d
             .designs
             .iter()
-            .filter_map(|x| Some((x, *parts.get(&x.id)?)))
+            .filter_map(|x| Some((x, parts.get(&x.id).copied().or_else(|| main(x).filter(|_| all))?)))
+            .filter(|(x, c)| creator.is_none_or(|w| w == *c || Some(w) == main(x)))
             .filter(|(x, _)| !x.removed && id.is_none_or(|w| w == x.id) && usage.is_none_or(|w| w == u64::from(x.usage)) && pro.is_none_or(|w| w == x.pro) && name.as_ref().is_none_or(|n| x.name.to_lowercase().contains(n)))
             .collect();
         let designs: Vec<Value> = matching
@@ -2500,88 +2542,6 @@ async fn dream_body_file(State(app): S, Path((id, n)): Path<(u64, u8)>) -> ApiRe
     dream_file(&app, id, "body")
 }
 
-/// NEX DataStore file transfers (Slumber Islands): nex-secure hands out these URLs, signed with
-/// the internal key (`datastore::sign`). An upload waits as a part file until nex-secure's
-/// CompletePostObject / CompleteUpdateObject.
-fn datastore_signed(app: &App, op: &str, id: u64, version: u32, sig: &str) -> ApiResult<()> {
-    match &app.internal_key {
-        Some(key) if ct_eq(sig, &crate::datastore::sign(key, op, id, version)) => Ok(()),
-        _ => Err(err(StatusCode::NOT_FOUND, "no such object")),
-    }
-}
-
-async fn datastore_put(State(app): S, Path((id, version, sig)): Path<(u64, u32, String)>, headers: HeaderMap, body: Bytes) -> ApiResult<StatusCode> {
-    datastore_signed(&app, "put", id, version, &sig)?;
-    // Slumber Islands: nex-secure saved the object (and its owner) before handing out this URL.
-    if let Some(pid) = crate::datastore::owner_of(&app.dir, id) {
-        may_upload_as(&app, pid, "acnh.slumber").await?;
-    }
-    // ACNH posts the file as the multipart/form-data part "file"; anything else is stored as sent.
-    let kind = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let file = match kind.split_once("boundary=") {
-        Some((_, boundary)) => multipart_file(&body, boundary.trim_matches('"')).ok_or_else(|| err(StatusCode::BAD_REQUEST, "no file part"))?,
-        None => &body[..],
-    };
-    tracing::info!("acnh-api: datastore upload {id} v{version}: {} bytes", file.len());
-    std::fs::create_dir_all(crate::datastore::files_dir(&app.dir))?;
-    std::fs::write(crate::datastore::part_path(&app.dir, id, version), file)?;
-    Ok(StatusCode::OK)
-}
-
-/// The content of the multipart/form-data part named "file".
-fn multipart_file<'a>(body: &'a [u8], boundary: &str) -> Option<&'a [u8]> {
-    let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
-    let delim = format!("--{boundary}");
-    let end_delim = format!("\r\n{delim}");
-    let mut rest = body;
-    while let Some(at) = find(rest, delim.as_bytes()) {
-        rest = &rest[at + delim.len()..];
-        let head_end = find(rest, b"\r\n\r\n")?;
-        let content = &rest[head_end + 4..];
-        let end = find(content, end_delim.as_bytes())?;
-        if find(&rest[..head_end], br#"name="file""#).is_some() {
-            return Some(&content[..end]);
-        }
-        rest = &content[end..];
-    }
-    None
-}
-
-/// ACNH first reads only a Slumber Island's header (`Range: bytes=0-275`), then the rest.
-async fn datastore_get(State(app): S, Path((id, version, sig)): Path<(u64, u32, String)>, headers: HeaderMap) -> ApiResult<Response> {
-    datastore_signed(&app, "get", id, version, &sig)?;
-    let data = std::fs::read(crate::datastore::file_path(&app.dir, id)).map_err(|_| err(StatusCode::NOT_FOUND, "no such object"))?;
-    let octets = (header::CONTENT_TYPE, "application/octet-stream".to_string());
-    let Some(range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) else {
-        return Ok(([octets], data).into_response());
-    };
-    let Some((start, end)) = byte_range(range, data.len()) else {
-        let all = (header::CONTENT_RANGE, format!("bytes */{}", data.len()));
-        return Ok((StatusCode::RANGE_NOT_SATISFIABLE, [all]).into_response());
-    };
-    let part = (header::CONTENT_RANGE, format!("bytes {start}-{end}/{}", data.len()));
-    Ok((StatusCode::PARTIAL_CONTENT, [octets, part], data[start..=end].to_vec()).into_response())
-}
-
-/// One `bytes=a-b`, `bytes=a-` or `bytes=-n` range over `len` bytes, inclusive; None if unsatisfiable.
-fn byte_range(range: &str, len: usize) -> Option<(usize, usize)> {
-    let (a, b) = range.strip_prefix("bytes=")?.split_once('-')?;
-    let last = len.checked_sub(1)?;
-    let (start, end) = match (a.trim(), b.trim()) {
-        ("", n) => (len.saturating_sub(n.parse().ok()?), last),
-        (a, "") => (a.parse().ok()?, last),
-        (a, b) => (a.parse().ok()?, b.parse::<usize>().ok()?.min(last)),
-    };
-    (start <= end).then_some((start, end))
-}
-
-/// `api-lp1.znc.srv.nintendo.net` `POST /v1/NX/getToken` (Nintendo Switch Online app, asked when
-/// the gates open). There is no NSO app here; this is the "no such user" answer the game got from
-/// the live service in the capture and carried on after. A failed connection is not tolerated.
-async fn nso_app_token() -> Response {
-    ([(header::CONTENT_TYPE, "application/json")], r#"{"errorMessage":"User not found.","status":9408}"#).into_response()
-}
-
 /// Unmapped call: logged (method, path, auth scheme, body structure) so it can be built. String
 /// contents and binary are never logged, only their lengths: the body may hold a password.
 async fn unmapped(req: Request) -> StatusCode {
@@ -2663,30 +2623,6 @@ mod tests {
     use super::*;
     use crate::keys::Claims;
 
-    #[test]
-    fn byte_ranges() {
-        assert_eq!(byte_range("bytes=0-275", 1000), Some((0, 275)));
-        assert_eq!(byte_range("bytes=276-", 1000), Some((276, 999)));
-        assert_eq!(byte_range("bytes=-10", 1000), Some((990, 999)));
-        assert_eq!(byte_range("bytes=900-5000", 1000), Some((900, 999)));
-        assert_eq!(byte_range("bytes=1000-", 1000), None);
-        assert_eq!(byte_range("bytes=0-0", 0), None);
-        assert_eq!(byte_range("lines=0-1", 1000), None);
-    }
-
-    #[test]
-    fn multipart_file_part() {
-        let b = "--------BOUNDARY--------0DE1";
-        let body = [
-            format!("--{b}\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nk\r\n").into_bytes(),
-            format!("--{b}\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n").into_bytes(),
-            b"isle\r\n\xff".to_vec(),
-            format!("\r\n--{b}--\r\n").into_bytes(),
-        ]
-        .concat();
-        assert_eq!(multipart_file(&body, b), Some(&b"isle\r\n\xff"[..]));
-        assert_eq!(multipart_file(b"no parts", b), None);
-    }
     use axum::body::Body;
     use serde_json::{Value, json};
     use tower::ServiceExt;
@@ -2820,6 +2756,12 @@ mod tests {
         // The same account's other player (a relinked save) may upload to it.
         let second = sign_in(1_000_005, 8).await;
         assert_eq!(storage(second, 123_456_789_012).await, StatusCode::OK);
+        // Its meta (PUT dream_lands/{id}) adopts it the same way when it comes first; not anyone else's.
+        let meta = rmp_serde::to_vec_named(&json!({"mMtVNm": "Isle"})).unwrap();
+        let third = sign_in(1_000_007, 10).await;
+        let body = Some(json!({"meta": meta}));
+        assert_eq!(call(&app, "PUT", "/api/v1/dream_lands/323456789012", Some(&third), body.clone()).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "PUT", "/api/v1/dream_lands/123456789012", Some(&third), body).await.0, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -2938,6 +2880,59 @@ mod tests {
         assert_eq!(call(&app, "DELETE", &format!("/api/v1/resorts/{second_id}"), t, None).await.0, StatusCode::OK);
         assert_eq!(ids(app.clone()).await, vec![(home_id, 1)]);
         assert_eq!(call(&app, "DELETE", &format!("/api/v1/resorts/{second_id}"), t, None).await.0, StatusCode::NOT_FOUND);
+
+        // A designer id from another network becomes the saving user's; one held by another user stays refused.
+        let card = |n: &str| json!({"mPNm": n, "mGender": 0, "mCoordinatorGrade": 1, "mPromotionColor": 0});
+        let foreign = "/api/v1/resort_planners/555555555555/profile";
+        assert_eq!(call(&app, "PUT", foreign, t, Some(card("Player"))).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", "/api/v1/resort_planners", t, None).await.1["id"], 555_555_555_555u64);
+        let other_token = keys.sign(&Claims::new("id_token", "y", "app", 60, Some(1_000_002)), None).unwrap();
+        let (_, o) = call(&app, "POST", "/api/v1/users", Some(&other_token), Some(json!({"name": "Other", "birth_month": 3, "birth_date": 4}))).await;
+        let (_, r) = call(&app, "POST", "/api/v1/auth_token", Some(&other_token), Some(json!({"id": o["id"], "password": o["password"]}))).await;
+        let other = r["token"].as_str();
+        assert_eq!(call(&app, "PUT", foreign, other, Some(card("Other"))).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "PUT", "/api/v1/resort_planners/100000000000/profile", other, Some(card("Other"))).await.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn dream_address_search_filters_before_paging() {
+        let (app, keys) = app();
+        let publish = |pid: u64, byte: u8| {
+            let app = app.clone();
+            let account = keys.sign(&Claims::new("id_token", "x", "app", 60, Some(pid)), None).unwrap();
+            async move {
+                let player = json!({"name": "Player", "birth_month": 1, "birth_date": 2});
+                let (_, u) = call(&app, "POST", "/api/v1/users", Some(&account), Some(player)).await;
+                let credentials = json!({"id": u["id"], "password": u["password"]});
+                let (_, auth) = call(&app, "POST", "/api/v1/auth_token", Some(&account), Some(credentials)).await;
+                let token = auth["token"].as_str().unwrap().to_string();
+                let meta = rmp_serde::to_vec_named(&json!({"mMtIsDiscloseRecommend": true})).unwrap();
+                let upload = json!({"meta": meta, "body": [byte]});
+                let (status, dream) = call(&app, "POST", "/api/v1/dream_lands", Some(&token), Some(upload)).await;
+                assert_eq!(status, StatusCode::OK);
+                (token, dream["id"].as_u64().unwrap())
+            }
+        };
+        let (_, older) = publish(1_000_005, 7).await;
+        let (visitor, newer) = publish(1_000_006, 9).await;
+        let t = Some(visitor.as_str());
+        let list = "/api/v1/dream_lands";
+        let browse = call(&app, "GET", &format!("{list}?q%5Bsearch_type%5D=recommend"), t, None).await.1;
+        assert_eq!((browse["total"].as_u64(), browse["dreams"][0]["id"].as_u64()), (Some(2), Some(newer)));
+
+        let uri = format!("{list}?offset=0&limit=1&q%5Bid%5D={older}");
+        assert_eq!(call(&app, "GET", &uri, None, None).await.0, StatusCode::UNAUTHORIZED);
+        let direct = call(&app, "GET", &format!("{list}/{older}"), t, None).await.1;
+        assert_eq!(direct["id"], older);
+        assert_eq!(call(&app, "GET", &uri, t, None).await, (StatusCode::OK, json!({"total": 1, "count": 1, "dreams": [direct]})));
+        let page = format!("{list}?q[id]={older}&offset=1");
+        assert_eq!(call(&app, "GET", &page, t, None).await.1, json!({"total": 1, "count": 0, "dreams": []}));
+
+        // The automatic allocator excludes the system address, so it is absent here.
+        for raw in ["", "invalid", "12345678901x", "1234567890123", "100000000000"] {
+            let miss = format!("{list}?q%5Bid%5D={raw}");
+            assert_eq!(call(&app, "GET", &miss, t, None).await, (StatusCode::OK, json!({"total": 0, "count": 0, "dreams": []})));
+        }
     }
 
     #[tokio::test]
@@ -2958,6 +2953,8 @@ mod tests {
         assert_eq!(call(&app, "POST", "/api/v1/dream_lands", t, Some(json!({"land_id": 8451739736135576366u64}))).await.1["id"], id);
         assert_eq!(id, RUSTENDO_DREAM, "the test app's Rustendo account (pid 1000001) gets DA-1000-0000-0000");
         assert_eq!(call(&app, "GET", &format!("/api/v1/dream_lands/{id}"), t, None).await.0, StatusCode::NOT_FOUND);
+        let by_id = format!("/api/v1/dream_lands?q%5Bid%5D={id}");
+        assert_eq!(call(&app, "GET", &by_id, t, None).await.1["total"], 0, "reserved only");
         // Each part goes to a URL from `storage` (raw, no token); it then lists like an upload.
         let put = |uri: String, data: Vec<u8>| {
             let app = app.clone();
@@ -2968,8 +2965,10 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(put(format!("/api/v1/dream_lands/{id}/storage/1/wrong"), vec![7]).await, StatusCode::NOT_FOUND);
         assert_eq!(put(path(&u), vec![7, 7]).await, StatusCode::OK);
+        assert_eq!(call(&app, "GET", &by_id, t, None).await.1["total"], 0, "body without metadata");
         assert_eq!(call(&app, "GET", &format!("/api/v1/dream_lands/{id}"), t, None).await.1["digest"], sha1_hex(&[7, 7]));
         assert_eq!(call(&app, "PUT", &format!("/api/v1/dream_lands/{id}"), t, Some(json!({"meta": meta}))).await.0, StatusCode::OK, "meta alone");
+        assert_eq!(call(&app, "GET", &by_id, t, None).await.1["dreams"][0]["id"], id, "both files present");
         assert_eq!(call(&app, "POST", &format!("/api/v1/dream_lands/{id}"), t, Some(json!({"meta": [1]}))).await.1["id"], id, "finish (captured: POST)");
         let (s, d) = call(&app, "POST", "/api/v1/dream_lands", t, Some(json!({"meta": meta, "body": [1, 2, 3], "x": 5}))).await;
         assert_eq!(s, StatusCode::OK);
@@ -2999,6 +2998,7 @@ mod tests {
         let meta = rmp_serde::to_vec_named(&json!({"mMtIsDiscloseRecommend": false})).unwrap();
         assert_eq!(call(&app, "POST", "/api/v1/dream_lands", t, Some(json!({"meta": meta, "body": [9]}))).await.1["id"], id);
         assert_eq!(call(&app, "GET", list, t, None).await.1["total"], 0);
+        assert_eq!(call(&app, "GET", &by_id, t, None).await.1["dreams"][0]["id"], id, "unlisted but available by address");
         assert_eq!(get(format!("/api/v1/dream_lands/{id}/contents/1")).await.1, vec![9]);
 
         assert_eq!(call(&app, "POST", &format!("/api/v1/dream_lands/{id}/feedback"), t, Some(json!({"kind": "favorite"}))).await.0, StatusCode::OK);
@@ -3011,6 +3011,7 @@ mod tests {
         assert_eq!(admin_delete("wrong").await, StatusCode::NOT_FOUND);
         assert_eq!(admin_delete("secret").await, StatusCode::NO_CONTENT);
         assert_eq!(admin_delete("secret").await, StatusCode::NOT_FOUND, "already gone");
+        assert_eq!(call(&app, "GET", &by_id, t, None).await.1["total"], 0, "deleted");
         assert_eq!(get(format!("/api/v1/dream_lands/{id}/meta")).await.0, StatusCode::NOT_FOUND);
         assert_eq!(call(&app, "DELETE", &format!("/api/v1/dream_lands/{id}"), t, None).await.0, StatusCode::OK, "already gone");
     }
@@ -3151,6 +3152,20 @@ mod tests {
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["designs"][0]["name"], "D500000000007", "by id");
         let (_, body) = internal("/internal/designs?q=d5000000004".into()).await;
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["total"], 50, "names match as substrings");
+        let total = |uri: &str| {
+            let r = internal(uri.into());
+            async move { serde_json::from_slice::<Value>(&r.await.1).unwrap()["total"].clone() }
+        };
+        assert_eq!(total("/internal/designs?creator=100000000002").await, 200, "by a part's Creator ID");
+        assert_eq!(total("/internal/designs?creator=100000000000").await, 451, "by the main Creator ID");
+
+        // Admins (all=true) also see players' uploads, under the player's Creator ID.
+        let creator = call(&app, "POST", "/api/v1/design_players", t.as_deref(), Some(json!({"name": "Player"}))).await.1["id"].as_u64().unwrap();
+        let meta = rmp_serde::to_vec_named(&json!({"mMtVNm": "Isle", "mMtDNm": "Own", "mMtPro": false})).unwrap();
+        assert_eq!(call(&app, "POST", "/api/v1/designs", t.as_deref(), Some(json!({"body": [1], "meta": meta, "net_image": [5], "preview_image": [6]}))).await.0, StatusCode::OK);
+        assert_eq!(total(&format!("/internal/designs?creator={creator}")).await, 0, "the public catalog is Rustendo's only");
+        assert_eq!(total(&format!("/internal/designs?all=true&creator={creator}")).await, 1);
+        assert_eq!(total("/internal/designs?all=true").await, 452);
         assert_eq!(internal("/internal/designs/500000000000/qr".into()).await, (StatusCode::OK, b"qr".to_vec()));
         assert_eq!(internal("/internal/designs/500000000000/preview".into()).await.0, StatusCode::NOT_FOUND);
         assert_eq!(internal("/internal/designs/500000000000/body".into()).await.0, StatusCode::NOT_FOUND);
@@ -3425,7 +3440,6 @@ mod tests {
         let (_, r) = call(&app, "GET", "/api/v1/dream_lands?offset=0&limit=150&q%5Bsearch_type%5D=recommend&q%5Blang%5D=en-US", t, None).await;
         assert_eq!(r, json!({"count": 0, "total": 0, "dreams": []}));
         assert_eq!(call(&app, "GET", "/api/v1/friends", Some("bogus"), None).await.0, StatusCode::UNAUTHORIZED);
-        assert_eq!(call(&app, "POST", "/v1/NX/getToken", None, None).await.0, StatusCode::OK, "NSO app token: answered, not refused");
         assert_eq!(call(&app, "GET", "/api/v1/legacy_designs", t, None).await.0, StatusCode::NOT_FOUND, "unmapped call");
     }
 

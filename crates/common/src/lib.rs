@@ -1,5 +1,5 @@
 //! Shared by the Rustendo services (crates/rustendo) and the game servers in their own crates
-//! (crates/acnh): environment config, HTTP serving and errors, the token signing key, the
+//! (crates/datastore): environment config, HTTP serving and errors, the token signing key, the
 //! document store, the NEX DataStore's files, and calls to another service's `/internal/*` API.
 
 pub mod datastore;

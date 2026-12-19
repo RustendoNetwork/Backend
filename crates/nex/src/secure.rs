@@ -433,7 +433,11 @@ impl SecureServer {
         k
     }
 
-    fn create_session(&self, pid: u64, template: MatchmakeSession) -> std::result::Result<MatchmakeSession, u32> {
+    fn create_session(&self, pid: u64, mut template: MatchmakeSession) -> std::result::Result<MatchmakeSession, u32> {
+        template.started_time = crate::kerberos::datetime(now());
+        if template.matchmake_param.body == [0; 4] {
+            template.matchmake_param.body = crate::matchmaking::created_session_params();
+        }
         let s = self.matchmaker.lock().unwrap().create(pid, template, Self::new_session_key()).cloned()?;
         // Debugging P2P only: the key decrypts every Pia packet of this session, so never in production.
         if std::env::var_os("NEX_LOG_SESSION_KEYS").is_some() {
@@ -702,7 +706,7 @@ impl SecureServer {
                 self.matchmaker.lock().unwrap().public_view(gid).map_err(Some)?.write(&mut w);
             }
             // -> [{pid, gid, game mode, first attribute}] for each asked player in a session.
-            (protocol::MATCHMAKE_EXTENSION, m::GET_PLAYING_SESSION) => {
+            (protocol::MATCHMAKE_EXTENSION, m::CUSTOM_GET_SIMPLE_PLAYING_SESSION) => {
                 let pids = r.list(|r| r.u64()).map_err(bad)?;
                 let include_self = r.bool().map_err(bad)?;
                 let mm = self.matchmaker.lock().unwrap();
@@ -719,8 +723,21 @@ impl SecureServer {
                     });
                 });
             }
-            (protocol::MATCHMAKE_EXTENSION, m::FRIEND_ROOMS) => {
+            (protocol::MATCHMAKE_EXTENSION, m::GET_FAVORITE_COMPETITION) => {
                 w.u32(0);
+            }
+            (protocol::MATCHMAKE_EXTENSION, m::GET_ROOM_CODE) => {
+                let gid = r.u32().map_err(bad)?;
+                let code = self.matchmaker.lock().unwrap().room_code(gid, pid).map_err(Some)?;
+                w.structure(0, |w| {
+                    // shortcut: what the date means is not documented; sent as now.
+                    w.string(&code.to_string()).u64(crate::kerberos::datetime(now()));
+                });
+            }
+            (protocol::MATCHMAKE_EXTENSION, m::FIND_ROOM_BY_CODE) => {
+                let code = r.structure(|r, _| r.string()).map_err(bad)?;
+                let gid = self.matchmaker.lock().unwrap().room_by_code(&code);
+                w.u32(gid.ok_or(Some(crate::matchmaking::code::SESSION_VOID))?);
             }
             // shortcut: the session URL and the ownership update are acknowledged, not acted on:
             // stations come from Register/ReplaceURL, and owners change through the migration below.
@@ -1103,7 +1120,7 @@ mod tests {
             w.u64(*p);
         });
         w.bool(false);
-        let body = ext(b, &p2, m::GET_PLAYING_SESSION, w).unwrap();
+        let body = ext(b, &p2, m::CUSTOM_GET_SIMPLE_PLAYING_SESSION, w).unwrap();
         let mut r = Reader::new(&body);
         let got = r.list(|r| r.structure(|r, _| Ok((r.u64()?, r.u32()?, r.u32()?, r.u32()?)))).unwrap();
         assert_eq!(got, [(1, gid, found.game_mode, found.attributes[0])]);
@@ -1125,7 +1142,23 @@ mod tests {
         let mut w = Writer::new();
         w.u32(gid).string("prudp:/address=1.1.1.1;port=5");
         assert_eq!(rmc(&s, a, &p1, protocol::MATCHMAKING, m::UPDATE_SESSION_URL, w.0), Ok(vec![1]));
-        assert_eq!(ext(a, &p1, m::FRIEND_ROOMS, Writer::new()), Ok(vec![0; 4]));
+        assert_eq!(ext(a, &p1, m::GET_FAVORITE_COMPETITION, Writer::new()), Ok(vec![0; 4]));
+
+        // Room ID: a member asks for the code; anyone turns it back into the gid.
+        let mut w = Writer::new();
+        w.u32(gid);
+        let body = ext(b, &p2, m::GET_ROOM_CODE, w).unwrap();
+        let code = Reader::new(&body).structure(|r, _| r.string()).unwrap();
+        let mut w = Writer::new();
+        w.structure(0, |w| {
+            w.string(&format!(" {code}")).u64(0);
+        });
+        assert_eq!(ext(b, &p2, m::FIND_ROOM_BY_CODE, w).unwrap(), gid.to_le_bytes());
+        let mut w = Writer::new();
+        w.structure(0, |w| {
+            w.string("ABCDE").u64(0);
+        });
+        assert_eq!(ext(b, &p2, m::FIND_ROOM_BY_CODE, w), Err(crate::matchmaking::code::SESSION_VOID));
     }
 
     #[test]

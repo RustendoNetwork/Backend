@@ -1,6 +1,6 @@
 [package]
-name = "rustendo-acnh"
-description = "Animal Crossing: New Horizons game API (acnh-api) for Rustendo"
+name = "rustendo-datastore"
+description = "Game APIs (datastore-api) for Rustendo: NEX DataStore file transfers, and each game's own API (ACNH, MK8 Deluxe)"
 edition.workspace = true
 version.workspace = true
 license.workspace = true

@@ -1,7 +1,7 @@
-//! Rustendo's NEX DataStore (protocol 115, see `rustendo_nex::datastore`): ACNH's Slumber Islands.
-//! nex-secure keeps the metadata in `<data>/acnh/datastore.json`; files live in
-//! `<data>/acnh/datastore/`. The game uploads and downloads them through acnh-api at URLs signed
-//! with `RUSTENDO_INTERNAL_KEY`, so acnh-api checks a URL without reading this store.
+//! Rustendo's NEX DataStore (protocol 115, see `rustendo_nex::datastore`): ACNH's Slumber Islands,
+//! Mario Kart 8 Deluxe's ghosts. Each game has its own store: nex-secure keeps the metadata in
+//! `<data>/<game>/datastore.json`; files live in `<data>/<game>/datastore/`. The game uploads and downloads them through datastore-api (crates/datastore) at URLs
+//! signed with `RUSTENDO_INTERNAL_KEY`, so datastore-api checks a URL without reading this store.
 //!
 //! An upload goes to `<id>.<version>.part`; CompletePostObject / CompleteUpdateObject turn it into
 //! `<id>.bin`. A post is version 0, each update the next version.
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 /// Largest file accepted (Slumber Islands are about 1.3 MB).
 pub const MAX_BYTES: u32 = 16 << 20;
 /// Default upload / download base: a Nintendo name, so the runtime sends it to Rustendo and
-/// sni-router hands it to acnh-api.
+/// sni-router hands it to datastore-api.
 const DEFAULT_URL: &str = "https://api.hac.lp1.acbaa.srv.nintendo.net/datastore";
 /// NEX permission 0: anyone may read.
 const PUBLIC: u8 = 0;
@@ -78,7 +78,7 @@ impl Object {
     }
 }
 
-/// The store as nex-secure last saved it, for acnh-api (another process): empty when unreadable.
+/// The store as nex-secure last saved it, for datastore-api (another process): empty when unreadable.
 fn saved(acnh: &Path) -> Data {
     std::fs::read(acnh.join("datastore.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
@@ -98,14 +98,21 @@ pub fn objects_of(acnh: &Path, pid: u64) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Upload and download URL signature: hex HMAC-SHA256 of `{op}/{id}/{version}`, op "put" or "get".
+/// What a game's URLs carry after the base and before the id, and put before `op` when signed:
+/// `<game>/`, or nothing for ACNH (so its URLs stay as they were).
+pub fn scope(game: &str) -> String {
+    if game == "acnh" { String::new() } else { format!("{game}/") }
+}
+
+/// Upload and download URL signature: hex HMAC-SHA256 of `{op}/{id}/{version}`, op "put" or "get"
+/// after the game's [`scope`].
 pub fn sign(key: &str, op: &str, id: u64, version: u32) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("any key length");
     mac.update(format!("{op}/{id}/{version}").as_bytes());
     mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `acnh` is `<data>/acnh`.
+/// `acnh` is the game's folder, `<data>/<game>`.
 pub fn files_dir(acnh: &Path) -> PathBuf {
     acnh.join("datastore")
 }
@@ -123,19 +130,22 @@ pub struct Store {
     acnh: PathBuf,
     key: String,
     url: String,
+    scope: String,
 }
 
 impl Store {
-    /// `acnh` is `<data>/acnh`; `key` signs the URLs (`RUSTENDO_INTERNAL_KEY`, which acnh-api has
-    /// too); `url` is the base they start with.
-    pub fn open(acnh: &Path, key: String, url: Option<String>) -> anyhow::Result<Self> {
+    /// `acnh` is the game's folder, `<data>/<game>`; `key` signs the URLs (`RUSTENDO_INTERNAL_KEY`,
+    /// which datastore-api has too); `url` is the base they start with.
+    pub fn open(acnh: &Path, game: &str, key: String, url: Option<String>) -> anyhow::Result<Self> {
         std::fs::create_dir_all(files_dir(acnh))?;
         let db = JsonStore::open(acnh.join("datastore.json"))?;
-        Ok(Store { db, acnh: acnh.to_path_buf(), key, url: url.unwrap_or_else(|| DEFAULT_URL.into()) })
+        let url = url.unwrap_or_else(|| DEFAULT_URL.into());
+        Ok(Store { db, acnh: acnh.to_path_buf(), key, url, scope: scope(game) })
     }
 
     fn url(&self, op: &str, id: u64, version: u32) -> Transfer {
-        Transfer { url: format!("{}/{id}/{version}/{}", self.url, sign(&self.key, op, id, version)) }
+        let sig = sign(&self.key, &format!("{}{op}", self.scope), id, version);
+        Transfer { url: format!("{}/{}{id}/{version}/{sig}", self.url, self.scope) }
     }
 
     /// Makes the upload of `version` the object's file; its size, or None when nothing was uploaded.
@@ -279,7 +289,7 @@ mod tests {
     fn post_upload_complete_get_update() {
         let dir = std::env::temp_dir().join(format!("rustendo-datastore-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let s = Store::open(&dir, "k".into(), Some("https://h/datastore".into())).unwrap();
+        let s = Store::open(&dir, "acnh", "k".into(), Some("https://h/datastore".into())).unwrap();
 
         let (id, t) = s.prepare_post(7, &post(&["aa", "bb"])).unwrap();
         assert_eq!(t.url, format!("https://h/datastore/{id}/0/{}", sign("k", "put", id, 0)));
@@ -305,8 +315,19 @@ mod tests {
         assert_eq!(std::fs::read(file_path(&dir, id)).unwrap(), b"new");
 
         drop(s);
-        let s = Store::open(&dir, "k".into(), None).unwrap();
+        let s = Store::open(&dir, "acnh", "k".into(), None).unwrap();
         assert_eq!(search(&s, 7, "bb"), vec![id], "kept across restarts");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn other_games_sign_and_address_their_own_objects() {
+        let dir = std::env::temp_dir().join(format!("rustendo-datastore-mk8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = Store::open(&dir, "mk8dx", "k".into(), Some("https://h/datastore".into())).unwrap();
+        let (id, t) = s.prepare_post(7, &post(&["aa"])).unwrap();
+        assert_eq!(t.url, format!("https://h/datastore/mk8dx/{id}/0/{}", sign("k", "mk8dx/put", id, 0)));
+        assert_ne!(sign("k", "mk8dx/put", id, 0), sign("k", "put", id, 0), "not valid for ACNH's objects");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

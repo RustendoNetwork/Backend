@@ -21,7 +21,7 @@
 //! A listen target on Pia's participants (`__pgn/<group>/__pus`) goes "current" only once every member's record is
 //! there: Pia picks its host from the participants it sees then (Reservoir's pair25).
 //!
-//! The race referee (`@@RefereeRequest/<ussid>/Request/<id>` in, `@@RefereeResult/<uuid>` out, the
+//! Mario Kart World's race referee (`@@RefereeRequest/<ussid>/Request/<id>` in, `@@RefereeResult/<uuid>` out, the
 //! players' `@@RefereeReport/<uuid>/User/<ussid>`) closes each race with its order and new ratings.
 
 use super::mapvalue::{self, Map, Value};
@@ -369,7 +369,7 @@ fn apply_write(gs: &mut Session, write: &[u8], uid: &str) -> (Option<String>, Ou
 }
 
 /// Applies writes, then pushes each changed document to the user sessions watching it. A write that leaves its
-/// document unchanged is not pushed (the game rewrites `__gs/m` when it changes: echoes made a loop), except
+/// document unchanged is not pushed (Mario Kart World rewrites `__gs/m` when it changes: echoes made a loop), except
 /// Pia's signalling (`…/__stu/…`), which it repeats when nobody answered.
 fn run_writes(gs: &mut Session, writes: &[Vec<u8>], uid: &str) -> Vec<Out> {
     let mut changed = Vec::new();
@@ -442,7 +442,7 @@ fn release_current(gs: &mut Session) {
     }
 }
 
-// ---- Race referee
+// ---- Mario Kart World's race referee
 
 const RACE_GRACE: u64 = 120; // seconds after the first report before a race closes without everyone
 const RATING_K: f64 = 24.0;

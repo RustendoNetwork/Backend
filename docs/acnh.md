@@ -4,7 +4,8 @@ Facts for interoperability, from the game (3.0.3, build id `FF1D1C05670DB6021C85
 its recompilation's run logs and a full traffic capture (gates opened and closed, design portal,
 Dream Suite), and public protocol documentation (Kinnay's NintendoClients wiki). No game code is
 copied into Rustendo; this file records names, numbers and formats only. "Confirmed" means seen
-byte for byte in the capture.
+byte for byte in the capture; the capture's server side was Nextendo's live service, used only as
+observed wire behaviour.
 
 ## Identity
 
@@ -130,10 +131,11 @@ paths next to each call in the recompiled code). Other paths in the game: `desig
 
 `POST /v1/NX/getToken`, JSON `{requestId: int, parameter: {nsaIdToken: str}}` → `100 Continue`,
 then `{errorMessage, status}`. Called right after the gates open (voice chat via the NSO app).
+Served by `dauth` (`crates/rustendo/src/znc.rs`), not `acnh-api`: Mario Kart 8 Deluxe's friend rooms ask it too.
 
 ## NookLink (`web.sd.lp1.acbaa.srv.nintendo.net`, not checked against a capture)
 
-JSON, served by `acnh-api` (`crates/acnh/src/nooklink.rs`). Rustendo Companion loads NookLink's web app
+JSON, served by `acnh-api` (`crates/datastore/src/acnh/nooklink.rs`). Rustendo Companion loads NookLink's web app
 from Nintendo and sends these calls here. Shapes come from public notes on the web app's API and
 from what its own code reads. Tested end to end with the web app (v2.2.0) against a real save.
 
@@ -232,7 +234,7 @@ decoded once). Copy that folder to the server and restart `acnh-api`; the dump i
 off the server. Re-run it after a game update (an extract from an older format is refused with a
 warning). Nothing from the game is stored in this repository. Without the folder, names stay
 empty and pictures are not found. The NookLink app itself never reads game files: it gets
-everything from these calls. The parsers (`crates/acnh/src/game_data.rs`) read these RomFS files:
+everything from these calls. The parsers (`crates/datastore/src/acnh/game_data.rs`) read these RomFS files:
 
 - Text: `Message/String_<region>.sarc.zs` (zstd, SARC, MSBT): `Item/STR_ItemName_*`
   (`<Kind>_<id>` labels: `Fruit_02285` is the fruit id 2285), `Npc/STR_NNpcName` (`ant00`),
@@ -283,6 +285,11 @@ What points buy, and how a bought item reaches the game, is not known yet:
   then `body` (at most 0x400 bytes, length at +0x408); main+0x5a4f20 reads them. The code that
   turns a body into an item has not been found.
 - So `reward_items` lists the items, but exchanging them (`POST rewards`) is not built yet.
+
+Notices: Rustendo Companion adds Rustendo's own notices to NookLink's notification list. Admins
+write them on the website (Admin, Content, Notices); the account service serves the ones up now at
+`GET /api/notices`, and Companion patches NookLink 2.2.0's minified code to show them as a
+`rustendo` item type. A NookLink update that moves the patched spots turns them off.
 
 Not built (answer 3005): reactions into the game (`POST messages` type `emoticon`, below), catalog
 favorites (`POST`/`DELETE`), remake and color variants, exchanging Nook Points, life supports,
@@ -379,8 +386,12 @@ ReplaceURL, ReportNATProperties, CreateMatchmakeSessionWithParam, UpdateMatchmak
 (open + Dodo code), UnregisterGathering, UpdateNotificationData, GetlstFriendNotificationData
 (empty list), and notifications sent before the reply that caused them.
 
-`rustendo acnh-api` serves the ACNH API on 8004 (TLS from `ACNH_API_CERT_FILE`/`_KEY_FILE`;
-`sni-router` sends `api.hac.lp1.acbaa.srv.nintendo.net` there):
+`rustendo datastore-api` (`crates/datastore`, formerly `acnh-api`) serves the ACNH API on 8004
+(TLS from `ACNH_API_CERT_FILE`/`_KEY_FILE`; `sni-router` sends `api.hac.lp1.acbaa.srv.nintendo.net`
+there). The same host also carries the NEX DataStore file transfers nex-secure signs: Slumber
+Islands at `/datastore/{id}/{version}/{sig}`, other games' objects (MK8 Deluxe ghosts) at
+`/datastore/{game}/{id}/{version}/{sig}`. Their code is shared (`crates/datastore/src/lib.rs`);
+ACNH's part (the `acnh.slumber` upload restriction) is `acnh/slumber.rs`:
 
 - A save going online for the first time calls `POST lands` and `POST users` with the bearer
   BaaS id_token (Rustendo-signed); Rustendo makes the ids and passwords and ties both to the
@@ -437,7 +448,7 @@ ReplaceURL, ReportNATProperties, CreateMatchmakeSessionWithParam, UpdateMatchmak
   their designs and an import does not bring it back. In-game reports of a design are matched
   by `ugc_data.id` (taken to be the design id, as a card's; not captured yet).
 - ACPatterns exports: players send their own ACNL patterns from acpatterns.com (see
-  `docs/acpatterns.md`). acnh-api converts them (`crates/acnh/src/acnl.rs`) and publishes them under the
+  `docs/acpatterns.md`). acnh-api converts them (`crates/datastore/src/acnh/acnl.rs`) and publishes them under the
   system player "ACPatterns" (user and island 2, Creator ID MA-2000-0000-0000, split into parts
   like Rustendo's), recording the exporting account. Every design keeps a `fingerprint` (colours,
   pixels and type, not the name); an export matching a live design is refused. Each export gets

@@ -444,6 +444,23 @@ fn user_json(app: &App, pid: Option<u64>, user_id: &str, created: u64, new_devic
         ),
         None => (user_id.to_string(), String::new(), json!({})),
     };
+    // The profile thumbnail. kinnay's BaaS wiki: thumbnailUrl (256) + thumbnail2Url (512) +
+    // thumbnailUploadedAt. nextendo's note: a thumbnail that does not resolve is 2124-7404 during
+    // "add account", so always serve a URL (a default one when the account kept its default avatar).
+    // The website composites the avatar layers; the token carries them plus the nickname so the
+    // default render (name gradient + initials) matches the site's Avatar component.
+    let thumb = linked.as_ref().map(|(a, _)| &a.avatar);
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        json!({
+            "b": thumb.and_then(|x| x.background.as_deref()),
+            "i": thumb.and_then(|x| x.icon.as_deref()),
+            "f": thumb.and_then(|x| x.frame.as_deref()),
+            "n": nickname.as_str(),
+        })
+        .to_string(),
+    );
+    let thumb1 = format!("{}/icons/avatar/256/{token}", app.base_url);
+    let thumb2 = format!("{}/icons/avatar/512/{token}", app.base_url);
     let mut devices: Vec<Value> = match pid {
         Some(pid) => app.db.read(|d| d.device_accounts.iter().filter(|(_, v)| v.pid == Some(pid)).map(|(k, _)| json!({ "id": k })).collect()),
         None => Vec::new(),
@@ -462,12 +479,13 @@ fn user_json(app: &App, pid: Option<u64>, user_id: &str, created: u64, new_devic
     } else {
         json!({})
     };
-    // Exact wire shape from the BaaS wiki's POST /1.0.0/users example (BAAS-Server.md): the account
-    // sysmodule parses it strictly and fails a mismatch with 2124-3121. So thumbnailUrl is "" with no
-    // thumbnail2Url/thumbnailUploadedAt/nicknameUpdatedAt, extras groups are {}, and presence is kept.
+    // Wire shape from the BaaS wiki's POST /1.0.0/users example (BAAS-Server.md), with the thumbnail
+    // fields the wiki's user-information table and nextendo both carry: the account sysmodule parses
+    // strictly and fails a mismatch with 2124-3121. extras groups are {} and presence is kept.
     json!({
         "id": id, "etag": format!("\"{:016x}\"", created), "nickname": nickname,
-        "country": country, "birthday": "0000-00-00", "thumbnailUrl": "",
+        "country": country, "birthday": "0000-00-00",
+        "thumbnailUrl": thumb1, "thumbnail2Url": thumb2, "thumbnailUploadedAt": created_at,
         "deviceAccounts": devices, "links": links,
         "permissions": {
             "personalAnalytics": true, "personalNotification": true, "friendRequestReception": true,
