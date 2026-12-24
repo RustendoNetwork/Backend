@@ -97,7 +97,7 @@ by codeword (not captured: no visitor in this run).
 | `POST /api/v1/users` (id_token) | `{name, birth_month, birth_date}` | `{id, password}` |
 | `POST /api/v1/auth_token` (id_token) | `{id: int, password: str}` | `{token: str, expire_at: int ms}` |
 | `PUT /api/v1/users/{id}/land` | `{id, password}` of the island | `{}` |
-| `POST /api/v1/emigrations` (id_token) | `{land_id, my_user_id, user_ids: [int]}` | `{land: {id, password}, users: [{id, password}]}`: new passwords, same ids |
+| `POST /api/v1/emigrations` (id_token) | `{land_id, my_user_id, user_ids: [int]}` | `{land: {id, password}, users: [{id, password}]}`: new passwords, same ids (Rustendo still takes the older ones from the account that owns them, so a restored Island Backup signs in) |
 | `PUT /api/v1/users/{id}/profile`, `/lands/{id}/profile` | binary | `{id, digest, created_at}` |
 | `POST /api/v1/notification_tokens` | `{token: str}` | `{}` |
 | `GET /api/v1/friend_requests?type=send\|receive` | | `{count, friend_requests: [{id, user_id, sent_at, meta: bin}]}` |

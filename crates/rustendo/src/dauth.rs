@@ -70,20 +70,34 @@ fn device_token(keys: &Keys, device_id: &str, client_id: &str) -> anyhow::Result
 }
 
 pub async fn run() -> anyhow::Result<()> {
-    let keys = Arc::new(Keys::load()?);
+    serve("dauth", router(Arc::new(Keys::load()?)), env("DAUTH_LISTEN", "[::]:8001"), "DAUTH").await
+}
+
+fn router(keys: Arc<Keys>) -> Router {
     // `{ver}` accepts every API revision (v3..v8 seen across firmware versions).
-    let app = Router::new()
+    Router::new()
         .route("/{ver}/challenge", post(challenge))
         .route("/{ver}/device_auth_token", post(device_auth_token))
         .route("/{ver}/device_auth_tokens", post(device_auth_tokens))
         .route("/{ver}/edge_token", post(edge_token))
+        .route("/{ver}/edge_tokens", post(edge_tokens))
         .route("/{ver}/application_auth_token", post(application_auth_token))
         // acert/dcert key sets: the console fetches these (the aauth token's and device token's jku)
         // to verify those tokens' signatures. Both hosts route here and serve our one JWKS.
         .route("/keys", get(jwks))
         .with_state(keys)
-        .merge(crate::znc::routes()); // (Switch Online app room service: same console-facing listener)
-    serve("dauth", app, env("DAUTH_LISTEN", "[::]:8001"), "DAUTH").await
+        .merge(crate::znc::routes()) // (Switch Online app room service: same console-facing listener)
+        .fallback(|| async { StatusCode::NOT_FOUND })
+        .layer(axum::middleware::from_fn(log_request))
+}
+
+/// One line per request with its status: a console shows a refusal here only as a 2124 code.
+async fn log_request(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let host = req.headers().get(axum::http::header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
+    let (method, path) = (req.method().clone(), req.uri().path().to_string());
+    let reply = next.run(req).await;
+    tracing::info!(target: "nalink", status = reply.status().as_u16(), %method, host, path, "dauth req");
+    reply
 }
 
 type Fields = Form<HashMap<String, String>>;
@@ -150,17 +164,35 @@ async fn edge_token(State(keys): State<Arc<Keys>>, Form(f): Fields) -> ApiResult
     Ok(Json(json!({ "dtoken": keys.sign(&claims, None)?, "expires_in": DAY })))
 }
 
-/// Oldest version each title may sign in with (title id lowercase, internal `vNNNNNN` number).
+/// v8 (system 20.0.0+): several edge (CDN) tokens in one JSON request, in the DAuth-Server wiki's
+/// format. Nothing here checks them, so the hmac is random.
+async fn edge_tokens(headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
+    let (did, exp) = (did_from_ua(&headers), crate::util::now() + DAY);
+    let sn = console_serial(&did);
+    let results: Vec<Value> = body["token_requests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| {
+            let hmac: String = random_bytes(32).iter().map(|b| format!("{b:02x}")).collect();
+            let dtoken = format!("exp={exp}~acl=%2F%2A~data=sub={did}.sn={sn}.id={}~hmac={hmac}", random_token(16));
+            json!({ "client_id": r["client_id"], "vendor_id": r["vendor_id"], "dtoken": dtoken, "expires_in": DAY })
+        })
+        .collect();
+    Json(json!({ "results": results }))
+}
+
+/// Oldest version each title may sign in with (title id in either case, internal `vNNNNNN` number).
 /// Titles not listed are not checked.
 const MIN_VERSIONS: &[(&str, u32)] = &[
     ("01006f8002326000", 2228224), // Animal Crossing: New Horizons 3.0.3
-    ("0400c3f00006e000", 983040),  // Mario Kart World 1.9.0 - 983040, 1.8.0 - 917504
+    ("0100152000022000", 1507328),  // Mario Kart 8 Deluxe 4.0.1
+    ("01006A800016E000", 983040),  // Super Smash Bros. Ultimate 13.0.5
 ];
 
 /// `Some((got, min))` when the title is listed and the version is below its minimum.
 fn outdated(application_id: &str, application_version: &str) -> Option<(u32, u32)> {
-    let id = application_id.to_ascii_lowercase();
-    let &(_, min) = MIN_VERSIONS.iter().find(|(t, _)| *t == id)?;
+    let &(_, min) = MIN_VERSIONS.iter().find(|(t, _)| t.eq_ignore_ascii_case(application_id))?;
     // shortcut: assumes the console sends 8 hex digits (0x00220000 = 3.0.3); unconfirmed by a capture.
     // An unparsable version is let through so a wrong guess cannot lock every player out.
     let got = (application_version.len() == 8).then(|| u32::from_str_radix(application_version, 16).ok()).flatten();
@@ -252,6 +284,22 @@ mod tests {
         assert_ne!(console_serial("dev-123"), console_serial("dev-456"));
     }
 
+    #[tokio::test]
+    async fn v8_edge_tokens() {
+        use tower::ServiceExt;
+        let dir = std::env::temp_dir().join(format!("rustendo-dauth-edge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = super::router(std::sync::Arc::new(Keys::from_file(&dir.join("k.pem")).unwrap()));
+        let body = json!({"token_requests": [{"client_id": "67bf9945b45248c6", "vendor_id": "akamai"}]});
+        let req = axum::http::Request::post("/v8/edge_tokens").header("content-type", "application/json");
+        let reply = app.oneshot(req.body(axum::body::Body::from(body.to_string())).unwrap()).await.unwrap();
+        assert_eq!(reply.status(), 200);
+        let v: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(reply.into_body(), 4096).await.unwrap()).unwrap();
+        let r = &v["results"][0];
+        assert_eq!((&r["client_id"], &r["vendor_id"]), (&json!("67bf9945b45248c6"), &json!("akamai")));
+        assert!(r["dtoken"].as_str().unwrap().starts_with("exp="));
+    }
+
     #[test]
     fn v8_client_ids() {
         let mut ids = Vec::new();
@@ -265,8 +313,10 @@ mod tests {
         assert_eq!(outdated("01006F8002326000", "00210000"), Some((0x210000, 2228224))); // 3.0.2-ish, too old
         assert_eq!(outdated("01006f8002326000", "00220000"), None); // 3.0.3 exactly
         assert_eq!(outdated("01006f8002326000", "00230000"), None);
-        assert_eq!(outdated("0400C3F00006E000", "000e0000"), Some((0xe0000, 983040))); // MKW 1.8.0, too old
-        assert_eq!(outdated("0400c3f00006e000", "000f0000"), None); // MKW 1.9.0
+        // Smash, listed in capitals: either case matches.
+        assert_eq!(outdated("01006A800016E000", "000e0000"), Some((0xe0000, 983040))); // too old
+        assert_eq!(outdated("01006a800016e000", "000e0000"), Some((0xe0000, 983040)));
+        assert_eq!(outdated("01006a800016e000", "000f0000"), None); // 13.0.5
         assert_eq!(outdated("01006f8002326000", "2228224"), None); // unparsable: fail open
         assert_eq!(outdated("0100000000010000", "00000000"), None); // unlisted title
     }

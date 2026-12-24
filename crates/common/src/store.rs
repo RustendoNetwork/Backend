@@ -40,7 +40,7 @@ struct Sqlite {
 #[cfg(feature = "sqlite")]
 impl Sqlite {
     fn save(&self, doc: &str) -> anyhow::Result<()> {
-        self.conn.lock().unwrap().execute(
+        self.conn.lock().unwrap_or_else(|e| e.into_inner()).execute(
             "INSERT INTO rustendo_documents (name, data, updated_at) VALUES (?1, ?2, unixepoch())
              ON CONFLICT (name) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
             [&self.name, doc],
@@ -64,6 +64,10 @@ impl Sqlite {
 fn doc_name(path: &std::path::Path) -> String {
     path.strip_prefix(crate::util::env("RUSTENDO_DATA_DIR", "data")).unwrap_or(path).to_string_lossy().replace('\\', "/")
 }
+
+/// Longest one PostgreSQL step (connect, or one statement) may take. Generous: a whole document
+/// of several MB still saves well within it.
+const PG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 struct Pg {
     config: Config,
@@ -101,19 +105,27 @@ impl Pg {
         Ok(client)
     }
 
-    /// Runs `f` on the connection, reconnecting once if it was lost.
+    /// Runs `f` on the connection, reconnecting once if it was lost. Every step is bounded by
+    /// [`PG_TIMEOUT`]: a stalled database or a half-open connection fails the call instead of
+    /// holding every later save behind it, and the stalled connection is dropped so the next call
+    /// opens a fresh one.
     async fn with<R>(&self, f: impl AsyncFn(&Client) -> Result<R, tokio_postgres::Error>) -> anyhow::Result<R> {
+        use tokio::time::timeout;
         let mut slot = self.client.lock().await;
         if let Some(c) = slot.as_ref().filter(|c| !c.is_closed()) {
-            match f(c).await {
-                Ok(r) => return Ok(r),
-                Err(e) if !c.is_closed() => return Err(e.into()),
-                Err(e) => tracing::warn!("postgres: {e}; reconnecting"),
+            match timeout(PG_TIMEOUT, f(c)).await {
+                Ok(Ok(r)) => return Ok(r),
+                Ok(Err(e)) if !c.is_closed() => return Err(e.into()),
+                Ok(Err(e)) => tracing::warn!("postgres: {e}; reconnecting"),
+                Err(_) => {
+                    *slot = None;
+                    anyhow::bail!("postgres: no answer in {} s; the next call reconnects", PG_TIMEOUT.as_secs());
+                }
             }
         }
         *slot = None;
-        let c = Self::connect(&self.config).await?;
-        let r = f(&c).await?;
+        let c = timeout(PG_TIMEOUT, Self::connect(&self.config)).await.context("postgres: connecting timed out")??;
+        let r = timeout(PG_TIMEOUT, f(&c)).await.context("postgres: no answer after reconnecting")??;
         *slot = Some(c);
         Ok(r)
     }
@@ -210,7 +222,7 @@ impl<T: Serialize + DeserializeOwned + Default> JsonStore<T> {
     }
 
     pub fn read<R>(&self, f: impl FnOnce(&T) -> R) -> R {
-        f(&self.data.lock().unwrap())
+        f(&self.data.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Changes the data and saves it before returning. If saving fails the change stays in
@@ -220,7 +232,7 @@ impl<T: Serialize + DeserializeOwned + Default> JsonStore<T> {
     /// the database; writes that pile up behind one save all go out together in the next.
     pub fn write<R>(&self, f: impl FnOnce(&mut T) -> R) -> anyhow::Result<R> {
         let (r, mine) = {
-            let mut data = self.data.lock().unwrap();
+            let mut data = self.data.lock().unwrap_or_else(|e| e.into_inner());
             let r = f(&mut data);
             (r, self.changes.fetch_add(1, Ordering::SeqCst) + 1)
         };
@@ -230,12 +242,12 @@ impl<T: Serialize + DeserializeOwned + Default> JsonStore<T> {
 
     /// Saves the whole document unless a save since change `mine` already carried it.
     fn save(&self, mine: u64) -> anyhow::Result<()> {
-        let mut saved = self.saved.lock().unwrap();
+        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
         if *saved >= mine {
             return Ok(());
         }
         let (doc, upto) = {
-            let data = self.data.lock().unwrap();
+            let data = self.data.lock().unwrap_or_else(|e| e.into_inner());
             (serde_json::to_string(&*data)?, self.changes.load(Ordering::SeqCst))
         };
         if let Some(db) = &self.sqlite {

@@ -17,6 +17,8 @@ use crate::stream::{Reader, Result, Writer};
 pub const PROTOCOL: u16 = 115;
 
 pub mod method {
+    /// Super Smash Bros. Ultimate asks for one at start-up (answered in `secure`).
+    pub const GET_META: u32 = 8;
     pub const PREPARE_UPDATE_OBJECT: u32 = 10;
     pub const COMPLETE_UPDATE_OBJECT: u32 = 11;
     pub const SEARCH_OBJECT: u32 = 12;
@@ -82,6 +84,20 @@ pub struct Transfer {
     pub url: String,
 }
 
+/// One stored object as admin tools see it: Unix seconds, not wire-packed NEX dates.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdminObject {
+    pub data_id: u64,
+    pub owner: u64,
+    pub size: u32,
+    pub name: String,
+    pub created: u64,
+    pub updated: u64,
+    pub tags: Vec<String>,
+    /// False while its first upload is not complete (its file is not there yet).
+    pub uploaded: bool,
+}
+
 /// The server's object store. `pid` is the caller; errors are NEX result codes.
 pub trait Backend: Send + Sync {
     /// A new object, not visible until [`Backend::complete_post`]: its data id and upload URL.
@@ -94,6 +110,18 @@ pub trait Backend: Send + Sync {
     /// The new version and its upload URL.
     fn prepare_update(&self, pid: u64, data_id: u64, size: u32) -> std::result::Result<(u32, Transfer), u32>;
     fn complete_update(&self, pid: u64, data_id: u64, version: u32, success: bool) -> std::result::Result<(), u32>;
+    /// Every object of the store, for admin tools (default: none).
+    fn admin_objects(&self) -> Vec<AdminObject> {
+        Vec::new()
+    }
+    /// One object's file bytes, for admin tools that read its contents.
+    fn admin_file(&self, _data_id: u64) -> Option<Vec<u8>> {
+        None
+    }
+    /// Deletes any object and its file, whoever owns it (default: not supported).
+    fn admin_delete(&self, _data_id: u64) -> std::result::Result<(), u32> {
+        Err(error::NOT_FOUND)
+    }
 }
 
 /// Answers one DataStore call. `Err(None)` means the parameters did not parse.

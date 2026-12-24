@@ -171,7 +171,7 @@ impl Service {
     /// Queues a server-initiated message for the client at `addr`, if connected. Pushed while a
     /// call is being handled, it goes out before that call's reply (as the live service does).
     pub fn push(&self, addr: SocketAddr, message: Vec<u8>) {
-        if let Some(tx) = self.routes.lock().unwrap().get(&addr) {
+        if let Some(tx) = self.routes.lock().unwrap_or_else(|e| e.into_inner()).get(&addr) {
             let _ = tx.send(message);
         }
     }
@@ -181,7 +181,7 @@ impl Service {
         let me = self.clone();
         tokio::spawn(async move {
             while let Some((addr, msg)) = pushes.recv().await {
-                if let Some(tx) = me.routes.lock().unwrap().get(&addr) {
+                if let Some(tx) = me.routes.lock().unwrap_or_else(|e| e.into_inner()).get(&addr) {
                     let _ = tx.send(msg);
                 }
             }
@@ -204,12 +204,12 @@ impl Service {
                         let f = f.map_err(|_| bad("idle timeout"))??;
                         match f {
                             Frame::Close => break,
-                            Frame::Ping(d) => wr.write_all(&frame(0xA, &d)).await?,
+                            Frame::Ping(d) => write_within(&mut wr, &frame(0xA, &d), IDLE).await?,
                             Frame::Binary(data) => {
                                 match conn.handle(&data) {
                                     Ok(true) => {
                                         established = true;
-                                        self.routes.lock().unwrap().insert(peer, tx.clone());
+                                        self.routes.lock().unwrap_or_else(|e| e.into_inner()).insert(peer, tx.clone());
                                         (self.on_event)(peer, conn.user_pid, Event::Connected);
                                     }
                                     Ok(false) => {}
@@ -232,7 +232,7 @@ impl Service {
                     }
                 }
                 for p in conn.take_outgoing() {
-                    wr.write_all(&frame(0x2, &p)).await?;
+                    write_within(&mut wr, &frame(0x2, &p), IDLE).await?;
                 }
                 if conn.state() == State::Closed {
                     break;
@@ -242,10 +242,10 @@ impl Service {
         }
         .await;
         if established {
-            self.routes.lock().unwrap().remove(&peer);
+            self.routes.lock().unwrap_or_else(|e| e.into_inner()).remove(&peer);
             (self.on_event)(peer, conn.user_pid, Event::Closed);
         }
-        let _ = wr.write_all(&frame(0x8, &[])).await;
+        let _ = write_within(&mut wr, &frame(0x8, &[]), Duration::from_secs(5)).await;
         match result {
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(()), // client went away
             other => other,
@@ -253,9 +253,16 @@ impl Service {
     }
 }
 
+/// Writes `data`, failing after `limit`: a client that stops reading (gone without closing) would
+/// otherwise hold this connection open, and the player online in their rooms, until TCP gives up.
+async fn write_within<W: AsyncWrite + Unpin>(wr: &mut W, data: &[u8], limit: Duration) -> io::Result<()> {
+    tokio::time::timeout(limit, wr.write_all(data)).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write timed out"))?
+}
+
 /// Bad packets are dropped (the game resends); worth a note while protocols are being mapped.
 fn note_dropped(peer: SocketAddr, what: &str) {
-    eprintln!("nex websocket {peer}: dropped packet: {what}");
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "nex websocket {peer}: dropped packet: {what}"); // never a panic, unlike eprintln!
 }
 
 #[cfg(test)]
@@ -324,6 +331,13 @@ mod tests {
         assert_eq!(next_packet(&mut rd).await.kind, PacketType::Disconnect);
         task.await.unwrap().unwrap();
         assert_eq!(*events.lock().unwrap(), [Event::Connected, Event::Closed]);
+    }
+
+    #[tokio::test]
+    async fn write_to_a_client_that_stops_reading_times_out() {
+        let (_client, mut server) = tokio::io::duplex(8); // nobody reads the client end
+        let r = write_within(&mut server, &[0u8; 64], Duration::from_millis(50)).await;
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
     #[tokio::test]

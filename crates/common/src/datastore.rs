@@ -9,7 +9,7 @@
 use crate::{store::JsonStore, util::now};
 use hmac::{Hmac, Mac};
 use rustendo_nex::{
-    datastore::{Backend, MetaInfo, PostParam, SearchParam, Transfer, error},
+    datastore::{AdminObject, Backend, MetaInfo, PostParam, SearchParam, Transfer, error},
     kerberos::datetime,
 };
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,9 @@ pub const MAX_BYTES: u32 = 16 << 20;
 const DEFAULT_URL: &str = "https://api.hac.lp1.acbaa.srv.nintendo.net/datastore";
 /// NEX permission 0: anyone may read.
 const PUBLIC: u8 = 0;
+/// A post never completed after this long (seconds) is abandoned: it is dropped, with any partial
+/// upload, at the next post. No game takes a day to send a file.
+const ABANDONED_AFTER: u64 = 24 * 60 * 60;
 
 #[derive(Default, Serialize, Deserialize)]
 struct Data {
@@ -174,10 +177,18 @@ impl Backend for Store {
             return Err(error::OVER_CAPACITY);
         }
         let id = self.save(|d| {
+            let t = now();
+            let abandoned: Vec<u64> = d.objects.iter().filter(|o| !o.done && t.saturating_sub(o.created) > ABANDONED_AFTER).map(|o| o.id).collect();
+            if !abandoned.is_empty() {
+                d.objects.retain(|o| !abandoned.contains(&o.id));
+                for &old in &abandoned {
+                    let _ = std::fs::remove_file(part_path(&self.acnh, old, 0));
+                }
+                tracing::info!("datastore: dropped {} posts never completed", abandoned.len());
+            }
             d.next_id = d.next_id.max(1);
             let id = d.next_id;
             d.next_id += 1;
-            let t = now();
             d.objects.push(Object {
                 id,
                 owner: pid,
@@ -271,6 +282,84 @@ impl Backend for Store {
             Ok(())
         })
     }
+
+    fn admin_objects(&self) -> Vec<AdminObject> {
+        self.db.read(|d| {
+            d.objects
+                .iter()
+                .map(|o| AdminObject {
+                    data_id: o.id,
+                    owner: o.owner,
+                    size: o.size,
+                    name: o.name.clone(),
+                    created: o.created,
+                    updated: o.updated,
+                    tags: o.tags.clone(),
+                    uploaded: o.done,
+                })
+                .collect()
+        })
+    }
+
+    fn admin_file(&self, data_id: u64) -> Option<Vec<u8>> {
+        let done = self.db.read(|d| d.objects.iter().any(|o| o.id == data_id && o.done));
+        done.then(|| std::fs::read(file_path(&self.acnh, data_id)).ok()).flatten()
+    }
+
+    fn admin_delete(&self, data_id: u64) -> Result<(), u32> {
+        self.save(|d| {
+            let at = d.objects.iter().position(|o| o.id == data_id).ok_or(error::NOT_FOUND)?;
+            d.objects.remove(at);
+            Ok(())
+        })?;
+        let _ = std::fs::remove_file(file_path(&self.acnh, data_id));
+        if let Ok(entries) = std::fs::read_dir(files_dir(&self.acnh)) {
+            let prefix = format!("{data_id}.");
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        tracing::info!("datastore: object {data_id} deleted by an admin");
+        Ok(())
+    }
+}
+
+/// What a Mario Kart 8 Deluxe ghost file says about its run.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct GhostInfo {
+    /// Deluxe course id, the 150cc ranking category (`COURSE_TABLE` on the website names them).
+    pub course: u32,
+    /// Finishing time in milliseconds.
+    pub time_ms: u32,
+    /// The racer's Mii nickname.
+    pub name: String,
+}
+
+/// Reads the course, finishing time and Mii nickname from a Mario Kart 8 Deluxe ghost file
+/// (little endian). The course is stored with Mario Kart 8's (Wii U) id, Deluxe's plus 16.
+/// The time is minutes (u8), seconds (u8), milliseconds (u16); the Mii (Switch CharInfo)
+/// sits at 0x244 with its UTF-16 nickname at 0x254. None when the bytes are too short or
+/// the fields are not a real run.
+pub fn parse_ghost(bytes: &[u8]) -> Option<GhostInfo> {
+    if bytes.len() < 0x388 {
+        return None;
+    }
+    let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+    // shortcut: only base-game and DLC tracks (MK8 ids 16..=63) checked against a real file;
+    // check a Booster Course Pass ghost once one is uploaded.
+    let course = u32::from_le_bytes(bytes[0x1cc..0x1d0].try_into().ok()?).checked_sub(16)?;
+    if course > 1023 {
+        return None;
+    }
+    let (minutes, seconds, millis) = (bytes[0x384], bytes[0x385], u16_at(0x386));
+    if minutes > 99 || seconds >= 60 || millis >= 1000 {
+        return None;
+    }
+    let time_ms = u32::from(minutes) * 60_000 + u32::from(seconds) * 1000 + u32::from(millis);
+    let units: Vec<u16> = (0..10).map(|i| u16_at(0x254 + 2 * i)).take_while(|&c| c != 0).collect();
+    Some(GhostInfo { course, time_ms, name: String::from_utf16_lossy(&units) })
 }
 
 #[cfg(test)]
@@ -317,6 +406,55 @@ mod tests {
         drop(s);
         let s = Store::open(&dir, "acnh", "k".into(), None).unwrap();
         assert_eq!(search(&s, 7, "bb"), vec![id], "kept across restarts");
+        // Admin tools list it, read its file, and delete it with its file.
+        let objs = s.admin_objects();
+        assert_eq!(objs.len(), 1);
+        assert_eq!((objs[0].data_id, objs[0].owner, objs[0].uploaded), (id, 7, true));
+        assert_eq!(s.admin_file(id).as_deref(), Some(&b"new"[..]));
+        assert_eq!(s.admin_delete(999), Err(error::NOT_FOUND));
+        s.admin_delete(id).unwrap();
+        assert!(s.admin_objects().is_empty());
+        assert!(!file_path(&dir, id).exists(), "its file is gone too");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_mk8_deluxe_ghost_files() {
+        // Laid out like a real Animal Crossing ghost (2:01.579, Mii "player").
+        let mut g = vec![0u8; 0x400];
+        g[0x1cc..0x1d0].copy_from_slice(&52u32.to_le_bytes());
+        for (i, c) in "player".encode_utf16().enumerate() {
+            g[0x254 + 2 * i..0x256 + 2 * i].copy_from_slice(&c.to_le_bytes());
+        }
+        g[0x384] = 2;
+        g[0x385] = 1;
+        g[0x386..0x388].copy_from_slice(&579u16.to_le_bytes());
+        let info = GhostInfo { course: 36, time_ms: 121_579, name: "player".into() };
+        assert_eq!(parse_ghost(&g), Some(info));
+        g[0x385] = 60;
+        assert_eq!(parse_ghost(&g), None, "seconds out of range");
+        assert_eq!(parse_ghost(&g[..0x300]), None, "too short");
+    }
+
+    #[test]
+    fn abandoned_posts_are_dropped_and_finished_ones_kept() {
+        let dir = std::env::temp_dir().join(format!("rustendo-datastore-abandoned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = Store::open(&dir, "acnh", "k".into(), None).unwrap();
+        let (done, _) = s.prepare_post(7, &post(&["aa"])).unwrap();
+        std::fs::write(part_path(&dir, done, 0), b"isle!").unwrap();
+        s.complete_post(7, done, true).unwrap();
+        let (stale, _) = s.prepare_post(7, &post(&["aa"])).unwrap();
+        std::fs::write(part_path(&dir, stale, 0), b"half").unwrap();
+        let (fresh, _) = s.prepare_post(7, &post(&["aa"])).unwrap();
+        let long_ago = now() - ABANDONED_AFTER - 1;
+        s.db.write(|d| d.objects.iter_mut().filter(|o| o.id == stale || o.id == done).for_each(|o| o.created = long_ago)).unwrap();
+
+        s.prepare_post(7, &post(&["aa"])).unwrap();
+        let ids: Vec<u64> = s.db.read(|d| d.objects.iter().map(|o| o.id).collect());
+        assert!(ids.contains(&done) && ids.contains(&fresh), "finished and recent posts stay: {ids:?}");
+        assert!(!ids.contains(&stale), "abandoned post dropped: {ids:?}");
+        assert!(!part_path(&dir, stale, 0).exists(), "its partial upload too");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -454,7 +454,9 @@ async fn auth_token(State(app): S, headers: HeaderMap, body: Bytes) -> ApiResult
     let expire_at = now_ms() + TOKEN_TTL_MS;
     app.db.write(|d| {
         match d.users.get(&r.id) {
-            Some(u) if !ct_eq(&u.password, &r.password) => return Err(err(StatusCode::UNAUTHORIZED, "wrong id or password")),
+            // An older copy of the save (an Island Backup made before `emigrate` or `new_user` gave new passwords):
+            // the id_token already proves the account that owns this user. Any other account needs the password.
+            Some(u) if u.pid != pid && !ct_eq(&u.password, &r.password) => return Err(err(StatusCode::UNAUTHORIZED, "wrong id or password")),
             // The save signed in with another Rustendo account: its id and password prove it holds
             // the save, so the player (and island) move to that account and keep their ids. Refusing
             // made the game register a new id, and friends kept sending cards to the old one.
@@ -638,6 +640,8 @@ async fn set_land(State(app): S, headers: HeaderMap, Path(id): Path<u64>, body: 
             Some(l) if ct_eq(&l.password, &r.password) => l.pid = pid,
             // Known only from an upload, which carries no password: the first link sets it.
             Some(l) if l.pid == pid && l.password.is_empty() => l.password = r.password.clone(),
+            // An older copy of the save, on the account that owns the island (as in auth_token).
+            Some(l) if l.pid == pid => {}
             // An island registered on another server: it becomes this account's, as users do.
             None => {
                 d.lands.insert(r.id, adopted_land(pid, r.password.clone()));
@@ -909,7 +913,20 @@ async fn new_resort_planner(State(app): S, headers: HeaderMap) -> ApiResult<Mp<R
 /// The user behind a designer id. A save registered before ids were kept holds its user id instead, and never
 /// registers again.
 fn planner_owner(d: &Data, id: u64) -> Option<u64> {
-    d.users.iter().find(|(k, u)| u.resort_planner.as_ref().is_some_and(|p| p.id == id) || **k == id).map(|(k, _)| *k)
+    let holder = d.users.iter().find(|(_, u)| u.resort_planner.as_ref().is_some_and(|p| p.id == id)).map(|(k, _)| *k);
+    holder.or_else(|| d.users.contains_key(&id).then_some(id))
+}
+
+/// Gives `from`'s designer and homes to `to`. A home whose slot `to` already uses stays with `from`.
+fn move_planner(d: &mut Data, from: u64, to: u64) {
+    let planner = d.users.get_mut(&from).and_then(|u| u.resort_planner.take());
+    if let Some(u) = d.users.get_mut(&to) {
+        u.resort_planner = planner;
+    }
+    let used: Vec<u32> = d.resorts.iter().filter(|r| r.owner == to).map(|r| r.slot).collect();
+    for r in d.resorts.iter_mut().filter(|r| r.owner == from && !used.contains(&r.slot)) {
+        r.owner = to;
+    }
 }
 
 #[derive(Serialize)]
@@ -958,20 +975,34 @@ struct PlannerProfileBody {
 
 /// `{mPNm, mGender, mCoordinatorGrade, mPromotionColor, mIsDiscloseRecommend}`: the designer's own card. The game
 /// reads nothing back.
+///
+/// A save keeps its designer id when its online ids are cleared (Horizons' "Fix Save Linked Account"), so it can come
+/// back as a new user. On the same account the designer and its homes move to that user. An id of another account is
+/// left alone, but still answered 200: the game sends this on every connect, and a refusal ends it with 2219-2403.
 async fn save_resort_planner_profile(State(app): S, headers: HeaderMap, Path(id): Path<u64>, body: Bytes) -> ApiResult<Mp<BTreeMap<String, u8>>> {
     let me = user(&app, &headers)?;
     let r: PlannerProfileBody = mp(&body)?;
     app.db.write(|d| {
         let owner = planner_owner(d, id);
-        if owner.is_some_and(|o| o != me) || (owner.is_none() && id == RUSTENDO_PLANNER) {
-            return Err(err(StatusCode::FORBIDDEN, "not your designer"));
+        let pid = d.users.get(&me).map(|u| u.pid).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "no such user"))?;
+        if owner != Some(me) {
+            let same_account = owner.and_then(|o| d.users.get(&o)).is_none_or(|u| u.pid == pid);
+            if id == RUSTENDO_PLANNER || !same_account {
+                tracing::info!("acnh-api: designer {id} is not user {me}'s: profile ignored");
+                return Ok::<_, crate::http::ApiError>(());
+            }
+            // An owner known only by its user id (see `planner_owner`) has no designer under this id to move.
+            if let Some(o) = owner.filter(|o| d.users[o].resort_planner.as_ref().is_some_and(|p| p.id == id)) {
+                tracing::info!("acnh-api: designer {id} moves from user {o} to {me}, same account");
+                move_planner(d, o, me);
+            }
         }
         let u = d.users.get_mut(&me).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "no such user"))?;
         // A save holding its user id as designer id (see `planner_owner`) gets its record here, under that id.
         let p = u.resort_planner.get_or_insert_with(|| ResortPlanner { id, registered_at: now(), ..Default::default() });
         // An id Rustendo never gave out: the save registered on another network, and the game sends it on every
         // connect, ending it with 2219-2403 when refused. It becomes this user's, as unknown ids do in `auth_token`.
-        if owner.is_none() {
+        if owner != Some(me) {
             p.id = id;
         }
         p.name = r.name.chars().take(32).collect();
@@ -2774,14 +2805,16 @@ mod tests {
         let (_, l1) = call(&app, "POST", "/api/v1/lands", Some(&me), Some(land.clone())).await;
         let (_, u1) = call(&app, "POST", "/api/v1/users", Some(&me), Some(player.clone())).await;
 
-        // The same save registers again (relinked): the same ids, new passwords; the old ones stop working.
+        // The same save registers again (relinked): the same ids, new passwords; an older copy still
+        // signs in on this account, but not on another.
         let (_, l2) = call(&app, "POST", "/api/v1/lands", Some(&me), Some(land.clone())).await;
         let (_, u2) = call(&app, "POST", "/api/v1/users", Some(&me), Some(player.clone())).await;
         assert_eq!((l2["id"].clone(), u2["id"].clone()), (l1["id"].clone(), u1["id"].clone()));
         assert_ne!(u2["password"], u1["password"]);
         let auth = |u: &Value| json!({"id": u["id"], "password": u["password"]});
         assert_eq!(call(&app, "POST", "/api/v1/auth_token", Some(&me), Some(auth(&u2))).await.0, StatusCode::OK);
-        assert_ne!(call(&app, "POST", "/api/v1/auth_token", Some(&me), Some(auth(&u1))).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", "/api/v1/auth_token", Some(&me), Some(auth(&u1))).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", "/api/v1/auth_token", Some(&other), Some(auth(&u1))).await.0, StatusCode::UNAUTHORIZED);
 
         // Another player on that island, another island, or another account: new ids.
         call(&app, "POST", "/api/v1/lands", Some(&me), Some(land.clone())).await;
@@ -2881,7 +2914,8 @@ mod tests {
         assert_eq!(ids(app.clone()).await, vec![(home_id, 1)]);
         assert_eq!(call(&app, "DELETE", &format!("/api/v1/resorts/{second_id}"), t, None).await.0, StatusCode::NOT_FOUND);
 
-        // A designer id from another network becomes the saving user's; one held by another user stays refused.
+        // A designer id from another network becomes the saving user's; one held by another account
+        // is answered 200 (a refusal ends the game's connection) but stays with its owner.
         let card = |n: &str| json!({"mPNm": n, "mGender": 0, "mCoordinatorGrade": 1, "mPromotionColor": 0});
         let foreign = "/api/v1/resort_planners/555555555555/profile";
         assert_eq!(call(&app, "PUT", foreign, t, Some(card("Player"))).await.0, StatusCode::OK);
@@ -2890,8 +2924,20 @@ mod tests {
         let (_, o) = call(&app, "POST", "/api/v1/users", Some(&other_token), Some(json!({"name": "Other", "birth_month": 3, "birth_date": 4}))).await;
         let (_, r) = call(&app, "POST", "/api/v1/auth_token", Some(&other_token), Some(json!({"id": o["id"], "password": o["password"]}))).await;
         let other = r["token"].as_str();
-        assert_eq!(call(&app, "PUT", foreign, other, Some(card("Other"))).await.0, StatusCode::FORBIDDEN);
-        assert_eq!(call(&app, "PUT", "/api/v1/resort_planners/100000000000/profile", other, Some(card("Other"))).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "PUT", foreign, other, Some(card("Other"))).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "PUT", "/api/v1/resort_planners/100000000000/profile", other, Some(card("Other"))).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", "/api/v1/resort_planners", t, None).await.1["id"], 555_555_555_555u64);
+        assert_eq!(call(&app, "POST", "/api/v1/resorts", other, Some(home(7))).await.0, StatusCode::FORBIDDEN, "still no designer");
+
+        // The save's online ids cleared, back on the same account as a new user: its designer and homes follow.
+        let (_, n) = call(&app, "POST", "/api/v1/users", Some(&id_token), Some(json!({"name": "Player", "birth_month": 1, "birth_date": 2}))).await;
+        assert_ne!(n["id"], u["id"]);
+        let (_, r) = call(&app, "POST", "/api/v1/auth_token", Some(&id_token), Some(json!({"id": n["id"], "password": n["password"]}))).await;
+        let new = r["token"].as_str();
+        assert_eq!(call(&app, "PUT", foreign, new, Some(card("Player"))).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", "/api/v1/resort_planners", new, None).await.1["id"], 555_555_555_555u64);
+        assert_eq!(call(&app, "DELETE", &format!("/api/v1/resorts/{home_id}"), new, None).await.0, StatusCode::OK);
+        assert_ne!(call(&app, "POST", "/api/v1/resort_planners", t, None).await.1["id"], 555_555_555_555u64);
     }
 
     #[tokio::test]
@@ -3258,18 +3304,17 @@ mod tests {
         let (_, r) = call(&app, "POST", "/api/v1/auth_token", Some(&id_token), Some(login)).await;
         let t = r["token"].as_str().unwrap().to_string();
         let path = format!("/api/v1/users/{}/land", u["id"]);
-        let wrong = json!({"id": l["id"], "password": "0".repeat(32)});
-        assert_eq!(call(&app, "PUT", &path, Some(&t), Some(wrong)).await.0, StatusCode::UNAUTHORIZED);
+        let older = json!({"id": l["id"], "password": "0".repeat(32)});
+        assert_eq!(call(&app, "PUT", &path, Some(&t), Some(older)).await.0, StatusCode::OK);
         let right = json!({"id": l["id"], "password": l["password"]});
         assert_eq!(call(&app, "PUT", &path, Some(&t), Some(right)).await, (StatusCode::OK, json!({})));
         let (s, r) = call(&app, "PUT", &format!("/api/v1/lands/{}/profile", l["id"]), Some(&t), None).await;
         assert_eq!((s, r["digest"].as_str().map(str::len)), (StatusCode::OK, Some(40)));
 
         // A save that registered its island on another server links it with that island's own
-        // id and password: the island becomes this account's. Without its password nobody takes it.
+        // id and password: the island becomes this account's. Without its password no other account takes it.
         let foreign = json!({"id": 777_000_111u64, "password": "f".repeat(32)});
         assert_eq!(call(&app, "PUT", &path, Some(&t), Some(foreign.clone())).await, (StatusCode::OK, json!({})));
-        assert_eq!(call(&app, "PUT", &path, Some(&t), Some(json!({"id": 777_000_111u64, "password": "0".repeat(32)}))).await.0, StatusCode::UNAUTHORIZED);
         // Its profile upload may come first: the island is taken without a password, and the
         // first link sets it.
         let early = format!("/api/v1/lands/{}/profile", 888_000_222u64);
@@ -3304,11 +3349,19 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!((r["land"]["id"].clone(), r["land"]["password"].as_str().unwrap().len()), (json!(500), 32));
         assert_eq!(r["users"].as_array().unwrap().iter().map(|u| u["id"].clone()).collect::<Vec<_>>(), vec![json!(11), json!(22)]);
-        // The new passwords sign in; the old one no longer does.
+        // The new passwords sign in; the old one only on the account that owns the user.
         let login = |id: u64, p: &Value| json!({"id": id, "password": p});
         assert_eq!(call(&app, "POST", "/api/v1/auth_token", Some(&id_token), Some(login(22, &r["users"][1]["password"]))).await.0, StatusCode::OK);
         assert_eq!(call(&app, "POST", "/api/v1/auth_token", Some(&id_token), Some(login(11, &r["users"][0]["password"]))).await.0, StatusCode::OK);
-        assert_eq!(call(&app, "POST", "/api/v1/auth_token", Some(&id_token), Some(login(11, &json!("a".repeat(32))))).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&app, "POST", "/api/v1/auth_token", Some(theirs), Some(login(11, &json!("a".repeat(32))))).await.0, StatusCode::UNAUTHORIZED);
+        // Two devices, one account: the copy restored from before the emigration signs in, links its island and may
+        // emigrate again, after which the first device's copy still works.
+        let old = json!("a".repeat(32));
+        let (s, t) = call(&app, "POST", "/api/v1/auth_token", Some(&id_token), Some(login(11, &old))).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(call(&app, "PUT", "/api/v1/users/11/land", t["token"].as_str(), Some(login(500, &old))).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", "/api/v1/emigrations", Some(&id_token), Some(body.clone())).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", "/api/v1/auth_token", Some(&id_token), Some(login(11, &r["users"][0]["password"]))).await.0, StatusCode::OK);
         // Another account can neither claim this one's island or residents nor act as its user.
         let mine = json!({"land_id": 500u64, "my_user_id": 33u64, "user_ids": [33u64]});
         assert_eq!(call(&app, "POST", "/api/v1/emigrations", Some(theirs), Some(mine)).await.0, StatusCode::FORBIDDEN);
@@ -3420,10 +3473,9 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert!(r["expire_at"].as_u64().unwrap() > now_ms());
         let token = r["token"].as_str().unwrap().to_string();
-        // Nobody signs in as it with another password, from any account.
-        let _ = &other;
+        // No other account signs in as it with another password.
         let wrong = json!({"id": login["id"], "password": "not-the-password"});
-        assert_eq!(call(&app, "POST", "/api/v1/auth_token", Some(&id_token), Some(wrong)).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&app, "POST", "/api/v1/auth_token", Some(&other), Some(wrong)).await.0, StatusCode::UNAUTHORIZED);
 
         let t = Some(token.as_str());
         assert_eq!(call(&app, "POST", "/api/v1/notification_tokens", t, Some(json!({"token": ""}))).await, (StatusCode::OK, json!({})));

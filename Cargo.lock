@@ -1239,8 +1239,8 @@ dependencies = [
  "futures-core",
  "md-5 0.10.6",
  "rand_core 0.6.4",
- "rustendo-acnh",
  "rustendo-common",
+ "rustendo-datastore",
  "rustendo-nex",
  "rustendo-npln",
  "rustls",
@@ -1254,32 +1254,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "x509-cert",
-]
-
-[[package]]
-name = "rustendo-acnh"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "astc-decode",
- "axum",
- "base64",
- "crc32fast",
- "flate2",
- "png",
- "qrcode",
- "rmp-serde",
- "rustendo-common",
- "rustendo-nex",
- "ruzstd",
- "serde",
- "serde_bytes",
- "serde_json",
- "sha1",
- "tegra_swizzle",
- "tokio",
- "tower",
- "tracing",
 ]
 
 [[package]]
@@ -1306,6 +1280,32 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "rustendo-datastore"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "astc-decode",
+ "axum",
+ "base64",
+ "crc32fast",
+ "flate2",
+ "png",
+ "qrcode",
+ "rmp-serde",
+ "rustendo-common",
+ "rustendo-nex",
+ "ruzstd",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sha1",
+ "tegra_swizzle",
+ "tokio",
+ "tower",
+ "tracing",
 ]
 
 [[package]]

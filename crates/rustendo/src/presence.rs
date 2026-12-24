@@ -7,13 +7,23 @@ pub(crate) use rustendo_common::internal::request;
 use anyhow::{Context, bail};
 use tokio::sync::mpsc;
 
+enum Update {
+    Online(u64, bool),
+    MiiName(u64, String),
+}
+
 #[derive(Clone)]
-pub struct Presence(mpsc::UnboundedSender<(u64, bool)>);
+pub struct Presence(mpsc::UnboundedSender<Update>);
 
 impl Presence {
     /// Queues an update; never blocks the game server.
     pub fn set(&self, pid: u64, online: bool) {
-        let _ = self.0.send((pid, online));
+        let _ = self.0.send(Update::Online(pid, online));
+    }
+
+    /// Queues a Mii name the player was seen with, for the admin tools.
+    pub fn mii_name(&self, pid: u64, name: String) {
+        let _ = self.0.send(Update::MiiName(pid, name));
     }
 }
 
@@ -31,9 +41,19 @@ pub fn start(on_console_id: impl Fn(u64, u64) + Send + 'static) -> anyhow::Resul
     let url = env("NEX_ACCOUNT_URL", "http://127.0.0.1:8080");
     // shortcut: plain HTTP only; the internal API should stay on a private network anyway.
     let host = url.strip_prefix("http://").context("NEX_ACCOUNT_URL must start with http://")?.trim_end_matches('/').to_string();
-    let (tx, mut rx) = mpsc::unbounded_channel::<(u64, bool)>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Update>();
     tokio::spawn(async move {
-        while let Some((pid, online)) = rx.recv().await {
+        while let Some(update) = rx.recv().await {
+            let (pid, online) = match update {
+                Update::Online(pid, online) => (pid, online),
+                Update::MiiName(pid, name) => {
+                    let body = serde_json::json!({ "title_id": title, "name": name }).to_string();
+                    if let Err(e) = request(&host, &key, "POST", &format!("/internal/accounts/{pid}/mii-names"), &body).await {
+                        tracing::warn!("Mii name of {pid} not recorded: {e:#}");
+                    }
+                    continue;
+                }
+            };
             if let Err(e) = put(&host, &key, pid, online, &title).await {
                 tracing::warn!("presence update for {pid} failed: {e:#}");
             }

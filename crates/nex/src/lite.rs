@@ -299,7 +299,7 @@ impl ServerConn {
                 }
                 Ok(false)
             }
-            PacketType::Ping => {
+            PacketType::Ping | PacketType::Heartbeat => {
                 if p.flags & flags::NEED_ACK != 0 {
                     self.reply(&p, flags::ACK, Options::default(), Vec::new());
                 }
@@ -394,6 +394,12 @@ pub(crate) mod tests {
         assert!(s.take_outgoing().is_empty());
         s.handle(&client_packet(PacketType::Ping, flags::NEED_ACK, 1, Options::default(), &[])).unwrap();
         assert_eq!(Packet::decode(&s.take_outgoing()[0]).unwrap().0.flags, flags::ACK);
+        // So does Smash's type 8, when it asks for one.
+        s.handle(&client_packet(PacketType::Heartbeat, 0, 7, Options::default(), &[])).unwrap();
+        assert!(s.take_outgoing().is_empty());
+        s.handle(&client_packet(PacketType::Heartbeat, flags::NEED_ACK, 8, Options::default(), &[])).unwrap();
+        let ack = Packet::decode(&s.take_outgoing()[0]).unwrap().0;
+        assert_eq!((ack.kind, ack.flags, ack.sequence_id), (PacketType::Heartbeat, flags::ACK, 8));
 
         // Fragments: joined into one message.
         s.handle(&Packet { fragment_id: 1, ..Packet::decode(&client_packet(PacketType::Data, flags::RELIABLE | flags::NEED_ACK, 3, Options::default(), b"ab")).unwrap().0 }.encode()).unwrap();

@@ -9,8 +9,13 @@
 //! shortcut: such a peer has no usable public IPv4 for Pia; visits over IPv6 need a relay.
 //!
 //! Format, from an ACNH capture: request `00 00 00 TT` + 12 zero bytes; reply `00 00 00 TT | 00 00 |
-//! client port | client IPv4 | this server's IPv4` (big endian, 16 bytes). Test `0x66` was not
-//! answered by the live service either (it is likely "answer from another port").
+//! client port | client IPv4 | this server's IPv4` (big endian, 16 bytes).
+//!
+//! shortcut: test `0x66` (102) should be answered from another port, to show whether the player's NAT
+//! lets strangers in; the ACNH capture has no answer to it. It is answered from the same port here, as
+//! SmashNet does, because Super Smash Bros. Ultimate may refuse Quickplay ("unstable network
+//! connection") without one. Every title then takes the player's NAT for an open one: go back to
+//! another port if ACNH or Mario Kart 8 Deluxe players stop reaching each other.
 
 use crate::util::{env, env_opt};
 use std::collections::HashMap;
@@ -19,8 +24,6 @@ use std::time::{Duration, Instant};
 use tokio::{net::UdpSocket, sync::mpsc, task::JoinSet};
 
 type Report = Option<mpsc::UnboundedSender<(Ipv4Addr, u16)>>;
-
-const NO_REPLY_TEST: u8 = 0x66;
 
 pub async fn run() -> anyhow::Result<()> {
     let report = reporter();
@@ -101,7 +104,7 @@ fn reply(request: &[u8], peer: SocketAddr, me: IpAddr) -> Option<Vec<u8>> {
         IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
     };
     let (peer_ip, me) = (v4(peer.ip()), v4(me));
-    if request.len() != 16 || request[..3] != [0, 0, 0] || request[3] == NO_REPLY_TEST {
+    if request.len() != 16 || request[..3] != [0, 0, 0] {
         return None;
     }
     let mut out = request[..4].to_vec();
@@ -121,11 +124,12 @@ mod tests {
         let mut req = [0u8; 16];
         req[3] = 0x65;
         let peer: SocketAddr = "198.51.100.7:52625".parse().unwrap();
-        let out = reply(&req, peer, "203.0.113.9".parse().unwrap()).unwrap();
+        let mut out = reply(&req, peer, "203.0.113.9".parse().unwrap()).unwrap();
         // The live service's answer layout from the capture (documentation addresses here).
         assert_eq!(out, [0, 0, 0, 0x65, 0, 0, 0xcd, 0x91, 0xc6, 0x33, 0x64, 0x07, 0xcb, 0x00, 0x71, 0x09]);
         req[3] = 0x66;
-        assert!(reply(&req, peer, "203.0.113.9".parse().unwrap()).is_none());
+        out[3] = 0x66;
+        assert_eq!(reply(&req, peer, "203.0.113.9".parse().unwrap()).unwrap(), out, "answered like the others");
         assert!(reply(&[1, 2, 3], peer, "203.0.113.9".parse().unwrap()).is_none());
 
         // Dual-stack: an IPv4 peer comes as ::ffff:a.b.c.d; an IPv6 one has no IPv4 to report.

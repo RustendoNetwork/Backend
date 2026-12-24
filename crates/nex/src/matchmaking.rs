@@ -18,6 +18,10 @@ pub mod protocol {
 pub mod method {
     /// MatchMaking (21). UnregisterGathering is confirmed by an ACNH capture (closing the gates).
     pub const UNREGISTER_GATHERING: u32 = 2;
+    /// List of gids -> true.
+    pub const UNREGISTER_GATHERINGS: u32 = 3;
+    /// gid only: UPDATE_SESSION_HOST without "migrate owner too".
+    pub const UPDATE_SESSION_HOST_V1: u32 = 40;
     pub const GET_SESSION_URLS: u32 = 41;
     pub const UPDATE_SESSION_HOST: u32 = 42;
     /// Mario Kart 8 Deluxe: (gid, url) -> true, and handing a session to another player as owner:
@@ -62,6 +66,17 @@ pub mod method {
     /// {code, DateTime} -> gid. (The docs name neither; the shapes are theirs.)
     pub const GET_ROOM_CODE: u32 = 68;
     pub const FIND_ROOM_BY_CODE: u32 = 69;
+    /// Super Smash Bros. Ultimate: (gid, attributes) -> nothing; gid -> that session, with its key for
+    /// those in it; and the same as CUSTOM_GET_SIMPLE_PLAYING_SESSION.
+    pub const UPDATE_MATCHMAKE_SESSION_ATTRIBUTE: u32 = 12;
+    pub const FIND_MATCHMAKE_SESSION_BY_GATHERING_ID_DETAIL: u32 = 41;
+    pub const GET_SIMPLE_PLAYING_SESSION: u32 = 31;
+    /// Only under [`Rules::arenas`](super::Rules::arenas): Mario Kart 8 Deluxe uses these numbers for
+    /// tournaments. gid -> {arena ID, u64}; {arena ID, u64} -> sessions; and u32 queue mode (7 seen) -> the
+    /// u32 queue group, the same number or 2 for none, as OpenPak answers. (The docs name none of them.)
+    pub const GET_ARENA_ID: u32 = 55;
+    pub const FIND_BY_ARENA_ID: u32 = 56;
+    pub const GET_QUEUE_GROUP: u32 = 58;
 }
 
 /// The MatchmakeParam a new session carries when the game sent none: the two entries Nintendo's
@@ -294,26 +309,73 @@ impl SearchCriteria {
         });
     }
 
-    /// shortcut: `selection_method`, `exclude_locked`, `exclude_non_host_pid` and the
-    /// matchmake param are not used yet; the oldest matching session wins.
+    /// shortcut: `selection_method`, `exclude_non_host_pid` and the matchmake param are not used yet,
+    /// and `exclude_locked` only under [`Rules::join_locked`].
     pub fn matches(&self, s: &MatchmakeSession) -> bool {
+        self.mismatch(s, Rules::default()).is_none()
+    }
+
+    /// The first reason `s` does not match under `rules` (also for the matchmaking log); None when it matches.
+    pub fn mismatch(&self, s: &MatchmakeSession, rules: Rules) -> Option<String> {
         let space = s.gathering.max_participants as u32 - s.participation_count.min(s.gathering.max_participants as u32);
         let needed = if self.vacant_only { self.vacant_participants.max(1) as u32 } else { 1 };
-        s.open_participation
-            && space >= needed
-            && in_range(&self.game_mode, s.game_mode)
-            && in_range(&self.min_participants, s.gathering.min_participants as u32)
-            && in_range(&self.max_participants, s.gathering.max_participants as u32)
-            && in_range(&self.matchmake_system_type, s.matchmake_system_type)
-            && self.attributes.iter().enumerate().all(|(i, spec)| match s.attributes.get(i) {
+        if !s.open_participation && (self.exclude_locked || !rules.join_locked) {
+            return Some("closed".into());
+        }
+        if space < needed {
+            return Some(format!("space {space} < {needed}"));
+        }
+        if !in_range(&self.game_mode, s.game_mode) {
+            return Some(format!("game mode {} not {:?}", s.game_mode, self.game_mode));
+        }
+        if !in_range(&self.min_participants, s.gathering.min_participants as u32)
+            || !in_range(&self.max_participants, s.gathering.max_participants as u32)
+        {
+            return Some("participant limits".into());
+        }
+        if !in_range(&self.matchmake_system_type, s.matchmake_system_type) {
+            return Some(format!("system type {} not {:?}", s.matchmake_system_type, self.matchmake_system_type));
+        }
+        for (i, spec) in self.attributes.iter().enumerate() {
+            let ok = match s.attributes.get(i) {
                 Some(v) => in_range(spec, *v),
                 None => spec.is_empty(),
-            })
-            && !(self.exclude_user_password_set && s.user_password_enabled)
-            && !(self.exclude_system_password_set && s.system_password_enabled)
-            && (self.refer_gid == 0 || self.refer_gid == s.refer_gid)
-            && (self.codeword.is_empty() || self.codeword == s.codeword)
+            };
+            if !ok {
+                return Some(format!("attribute {i} {:?} not {spec:?}", s.attributes.get(i)));
+            }
+        }
+        if self.exclude_user_password_set && s.user_password_enabled || self.exclude_system_password_set && s.system_password_enabled {
+            return Some("password".into());
+        }
+        if self.refer_gid != 0 && self.refer_gid != s.refer_gid {
+            return Some("refer gid".into());
+        }
+        if !self.codeword.is_empty() && self.codeword != s.codeword {
+            return Some("codeword".into());
+        }
+        None
     }
+}
+
+/// How one game's auto-matchmaking differs from the plain criteria. All off by default (ACNH).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rules {
+    /// Search criteria are ignored (Mario Kart 8 Deluxe): a search takes the oldest room of its own
+    /// game mode with space, skipping rooms with a member its NAT likely cannot reach, and one whose
+    /// owner is online before one whose owner dropped.
+    pub by_game_mode: bool,
+    /// A search may join a room closed for a match in progress, unless it sets `exclude_locked`.
+    pub join_locked: bool,
+    /// A search first takes the player out of the rooms it is still in (all but the group it
+    /// brings along), so it leaves no ghost holding a place there.
+    pub leave_before_search: bool,
+    /// Super Smash Bros. Ultimate's Battle Arenas: the server names each session with an arena ID
+    /// (its codeword) and keeps searched-for rooms (Quickplay) and created ones (arenas) apart.
+    /// Also turns on the answers only that game gets (`secure.rs`). Adapted from SmashNet
+    /// (<https://github.com/lofyisback-web/citron-nextendo-android>, Copyright (C) 2026 SmashNet
+    /// contributors, AGPL-3.0-or-later), whose arenas work with real players.
+    pub arenas: bool,
 }
 
 fn read_pids(r: &mut Reader) -> Result<Vec<u64>> {
@@ -492,10 +554,22 @@ pub struct UpdateParam {
 }
 
 /// Bits of [`UpdateParam::modification_flags`].
-/// shortcut: only these two are confirmed (ACNH sends 0x4002 when opening the gates); other
-/// fields are left alone until their bits are seen.
+/// shortcut: only OPEN_PARTICIPATION and CODEWORD are confirmed by our own capture (ACNH sends
+/// 0x4002 when opening the gates). The others are used by SmashNet's server and act only under
+/// [`Rules::arenas`]; let other games use them once they are seen sending them.
 pub mod update_flag {
+    pub const ATTRIBUTES: u32 = 0x0001;
     pub const OPEN_PARTICIPATION: u32 = 0x0002;
+    pub const APPLICATION_BUFFER: u32 = 0x0004;
+    pub const PROGRESS_SCORE: u32 = 0x0008;
+    pub const MATCHMAKE_PARAM: u32 = 0x0020;
+    pub const STARTED_TIME: u32 = 0x0080;
+    pub const USER_PASSWORD: u32 = 0x0100;
+    pub const GAME_MODE: u32 = 0x0200;
+    pub const DESCRIPTION: u32 = 0x0400;
+    pub const MIN_PARTICIPANTS: u32 = 0x0800;
+    pub const MAX_PARTICIPANTS: u32 = 0x1000;
+    pub const MATCHMAKE_SYSTEM_TYPE: u32 = 0x2000;
     pub const CODEWORD: u32 = 0x4000;
 }
 
@@ -551,6 +625,61 @@ fn in_range(spec: &str, v: u32) -> bool {
     }
 }
 
+/// What the secure server knows of a player: None when not online, else the NAT it reported as
+/// (mapping, filtering), 0 meaning unknown.
+pub type Seen<'a> = &'a dyn Fn(u64) -> Option<(u32, u32)>;
+
+/// Whether two consoles behind these NATs (mapping, filtering: 1 independent, 2 dependent, 0
+/// unknown) can likely open a path to each other. A mapping that changes port per destination
+/// defeats a peer whose mapping does too or that filters by port. Unknown counts as reachable.
+fn punchable(a: (u32, u32), b: (u32, u32)) -> bool {
+    let known = |n: (u32, u32)| n != (0, 0);
+    let moving = |n: (u32, u32)| n.0 == 2;
+    let picky = |n: (u32, u32)| moving(n) || n.1 == 2;
+    !known(a) || !known(b) || !(moving(a) && picky(b) || moving(b) && picky(a))
+}
+
+/// The fields [`Matchmaker::update_part`] changes only under [`Rules::arenas`].
+fn update_arena(s: &mut MatchmakeSession, p: &UpdateParam) -> std::result::Result<(), u32> {
+    use update_flag as f;
+    let has = |flag| p.modification_flags & flag != 0;
+    let min = if has(f::MIN_PARTICIPANTS) { p.min_participants } else { s.gathering.min_participants };
+    let max = if has(f::MAX_PARTICIPANTS) { p.max_participants } else { s.gathering.max_participants };
+    if max == 0 || max > MAX_PARTICIPANTS || min > max || (max as u32) < s.participation_count {
+        return Err(code::INVALID_OPERATION);
+    }
+    (s.gathering.min_participants, s.gathering.max_participants) = (min, max);
+    if has(f::ATTRIBUTES) {
+        s.attributes = p.attributes.clone();
+    }
+    if has(f::APPLICATION_BUFFER) {
+        s.application_buffer = p.application_buffer.clone();
+    }
+    if has(f::PROGRESS_SCORE) {
+        s.progress_score = p.progress_score;
+    }
+    if has(f::MATCHMAKE_PARAM) {
+        s.matchmake_param = p.matchmake_param.clone();
+    }
+    if has(f::STARTED_TIME) {
+        s.started_time = p.started_time;
+    }
+    if has(f::USER_PASSWORD) {
+        s.user_password = p.user_password.clone();
+        s.user_password_enabled = !s.user_password.is_empty();
+    }
+    if has(f::GAME_MODE) {
+        s.game_mode = p.game_mode;
+    }
+    if has(f::DESCRIPTION) {
+        s.gathering.description = p.description.clone();
+    }
+    if has(f::MATCHMAKE_SYSTEM_TYPE) {
+        s.matchmake_system_type = p.matchmake_system_type;
+    }
+    Ok(())
+}
+
 /// Most players a session may hold, and most sessions one player may own at once.
 const MAX_PARTICIPANTS: u16 = 64;
 const MAX_OWNED: usize = 16;
@@ -560,6 +689,8 @@ pub struct Entry {
     pub participants: Vec<u64>,
     /// Its Room ID, once a player in it asked for one.
     pub room_code: Option<u32>,
+    /// Made by a search that found no room, not by a player's own create call.
+    pub from_search: bool,
     /// Creation order: searches list (and auto-matchmaking joins) the oldest first.
     seq: u64,
 }
@@ -569,6 +700,10 @@ pub struct Entry {
 pub struct Matchmaker {
     sessions: BTreeMap<u32, Entry>,
     created: u64,
+    pub rules: Rules,
+    /// Matchmaking log lines not yet printed: the caller takes them with [`Matchmaker::take_log`]
+    /// and prints them once the matchmaker lock is let go, so a slow log never holds the lock.
+    log: Vec<String>,
 }
 
 /// A gathering id not in use. Random, not counted from 1: ACNH derives the Dodo code from the
@@ -588,7 +723,26 @@ fn new_gid(taken: &BTreeMap<u32, Entry>) -> u32 {
 /// MK8 Deluxe's Room IDs: 5 digits, typed in by players (no leading zero).
 const ROOM_CODES: std::ops::Range<u32> = 10_000..100_000;
 
+fn without_secrets(s: &MatchmakeSession) -> MatchmakeSession {
+    MatchmakeSession { session_key: Vec::new(), user_password: String::new(), ..s.clone() }
+}
+
+/// Characters of an arena ID: digits and capitals without I, O and Z.
+const ARENA_ID_CHARS: &[u8; 33] = b"0123456789ABCDEFGHJKLMNPQRSTUVWXY";
+
 impl Matchmaker {
+    /// An arena ID no live session has.
+    fn new_arena_id(&self) -> String {
+        loop {
+            let mut b = [0u8; 5];
+            getrandom::getrandom(&mut b).expect("OS random source unavailable");
+            let id: String = b.iter().map(|&c| ARENA_ID_CHARS[c as usize % ARENA_ID_CHARS.len()] as char).collect();
+            if self.sessions.values().all(|e| e.session.codeword != id) {
+                return id;
+            }
+        }
+    }
+
     pub fn get(&self, gid: u32) -> Option<&Entry> {
         self.sessions.get(&gid)
     }
@@ -638,17 +792,27 @@ impl Matchmaker {
         s.gathering.host_pid = owner;
         s.participation_count = 1;
         s.session_key = session_key;
+        if self.rules.arenas {
+            s.codeword = self.new_arena_id();
+            s.user_password_enabled = !s.user_password.is_empty();
+            s.system_password_enabled = false;
+        }
         self.created += 1;
-        self.sessions.insert(id, Entry { session: s, participants: vec![owner], room_code: None, seq: self.created });
+        self.sessions.insert(id, Entry { session: s, participants: vec![owner], room_code: None, from_search: false, seq: self.created });
         Ok(&self.sessions[&id].session)
     }
 
     /// Pass "" for passwords the caller did not give; a session that has one then refuses.
     pub fn join(&mut self, gid: u32, pid: u64, user_password: &str, system_password: &str) -> std::result::Result<&MatchmakeSession, u32> {
+        self.join_as(gid, pid, user_password, system_password, false)
+    }
+
+    /// [`Matchmaker::join`]; `even_closed` lets a search in a room closed for a match in progress.
+    fn join_as(&mut self, gid: u32, pid: u64, user_password: &str, system_password: &str, even_closed: bool) -> std::result::Result<&MatchmakeSession, u32> {
         let e = self.sessions.get_mut(&gid).ok_or(code::SESSION_VOID)?;
         if !e.participants.contains(&pid) {
             let s = &e.session;
-            if !s.open_participation {
+            if !s.open_participation && !even_closed {
                 return Err(code::SESSION_CLOSED);
             }
             if s.user_password_enabled && s.user_password != user_password {
@@ -697,13 +861,31 @@ impl Matchmaker {
         all
     }
 
-    pub fn browse(&self, criteria: &SearchCriteria, range: (u32, u32)) -> Vec<&MatchmakeSession> {
+    /// Sessions matching `criteria`, oldest first. Under [`Rules::arenas`]: the arenas `pid` could
+    /// join now, without their keys and passwords.
+    /// shortcut: for arenas only the arena ID and "no password" of the criteria count, as on SmashNet,
+    /// where real players find each other this way; apply the rest once their meaning is known.
+    pub fn browse(&self, pid: u64, criteria: &SearchCriteria, range: (u32, u32)) -> Vec<MatchmakeSession> {
+        let arenas = self.rules.arenas;
+        let id = criteria.codeword.trim();
         self.oldest_first()
             .into_iter()
-            .map(|(_, e)| &e.session)
-            .filter(|s| criteria.matches(s))
+            .map(|(_, e)| e)
+            .filter(|e| {
+                let s = &e.session;
+                if !arenas {
+                    return criteria.matches(s);
+                }
+                !e.from_search
+                    && s.open_participation
+                    && e.participants.len() < s.gathering.max_participants as usize
+                    && !e.participants.contains(&pid)
+                    && (id.is_empty() || s.codeword.eq_ignore_ascii_case(id))
+                    && !(criteria.exclude_user_password_set && s.user_password_enabled)
+            })
             .skip(range.0 as usize)
-            .take(range.1.min(100) as usize)
+            .take(if arenas && range.1 == 0 { 100 } else { range.1.min(100) as usize })
+            .map(|e| if arenas { without_secrets(&e.session) } else { e.session.clone() })
             .collect()
     }
 
@@ -763,10 +945,7 @@ impl Matchmaker {
 
     /// The session as anyone may see it: without its key or password.
     pub fn public_view(&self, gid: u32) -> std::result::Result<MatchmakeSession, u32> {
-        let mut s = self.sessions.get(&gid).ok_or(code::SESSION_VOID)?.session.clone();
-        s.session_key.clear();
-        s.user_password.clear();
-        Ok(s)
+        Ok(without_secrets(&self.sessions.get(&gid).ok_or(code::SESSION_VOID)?.session))
     }
 
     /// The first of `candidates` taking part becomes the owner. A participant asks. Returns the
@@ -779,6 +958,20 @@ impl Matchmaker {
         let Some(&owner) = candidates.iter().find(|c| e.participants.contains(c)) else { return Ok(None) };
         e.session.gathering.owner_pid = owner;
         Ok(Some((owner, e.participants.clone())))
+    }
+
+    /// Owner or host replaces all of the session's attributes.
+    pub fn set_attributes(&mut self, gid: u32, pid: u64, attributes: Vec<u32>) -> std::result::Result<(), u32> {
+        let e = self.sessions.get_mut(&gid).ok_or(code::SESSION_VOID)?;
+        let g = &e.session.gathering;
+        if g.owner_pid != pid && g.host_pid != pid {
+            return Err(code::PERMISSION_DENIED);
+        }
+        if attributes.len() > 32 {
+            return Err(crate::auth::code::INVALID_ARGUMENT);
+        }
+        e.session.attributes = attributes;
+        Ok(())
     }
 
     /// Owner or host only.
@@ -810,10 +1003,14 @@ impl Matchmaker {
         if s.gathering.owner_pid != pid && s.gathering.host_pid != pid {
             return Err(code::PERMISSION_DENIED);
         }
+        if self.rules.arenas {
+            update_arena(s, p)?;
+        }
         if p.modification_flags & update_flag::OPEN_PARTICIPATION != 0 {
             s.open_participation = p.open_participation;
         }
-        if p.modification_flags & update_flag::CODEWORD != 0 {
+        // An arena's codeword is the ID the server gave out.
+        if !self.rules.arenas && p.modification_flags & update_flag::CODEWORD != 0 {
             s.codeword = p.codeword.clone();
         }
         Ok(())
@@ -841,9 +1038,10 @@ impl Matchmaker {
         Ok(())
     }
 
-    /// Joins the oldest session matching any of `criteria` (tried in order), or creates one
-    /// from `template` when none matches. Non-empty `targets` limits the search to those gids.
-    /// Password-protected sessions are never auto-joined.
+    /// Joins the oldest session matching any of `criteria` (tried in order), or under
+    /// [`Rules::by_game_mode`] the oldest of `template`'s game mode; creates one from `template`
+    /// when none fits. Non-empty `targets` limits the search to those gids. Password-protected
+    /// sessions are never auto-joined.
     pub fn auto_matchmake(
         &mut self,
         pid: u64,
@@ -851,24 +1049,121 @@ impl Matchmaker {
         targets: &[u32],
         template: MatchmakeSession,
         session_key: Vec<u8>,
+        seen: Seen,
     ) -> std::result::Result<&MatchmakeSession, u32> {
-        let found = criteria.iter().find_map(|c| {
-            self.oldest_first()
+        let rules = self.rules;
+        let found = if rules.by_game_mode {
+            let fits: Vec<(u32, bool)> = self
+                .oldest_first()
                 .into_iter()
-                .find(|(gid, e)| {
-                    let s = &e.session;
-                    (targets.is_empty() || targets.contains(gid))
-                        && !e.participants.contains(&pid)
-                        && !s.user_password_enabled
-                        && !s.system_password_enabled
-                        && c.matches(s)
-                })
-                .map(|(gid, _)| *gid)
-        });
+                .filter(|(gid, e)| self.why_not(pid, **gid, e, criteria, targets, template.game_mode, seen).is_none())
+                .map(|(gid, e)| (*gid, seen(e.session.gathering.owner_pid).is_some()))
+                .collect();
+            fits.iter().find(|(_, owner_online)| *owner_online).or(fits.first()).map(|(gid, _)| *gid)
+        } else {
+            criteria.iter().find_map(|c| {
+                self.oldest_first()
+                    .into_iter()
+                    .find(|(gid, e)| {
+                        let s = &e.session;
+                        (targets.is_empty() || targets.contains(gid))
+                            && !e.participants.contains(&pid)
+                            && !s.user_password_enabled
+                            && !s.system_password_enabled
+                            && c.mismatch(s, rules).is_none()
+                    })
+                    .map(|(gid, _)| *gid)
+            })
+        };
+        self.log_search(pid, criteria, targets, template.game_mode, seen, found);
         match found {
-            Some(gid) => self.join(gid, pid, "", ""),
-            None => self.create(pid, template, session_key),
+            Some(gid) => self.join_as(gid, pid, "", "", rules.join_locked),
+            None => {
+                let gid = self.create(pid, template, session_key)?.gathering.id;
+                let e = self.sessions.get_mut(&gid).ok_or(code::SESSION_VOID)?;
+                e.from_search = true;
+                Ok(&e.session)
+            }
         }
+    }
+
+    /// Why `pid`'s search under [`Rules::by_game_mode`] passes over session `gid`; None when it fits.
+    #[allow(clippy::too_many_arguments)]
+    fn why_not(&self, pid: u64, gid: u32, e: &Entry, criteria: &[SearchCriteria], targets: &[u32], mode: u32, seen: Seen) -> Option<String> {
+        let s = &e.session;
+        if !targets.is_empty() && !targets.contains(&gid) {
+            return Some("not a target".into());
+        }
+        if e.participants.contains(&pid) {
+            return Some("already in".into());
+        }
+        if self.rules.arenas && !e.from_search {
+            return Some("an arena".into());
+        }
+        if s.user_password_enabled || s.system_password_enabled {
+            return Some("password".into());
+        }
+        if s.game_mode != mode {
+            return Some(format!("game mode {}", s.game_mode));
+        }
+        if e.participants.len() >= s.gathering.max_participants as usize {
+            return Some("full".into());
+        }
+        // A room in a race takes a search that does not exclude locked rooms (DeluxeKartMP).
+        if !s.open_participation && !(self.rules.join_locked && !criteria.iter().any(|c| c.exclude_locked)) {
+            return Some("closed".into());
+        }
+        let mine = seen(pid).unwrap_or_default();
+        if let Some(p) = e.participants.iter().find(|&&p| !punchable(mine, seen(p).unwrap_or_default())) {
+            return Some(format!("NAT {mine:?} vs {p} {:?}", seen(*p).unwrap_or_default()));
+        }
+        None
+    }
+
+    /// One line per auto-matchmake: what was asked and, when no room was taken, why each live one was skipped.
+    fn log_search(&mut self, pid: u64, criteria: &[SearchCriteria], targets: &[u32], mode: u32, seen: Seen, found: Option<u32>) {
+        let asked: Vec<String> = criteria
+            .iter()
+            .map(|c| {
+                format!(
+                    "{{mode {:?} attrs {:?} sys {:?} part {:?}..{:?} vacant {}/{} locked {} sel {}}}",
+                    c.game_mode, c.attributes, c.matchmake_system_type, c.min_participants, c.max_participants,
+                    c.vacant_only, c.vacant_participants, c.exclude_locked, c.selection_method
+                )
+            })
+            .collect();
+        let outcome = match found {
+            Some(gid) => format!("joins {gid}"),
+            None => {
+                let skipped: Vec<String> = self
+                    .oldest_first()
+                    .into_iter()
+                    .take(20)
+                    .map(|(gid, e)| {
+                        let s = &e.session;
+                        let why = if self.rules.by_game_mode {
+                            self.why_not(pid, *gid, e, criteria, targets, mode, seen).unwrap_or_default()
+                        } else if !targets.is_empty() && !targets.contains(gid) {
+                            "not a target".to_string()
+                        } else if e.participants.contains(&pid) {
+                            "already in".to_string()
+                        } else if s.user_password_enabled || s.system_password_enabled {
+                            "password".to_string()
+                        } else {
+                            criteria.iter().filter_map(|c| c.mismatch(s, self.rules)).collect::<Vec<_>>().join(" / ")
+                        };
+                        format!("{gid} ({}/{} mode {} attrs {:?}): {why}", s.participation_count, s.gathering.max_participants, s.game_mode, s.attributes)
+                    })
+                    .collect();
+                format!("creates; skipped [{}]", skipped.join("; "))
+            }
+        };
+        self.log.push(format!("nex: matchmake pid {pid} asks {} targets {targets:?}: {outcome}", asked.join(" ")));
+    }
+
+    /// The log lines written since the last call, to print outside the lock.
+    pub fn take_log(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.log)
     }
 }
 
@@ -915,6 +1210,7 @@ pub(crate) mod tests {
         assert!(!c.matches(&session(4, 3, vec![99, 5])), "attribute out of range");
         assert!(!c.matches(&session(4, 2, vec![99, 3])), "other game mode");
         assert!(!c.matches(&session(4, 3, vec![99])), "missing attribute with a filter");
+        assert_eq!(c.mismatch(&session(4, 3, vec![99, 5]), Rules::default()).unwrap(), "attribute 1 Some(5) not \"2,4\"");
         for (spec, v, ok) in [("", 7, true), ("7", 7, true), ("7", 8, false), (",5", 0, true), ("5,", 9, true), ("x", 1, false), ("1,x", 1, false)] {
             assert_eq!(in_range(spec, v), ok, "{spec:?} {v}");
         }
@@ -961,12 +1257,52 @@ pub(crate) mod tests {
     fn auto_matchmake_joins_or_creates() {
         let mut m = Matchmaker::default();
         let any = SearchCriteria { game_mode: "1".into(), ..Default::default() };
-        let a = m.auto_matchmake(10, std::slice::from_ref(&any), &[], session(2, 1, vec![]), vec![]).unwrap().gathering.id;
-        let b = m.auto_matchmake(11, std::slice::from_ref(&any), &[], session(2, 1, vec![]), vec![]).unwrap().gathering.id;
+        let a = m.auto_matchmake(10, std::slice::from_ref(&any), &[], session(2, 1, vec![]), vec![], &|_| None).unwrap().gathering.id;
+        let b = m.auto_matchmake(11, std::slice::from_ref(&any), &[], session(2, 1, vec![]), vec![], &|_| None).unwrap().gathering.id;
         assert_eq!(a, b, "second player joins the first one's session");
-        let c = m.auto_matchmake(12, std::slice::from_ref(&any), &[], session(2, 1, vec![]), vec![]).unwrap();
+        let c = m.auto_matchmake(12, std::slice::from_ref(&any), &[], session(2, 1, vec![]), vec![], &|_| None).unwrap();
         assert_ne!(c.gathering.id, a, "full session: a new one is made");
         assert_eq!(c.gathering.owner_pid, 12);
+    }
+
+    #[test]
+    fn mk8_rules_match_by_game_mode_reachable_rooms_and_races() {
+        let mk8 = Rules { by_game_mode: true, join_locked: true, ..Default::default() };
+        let mut m = Matchmaker { rules: mk8, ..Default::default() };
+        // Worldwide asks its own VR in attribute 1: ignored.
+        let ask = |vr: &str| SearchCriteria { game_mode: "1".into(), attributes: vec!["0".into(), vr.into()], ..Default::default() };
+        let strict = |p: u64| Some(if p == 13 || p == 10 { (2, 2) } else { (1, 1) });
+        let everyone = |_| Some((1, 1));
+        let first = m.auto_matchmake(10, &[ask("1000")], &[], session(12, 1, vec![0, 1000]), vec![], &everyone).unwrap().gathering.id;
+        let got = m.auto_matchmake(11, &[ask("4800")], &[], session(12, 1, vec![0, 4800]), vec![], &everyone).unwrap().gathering.id;
+        assert_eq!(got, first, "any VR joins");
+        let regional = m.auto_matchmake(12, &[ask("0")], &[], session(12, 3, vec![0, 0]), vec![], &everyone).unwrap().gathering.id;
+        assert_ne!(regional, first, "another game mode keeps apart");
+        let got = m.auto_matchmake(13, &[ask("1000")], &[], session(12, 1, vec![0, 1000]), vec![], &strict).unwrap().gathering.id;
+        assert_ne!(got, first, "a strict NAT skips a room with a strict member");
+        m.leave(got, 13);
+        m.set_open(first, 10, false).unwrap();
+        let got = m.auto_matchmake(14, &[ask("1000")], &[], session(12, 1, vec![0, 1000]), vec![], &everyone).unwrap().gathering.id;
+        assert_eq!(got, first, "a room in a race takes a search that allows it");
+        let locked = SearchCriteria { exclude_locked: true, ..ask("1000") };
+        let got = m.auto_matchmake(15, &[locked], &[], session(12, 1, vec![0, 1000]), vec![], &everyone).unwrap().gathering.id;
+        assert_ne!(got, first, "exclude_locked keeps closed rooms out");
+        // An online owner's room comes before an older one whose owner dropped.
+        let mut m = Matchmaker { rules: mk8, ..Default::default() };
+        let dropped = m.create(20, session(12, 1, vec![]), vec![]).unwrap().gathering.id;
+        let live = m.create(21, session(12, 1, vec![]), vec![]).unwrap().gathering.id;
+        let online = |p: u64| (p != 20).then_some((1, 1));
+        assert_eq!(m.auto_matchmake(22, &[ask("1000")], &[], session(12, 1, vec![]), vec![], &online).unwrap().gathering.id, live);
+        assert!(m.get(dropped).is_some());
+    }
+
+    #[test]
+    fn nat_pairs() {
+        assert!(punchable((0, 0), (2, 2)), "unknown counts as reachable");
+        assert!(punchable((1, 1), (2, 2)));
+        assert!(!punchable((2, 1), (2, 2)), "both change ports");
+        assert!(!punchable((2, 2), (1, 2)), "port-changing vs port filter");
+        assert!(punchable((1, 2), (1, 2)));
     }
 
     #[test]
@@ -997,9 +1333,9 @@ pub(crate) mod tests {
         let any = SearchCriteria { game_mode: "1".into(), ..Default::default() };
         let open = m.create(5, session(4, 1, vec![]), vec![]).unwrap().gathering.id;
         let other = m.create(6, session(4, 1, vec![]), vec![]).unwrap().gathering.id;
-        let got = m.auto_matchmake(7, std::slice::from_ref(&any), &[other], session(4, 1, vec![]), vec![]).unwrap().gathering.id;
+        let got = m.auto_matchmake(7, std::slice::from_ref(&any), &[other], session(4, 1, vec![]), vec![], &|_| None).unwrap().gathering.id;
         assert_eq!(got, other, "target gids restrict the search");
-        let got = m.auto_matchmake(8, std::slice::from_ref(&any), &[], session(4, 1, vec![]), vec![]).unwrap().gathering.id;
+        let got = m.auto_matchmake(8, std::slice::from_ref(&any), &[], session(4, 1, vec![]), vec![], &|_| None).unwrap().gathering.id;
         assert_eq!(got, open, "password sessions skipped; oldest open one joined");
     }
 
@@ -1011,7 +1347,7 @@ pub(crate) mod tests {
         let ids: Vec<u32> = (0..5).map(|_| m.create(7, session(8, 1, vec![]), vec![]).unwrap().gathering.id).collect();
 
         let any = SearchCriteria { game_mode: "1".into(), ..Default::default() };
-        let page: Vec<u32> = m.browse(&any, (1, 2)).iter().map(|s| s.gathering.id).collect();
+        let page: Vec<u32> = m.browse(9, &any, (1, 2)).iter().map(|s| s.gathering.id).collect();
         assert_eq!(page, ids[1..3]);
 
         let room = ids[0];
@@ -1048,7 +1384,7 @@ pub(crate) mod tests {
 
         // A visitor finds it by Dodo code.
         let by_code = SearchCriteria { codeword: "86QF1".into(), ..Default::default() };
-        assert_eq!(m.browse(&by_code, (0, 10)).len(), 1);
+        assert_eq!(m.browse(9, &by_code, (0, 10)).len(), 1);
 
         m.join(gid, 2, "", "").unwrap();
         assert_eq!(m.unregister(gid, 2).unwrap_err(), code::PERMISSION_DENIED);

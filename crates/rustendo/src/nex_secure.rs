@@ -8,11 +8,67 @@ use crate::{
     util::{env, env_opt},
 };
 use anyhow::Context;
+use rustendo_nex::datastore::{self as ds, Backend};
 use rustendo_nex::{secure::SecureServer, transport::serve_with, websocket::Service};
 use std::sync::Arc;
 
 /// What the secure server's SYN+ACK advertises as supported functions (ACNH capture).
 const SECURE_SUPPORTED_FUNCTIONS: u32 = 0;
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// MK8 Deluxe's DataStore, which also reports the Mii name in each ghost a player finishes
+/// uploading: the ghost file's Mii is a known layout, the profile block's is not.
+struct GhostNames(crate::datastore::Store, presence::Presence);
+
+impl GhostNames {
+    fn report(&self, pid: u64, data_id: u64) {
+        let name = self.0.admin_file(data_id).as_deref().and_then(rustendo_common::datastore::parse_ghost).map(|g| g.name);
+        if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
+            self.1.mii_name(pid, name);
+        }
+    }
+}
+
+impl Backend for GhostNames {
+    fn prepare_post(&self, pid: u64, p: &ds::PostParam) -> Result<(u64, ds::Transfer), u32> {
+        self.0.prepare_post(pid, p)
+    }
+    fn complete_post(&self, pid: u64, data_id: u64, success: bool) -> Result<(), u32> {
+        self.0.complete_post(pid, data_id, success)?;
+        if success {
+            self.report(pid, data_id);
+        }
+        Ok(())
+    }
+    fn prepare_get(&self, pid: u64, data_id: u64) -> Result<(ds::Transfer, u32), u32> {
+        self.0.prepare_get(pid, data_id)
+    }
+    fn search(&self, pid: u64, p: &ds::SearchParam) -> (u32, Vec<ds::MetaInfo>) {
+        self.0.search(pid, p)
+    }
+    fn prepare_update(&self, pid: u64, data_id: u64, size: u32) -> Result<(u32, ds::Transfer), u32> {
+        self.0.prepare_update(pid, data_id, size)
+    }
+    fn complete_update(&self, pid: u64, data_id: u64, version: u32, success: bool) -> Result<(), u32> {
+        self.0.complete_update(pid, data_id, version, success)?;
+        if success {
+            self.report(pid, data_id);
+        }
+        Ok(())
+    }
+    fn admin_objects(&self) -> Vec<ds::AdminObject> {
+        self.0.admin_objects()
+    }
+    fn admin_file(&self, data_id: u64) -> Option<Vec<u8>> {
+        self.0.admin_file(data_id)
+    }
+    fn admin_delete(&self, data_id: u64) -> Result<(), u32> {
+        self.0.admin_delete(data_id)
+    }
+}
 
 pub async fn run() -> anyhow::Result<()> {
     let access_key = required("NEX_ACCESS_KEY")?;
@@ -21,14 +77,13 @@ pub async fn run() -> anyhow::Result<()> {
     // the internal key datastore-api checks.
     let game = env("NEX_GAME", "acnh");
     anyhow::ensure!(game.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()), "NEX_GAME {game:?}: lower-case letters and digits only");
-    match env_opt("RUSTENDO_INTERNAL_KEY") {
-        Some(key) => secure.set_datastore(crate::datastore::Store::open(
-            &crate::util::data_dir().join(&game),
-            &game,
-            key,
-            env_opt("DATASTORE_URL"),
-        )?),
-        None => tracing::warn!("RUSTENDO_INTERNAL_KEY not set: DataStore (Slumber Islands) is off"),
+    use rustendo_nex::matchmaking::Rules;
+    match game.as_str() {
+        // Worldwide and regional differ only by game mode; a search may join a race in progress
+        // and leaves the player's old rooms first.
+        "mk8dx" => secure.set_matchmaking_rules(Rules { by_game_mode: true, join_locked: true, leave_before_search: true, ..Default::default() }),
+        "ssbu" => secure.set_matchmaking_rules(Rules { by_game_mode: true, leave_before_search: true, arenas: true, ..Default::default() }),
+        _ => {}
     }
     let aliases = Arc::downgrade(&secure);
     let presence = presence::start(move |id, pid| {
@@ -37,11 +92,30 @@ pub async fn run() -> anyhow::Result<()> {
             s.set_alias(id, pid);
         }
     })?;
+    if let Some(p) = presence.clone() {
+        // Names players race under (MK8 Deluxe's profile), for the admin tools to find cheaters by.
+        secure.set_mii_name_sink(move |pid, block| match rustendo_nex::ranking::mii_name(block) {
+            Some(name) => p.mii_name(pid, name),
+            // shortcut: logs each unreadable block so its layout can be read; drop once names show.
+            None => tracing::info!("no Mii name in pid {pid}'s profile block ({} bytes): {}", block.len(), hex(&block[..block.len().min(512)])),
+        });
+    }
+    match env_opt("RUSTENDO_INTERNAL_KEY") {
+        Some(_) if game == "ssbu" => {} // its DataStore calls get fixed answers (rustendo_nex `secure`)
+        Some(key) => {
+            let store = crate::datastore::Store::open(&crate::util::data_dir().join(&game), &game, key, env_opt("DATASTORE_URL"))?;
+            match presence.clone().filter(|_| game == "mk8dx") {
+                Some(p) => secure.set_datastore(GhostNames(store, p)),
+                None => secure.set_datastore(store),
+            }
+        }
+        None => tracing::warn!("RUSTENDO_INTERNAL_KEY not set: DataStore (Slumber Islands) is off"),
+    }
     if let Some(key) = env_opt("RUSTENDO_INTERNAL_KEY") {
         let listen = env("NEX_SECURE_INTERNAL_LISTEN", "127.0.0.1:60081");
         let tcp = tokio::net::TcpListener::bind(&listen).await.with_context(|| format!("bind {listen}"))?;
         tracing::info!("nex-secure internal API on http://{listen}");
-        let app = internal_routes(secure.clone(), key);
+        let app = internal_routes(secure.clone(), key, game.clone());
         tokio::spawn(async move { axum::serve(tcp, app).await });
     }
     let listen = env("NEX_SECURE_LISTEN", "[::]:60001");
@@ -90,17 +164,70 @@ pub async fn run() -> anyhow::Result<()> {
 /// `POST /internal/messages/{pid}`: body = DeliverMessage parameters (`messaging`) in base64,
 /// pushed to the player's connection. 204 sent, 409 player not online.
 /// `POST /internal/udp-seen`: `{"ip": "1.2.3.4", "port": 5}` from the NAT check (nncs), the UDP
-/// endpoint a player's Pia probed from; joiners are handed that port. 204, 400 bad body.
-/// Both need `X-Internal-Key`; 404 otherwise.
-fn internal_routes(secure: Arc<SecureServer>, key: String) -> axum::Router {
-    use axum::{extract::Path, http::{HeaderMap, StatusCode}, routing::post};
+/// endpoint a player's Pia probed from; Mario Kart 8 Deluxe joiners are handed that port (other
+/// games ignore it). 204, 400 bad body.
+/// `GET /internal/mk8/ghosts` and `DELETE /internal/mk8/ghosts/{id}`: Mario Kart 8 Deluxe's
+/// DataStore ghosts with the course, time and Mii name read from each file, and removal of
+/// one with its file. The account service's admin API calls these; other games answer 404.
+/// All need `X-Internal-Key`; 404 otherwise.
+fn internal_routes(secure: Arc<SecureServer>, key: String, game: String) -> axum::Router {
+    use axum::{extract::Path, http::{HeaderMap, StatusCode}, response::IntoResponse, routing::post};
     #[derive(serde::Deserialize)]
     struct Seen {
         ip: std::net::Ipv4Addr,
         port: u16,
     }
-    let (seen_key, seen_secure) = (key.clone(), secure.clone());
+    let (seen_key, seen_secure, seen_game) = (key.clone(), secure.clone(), game.clone());
+    let (ghost_list_key, ghost_list_secure, ghost_list_game) = (key.clone(), secure.clone(), game.clone());
+    let (ghost_del_key, ghost_del_secure, ghost_del_game) = (key.clone(), secure.clone(), game.clone());
+    let denied = || (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({ "error": "not found" }))).into_response();
     axum::Router::new()
+        .route(
+            "/internal/mk8/ghosts",
+            axum::routing::get(move |headers: HeaderMap| {
+                let (key, secure, game) = (ghost_list_key.clone(), ghost_list_secure.clone(), ghost_list_game.clone());
+                async move {
+                    let given = headers.get("x-internal-key").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    if game != "mk8dx" || !crate::util::ct_eq(&key, given) {
+                        return denied();
+                    }
+                    let ghosts: Vec<serde_json::Value> = secure
+                        .datastore_admin_objects()
+                        .into_iter()
+                        .filter(|o| o.uploaded)
+                        .map(|o| {
+                            let info = secure.datastore_admin_file(o.data_id).as_deref().and_then(rustendo_common::datastore::parse_ghost);
+                            serde_json::json!({
+                                "id": o.data_id, "owner": o.owner, "size": o.size,
+                                "created": o.created, "updated": o.updated,
+                                "course": info.as_ref().map(|g| g.course), "time_ms": info.as_ref().map(|g| g.time_ms),
+                                "name": info.map(|g| g.name),
+                            })
+                        })
+                        .collect();
+                    (StatusCode::OK, axum::Json(serde_json::json!({ "ghosts": ghosts }))).into_response()
+                }
+            }),
+        )
+        .route(
+            "/internal/mk8/ghosts/{id}",
+            axum::routing::delete(move |Path(id): Path<u64>, headers: HeaderMap| {
+                let (key, secure, game) = (ghost_del_key.clone(), ghost_del_secure.clone(), ghost_del_game.clone());
+                async move {
+                    let given = headers.get("x-internal-key").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    if game != "mk8dx" || !crate::util::ct_eq(&key, given) {
+                        return denied();
+                    }
+                    match secure.datastore_admin_delete(id) {
+                        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+                        Err(rustendo_nex::datastore::error::NOT_FOUND) => {
+                            (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({ "error": "no such ghost" }))).into_response()
+                        }
+                        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    }
+                }
+            }),
+        )
         .route(
             "/internal/udp-seen",
             post(move |headers: HeaderMap, body: axum::body::Bytes| async move {
@@ -110,7 +237,11 @@ fn internal_routes(secure: Arc<SecureServer>, key: String) -> axum::Router {
                 }
                 match serde_json::from_slice::<Seen>(&body) {
                     Ok(s) => {
-                        seen_secure.note_udp(s.ip, s.port);
+                        // Only MK8 Deluxe needs it: ACNH hosts on a Switch were handed their LAN Pia port
+                        // in its place, and visits to them ended in 2618-0502 right after the NAT check.
+                        if seen_game == "mk8dx" {
+                            seen_secure.note_udp(s.ip, s.port);
+                        }
                         StatusCode::NO_CONTENT
                     }
                     Err(_) => StatusCode::BAD_REQUEST,
@@ -170,7 +301,7 @@ mod tests {
     #[tokio::test]
     async fn internal_message_route() {
         use tower::ServiceExt;
-        let app = super::internal_routes(std::sync::Arc::new(SecureServer::new(SECURE_KEY.to_vec())), "k3y".into());
+        let app = super::internal_routes(std::sync::Arc::new(SecureServer::new(SECURE_KEY.to_vec())), "k3y".into(), "acnh".into());
         let post = |key: &str, body: &str| {
             axum::http::Request::post("/internal/messages/5").header("x-internal-key", key).body(axum::body::Body::from(body.to_owned())).unwrap()
         };

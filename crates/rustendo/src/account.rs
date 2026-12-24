@@ -19,9 +19,12 @@
 //! Consoles on custom firmware can also link a user to a Rustendo account from the console's own
 //! "Link Nintendo Account" screen (nalink.rs, with the vermillion/NPLN bootstrap it waits on).
 
+mod baas_friends;
 mod bcat;
+mod console_presence;
 mod nalink;
 mod npln;
+mod penne;
 mod penne_proto;
 mod tls_pins;
 mod vermillion;
@@ -29,6 +32,18 @@ mod vermillion;
 /// nalink.rs calls `oauth::percent_encode` (the full build keeps OAuth in its own module).
 mod oauth {
     pub(super) use super::percent_encode;
+}
+
+/// baas_friends.rs fetches friends' avatars from the full build's website through this. The public
+/// build has no website (`base_url` is empty), so it never gets this far: consoles show the default.
+mod discord {
+    pub(super) async fn send(_host: &str, _request: &[u8]) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!("no website in the public build")
+    }
+
+    pub(super) fn split_response(_raw: &[u8]) -> anyhow::Result<(u16, Vec<u8>)> {
+        anyhow::bail!("no website in the public build")
+    }
 }
 
 use crate::{
@@ -104,6 +119,16 @@ struct Account {
     email_verified: bool,
     #[serde(skip)]
     two_factor: NoTwoFactor,
+    /// No icon picker in the public build: consoles get the default avatar (nalink.rs reads this).
+    #[serde(skip)]
+    avatar: Avatar,
+}
+
+#[derive(Clone, Default)]
+struct Avatar {
+    icon: Option<String>,
+    background: Option<String>,
+    frame: Option<String>,
 }
 
 fn yes() -> bool {
@@ -189,6 +214,34 @@ struct Data {
     /// Codes from the console sign-in page waiting to be swapped (nalink.rs), by token_key.
     #[serde(default)]
     na_codes: HashMap<String, nalink::NaCode>,
+    /// Each request's own id and send time, by "from:to". A request sent again after a cancel gets a
+    /// new id: the console keeps the old one as cancelled and ignores a request that reuses it.
+    #[serde(default)]
+    request_meta: BTreeMap<String, (u64, u64)>,
+    /// Penne login tickets by token_key -> (penne id, expiry), so a frontline knows its console.
+    #[serde(default)]
+    penne_tickets: HashMap<String, (String, u64)>,
+    /// Penne id -> console account id (32 hex) -> NSA id, from each console account link (penne.rs).
+    #[serde(default)]
+    penne_links: BTreeMap<String, BTreeMap<String, String>>,
+    /// pid -> what the player's console set on its BaaS user (nalink.rs).
+    #[serde(default)]
+    baas_profiles: BTreeMap<u64, nalink::Profile>,
+    /// What a player set about a friend on their console, by "player:friend" (baas_friends.rs).
+    #[serde(default)]
+    friend_prefs: BTreeMap<String, baas_friends::Prefs>,
+    /// (who blocks, who is blocked), from the console.
+    #[serde(default)]
+    blocks: BTreeSet<(u64, u64)>,
+    /// Friend request ids the receiver's console marked read, so its badge clears.
+    #[serde(default)]
+    read_requests: BTreeSet<u64>,
+    /// pid -> when their friend list last changed: a console asks for the list again when it moves.
+    #[serde(default)]
+    friends_updated: BTreeMap<u64, u64>,
+    /// Device accounts deleted with their account: they stay refused (nalink.rs `device_login`).
+    #[serde(default)]
+    gone_devices: BTreeSet<String>,
 }
 
 fn pair(a: u64, b: u64) -> (u64, u64) {
@@ -241,7 +294,55 @@ impl Data {
         self.requests.remove(&(a, b));
         self.requests.remove(&(b, a));
         self.friends.insert(pair(a, b));
+        self.friends_changed(a, b);
+        // `b` is the one who asked; `a` just accepted.
+        penne::notify_friend(self, b, "friend_request_authorized", a);
         Ok(())
+    }
+
+    fn by_friend_code(&self, input: &str) -> Option<&Account> {
+        let code = parse_code(input)?;
+        self.accounts.values().find(|a| a.friend_code == code)
+    }
+
+    /// A new pending request from `from` to `to`, with a fresh id and send time.
+    fn add_request(&mut self, from: u64, to: u64) {
+        self.requests.insert((from, to));
+        self.request_meta.insert(format!("{from}:{to}"), (random_u64(), now()));
+    }
+
+    /// Asks `to` to be friends and tells their console.
+    fn request_friend(&mut self, from: u64, to: u64) -> ApiResult<()> {
+        if self.requests.iter().filter(|r| r.0 == from).count() >= PENDING_LIMIT {
+            return Err(err(StatusCode::CONFLICT, "too many pending requests"));
+        }
+        if self.blocks.contains(&(to, from)) || self.blocks.contains(&(from, to)) || !self.takes_requests(to) {
+            return Err(err(StatusCode::CONFLICT, "that user does not take friend requests from you"));
+        }
+        self.add_request(from, to);
+        penne::notify_friend(self, to, "friend_request_received", from);
+        Ok(())
+    }
+
+    /// The "receive friend requests" setting on the player's console; on unless they turned it off.
+    fn takes_requests(&self, pid: u64) -> bool {
+        self.baas_profiles.get(&pid).and_then(|p| p.permissions.get("friendRequestReception")).and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// Ends a friendship and tells the other side's console.
+    fn unfriend(&mut self, me: u64, other: u64) {
+        if self.friends.remove(&pair(me, other)) {
+            self.friends_changed(me, other);
+            penne::notify_friend(self, other, "friend_deleted", me);
+        }
+    }
+
+    /// Strictly increasing, so two changes in one second are two versions of the list.
+    fn friends_changed(&mut self, a: u64, b: u64) {
+        for p in [a, b] {
+            let v = self.friends_updated.entry(p).or_default();
+            *v = now().max(*v + 1);
+        }
     }
 
     /// The other account for a friend action: by pid, or by friend code.
@@ -268,15 +369,12 @@ impl Data {
             self.make_friends(me, other)?;
             return Ok(true);
         }
-        if self.requests.iter().filter(|r| r.0 == me).count() >= PENDING_LIMIT {
-            return Err(err(StatusCode::CONFLICT, "too many pending requests"));
-        }
-        self.requests.insert((me, other));
+        self.request_friend(me, other)?;
         Ok(false)
     }
 
     fn remove_friend(&mut self, me: u64, other: u64) {
-        self.friends.remove(&pair(me, other));
+        self.unfriend(me, other);
         self.requests.remove(&(me, other));
         self.requests.remove(&(other, me));
     }
@@ -298,6 +396,10 @@ struct App {
     attempts: Mutex<HashMap<IpAddr, (u64, u32)>>,
     /// Always false: the public build keeps no email addresses (nalink.rs reads it).
     require_verified_email: bool,
+    /// The website's address, for friend avatars (baas_friends.rs). Empty: the public build has none.
+    base_url: String,
+    /// What consoles say their users are doing, and what friends were last told (console_presence.rs).
+    consoles: Mutex<console_presence::Consoles>,
     jku: String,
     secure_cookie: bool,
     /// Cloud saves, the store scsi serves too.
@@ -348,6 +450,8 @@ pub async fn run() -> anyhow::Result<()> {
         login_failures: Mutex::default(),
         attempts: Mutex::default(),
         require_verified_email: false,
+        base_url: String::new(),
+        consoles: Mutex::default(),
         jku: env("BAAS_JWKS_URL", DEFAULT_JKU),
         // Off unless asked for: the page is usually opened over plain http://localhost.
         secure_cookie: env("ACCOUNT_SECURE_COOKIE", "false") == "true",
@@ -356,6 +460,14 @@ pub async fn run() -> anyhow::Result<()> {
     if app.internal_key.is_none() {
         tracing::warn!("RUSTENDO_INTERNAL_KEY not set: /internal/* is disabled, so game servers cannot ask about accounts");
     }
+    let sweeper = app.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(console_presence::SWEEP);
+        loop {
+            tick.tick().await;
+            console_presence::sweep(&sweeper);
+        }
+    });
     let router = router(app)?;
     // The BaaS hosts need TLS with the redirected-hostname certificate (behind sni-router). The
     // sign-in page and app API are plain HTTP on loopback by default; game servers reach
@@ -373,6 +485,8 @@ fn router(app: Arc<App>) -> anyhow::Result<Router> {
     let internal = Router::new()
         .route("/accounts/{pid}", get(internal_account))
         .route("/accounts/baas/{baas_id}", get(internal_account_by_baas))
+        // Mii names nex-secure saw: kept by the full build for admin search only, so taken and dropped here.
+        .route("/accounts/{pid}/mii-names", post(|| async { StatusCode::NO_CONTENT }))
         .route("/friends/{pid}", get(internal_friends))
         .route("/presence/{pid}", put(internal_presence).get(internal_presence_state))
         .route("/reports", post(internal_report).layer(DefaultBodyLimit::max(8 << 20)))
@@ -431,11 +545,13 @@ fn router(app: Arc<App>) -> anyhow::Result<Router> {
         .merge(nalink::routes())
         .merge(vermillion::routes())
         .merge(npln::routes())
+        .merge(baas_friends::routes())
         .nest("/internal", internal)
         .fallback(nalink::log_unknown)
+        .method_not_allowed_fallback(nalink::log_wrong_method)
         .layer(middleware::from_fn(nalink::log_request))
         // Holds the Penne push frontline (fro-) open before route matching, whatever path it uses.
-        .layer(middleware::from_fn(npln::frontline_intercept))
+        .layer(middleware::from_fn_with_state(app.clone(), penne::frontline_intercept))
         .with_state(app))
 }
 
@@ -499,6 +615,7 @@ async fn create_account(app: &App, username: &str, password: String) -> ApiResul
             email: String::new(),
             email_verified: true,
             two_factor: NoTwoFactor,
+            avatar: Avatar::default(),
         });
         Ok(pid)
     })?
@@ -964,18 +1081,22 @@ async fn set_presence(State(app): S, headers: HeaderMap, Json(p): Json<PresenceU
     } else {
         app.online.lock().unwrap().remove(&pid);
     }
-    let mut m = app.online_play.lock().unwrap();
-    if p.status == 2 {
-        m.insert(pid, now() + 150);
-    } else {
-        m.remove(&pid);
+    {
+        let mut m = app.online_play.lock().unwrap();
+        if p.status == 2 {
+            m.insert(pid, now() + 150);
+        } else {
+            m.remove(&pid);
+        }
     }
+    console_presence::refresh(&app, pid);
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn friends(State(app): S, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let pid = signed_in(&app, &headers)?;
     let presence = app.presence.lock().unwrap().clone();
+    let console = console_presence::playing(&app);
     let t = now();
     let online_play: std::collections::HashSet<u64> = app.online_play.lock().unwrap().iter().filter(|e| *e.1 > t).map(|e| *e.0).collect();
     let online: HashMap<u64, String> = app.online.lock().unwrap().iter().filter(|e| e.1 .1 > t).map(|(p, (title, _))| (*p, title.clone())).collect();
@@ -986,7 +1107,8 @@ async fn friends(State(app): S, headers: HeaderMap) -> ApiResult<Json<Value>> {
                 |a| (a.username.clone(), format_code(&a.friend_code), a.baas_id.clone()),
             );
             // baas_id: what the friend's console announces in games; ACNH and NPLN games match friends by it.
-            let playing = presence.get(&p).or_else(|| online.get(&p)).filter(|t| !t.is_empty());
+            // playing: what a game server saw, else what the player's game or console reported.
+            let playing = presence.get(&p).or_else(|| online.get(&p)).filter(|t| !t.is_empty()).or_else(|| console.get(&p));
             let in_play = playing.is_some() && online_play.contains(&p);
             let status = if in_play { 2 } else if playing.is_some() || online.contains_key(&p) { 1 } else { 0 };
             json!({ "pid": p, "username": name, "friend_code": code, "baas_id": baas_id, "npln_account_id": baas_id, "avatar": no_avatar(),
@@ -1091,18 +1213,23 @@ async fn baas_application_token(State(app): S, Form(f): Fields) -> ApiResult<Jso
 
 /// BaaS user login -> id_token for game servers. Takes the id + password the page shows, or a
 /// console device account made by `POST /1.0.0/users` (nalink.rs).
-async fn baas_login(State(app): S, headers: HeaderMap, Form(f): Fields) -> ApiResult<Json<Value>> {
+async fn baas_login(State(app): S, uri: axum::http::Uri, headers: HeaderMap, Form(f): Fields) -> Result<Json<Value>, Response> {
     let client = bearer(&headers)
         .and_then(|t| app.keys.verify(t, "baas_app"))
-        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "invalid access token"))?;
+        .ok_or_else(|| baas_friends::fail(StatusCode::UNAUTHORIZED, "invalid_token", "Invalid Token", &uri))?;
     let (id, password) = (field(&f, "id"), field(&f, "password"));
     let page = app.db.read(|d| {
         d.accounts.values().find(|a| a.baas_id.eq_ignore_ascii_case(id) && ct_eq(&a.baas_password, password)).map(|a| (Some(a.pid), a.baas_id.clone(), a.created))
     });
     let (pid, user_id, created) = page
         .or_else(|| nalink::device_login(&app, id, password))
-        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "invalid credentials"))?;
-    nalink::login_reply(&app, pid, &user_id, id, created, &client.aud)
+        .ok_or_else(|| baas_friends::fail(StatusCode::BAD_REQUEST, "invalid_device_account", "Invalid Device Account", &uri))?;
+    let mut reply = nalink::login_reply(&app, pid, &user_id, id, created, &client.aud, &uri)?;
+    // A game signing in asks here whether the player may go online (BAAS-Server wiki, `summary`).
+    if pid.is_some() && !field(&f, "appAuthNToken").is_empty() {
+        reply["summary"] = json!({ "nintendo": { "hasMembership": true } });
+    }
+    Ok(reply)
 }
 
 async fn jwks(State(app): S) -> Json<Value> {
@@ -1156,12 +1283,18 @@ struct PresenceReq {
 /// `{state}`: 0 offline, 1 playing something, 2 in an online play session (NookLink, acnh-api).
 async fn internal_presence_state(State(app): S, Path(pid): Path<u64>) -> Json<Value> {
     let t = now();
-    let playing = app.presence.lock().unwrap().contains_key(&pid) || app.online.lock().unwrap().get(&pid).is_some_and(|(title, until)| !title.is_empty() && *until > t);
+    let playing = app.presence.lock().unwrap().contains_key(&pid) || app.online.lock().unwrap().get(&pid).is_some_and(|(title, until)| !title.is_empty() && *until > t) || console_presence::title(&app, pid).is_some();
     let session = app.online_play.lock().unwrap().get(&pid).is_some_and(|until| *until > t);
     Json(json!({ "state": if !playing { 0 } else if session { 2 } else { 1 } }))
 }
 
 async fn internal_presence(State(app): S, Path(pid): Path<u64>, Json(p): Json<PresenceReq>) -> StatusCode {
+    internal_presence_set(&app, pid, p);
+    console_presence::refresh(&app, pid);
+    StatusCode::NO_CONTENT
+}
+
+fn internal_presence_set(app: &App, pid: u64, p: PresenceReq) {
     let mut m = app.presence.lock().unwrap();
     match p.title_id {
         Some(t) => {
@@ -1173,7 +1306,6 @@ async fn internal_presence(State(app): S, Path(pid): Path<u64>, Json(p): Json<Pr
             }
         }
     }
-    StatusCode::NO_CONTENT
 }
 
 /// A player report from a game server -> `{id}`. Kept as sent (screenshot included) in the
@@ -1206,6 +1338,8 @@ mod tests {
             login_failures: Mutex::default(),
             attempts: Mutex::default(),
             require_verified_email: false,
+            base_url: String::new(),
+            consoles: Mutex::default(),
             jku: DEFAULT_JKU.into(),
             secure_cookie: false,
             saves: dir.join("saves"),
@@ -1420,5 +1554,31 @@ mod tests {
         assert_eq!(call(&r, form("/country", "country=GBR", Some(&cookie))).await.0, StatusCode::BAD_REQUEST);
         assert_eq!(call(&r, form("/country", "country=fr", Some(&cookie))).await.0, StatusCode::SEE_OTHER);
         assert_eq!(app.db.read(|d| d.accounts[&pid].country.clone()), "FR");
+    }
+
+    /// The vermillion gateway shares paths with `god.` (`/v1/accounts/{account}`): a method those
+    /// routes do not take must still get the gateway's 200, never a 405.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn vermillion_gateway_never_answers_an_error() {
+        let (r, _) = test_app();
+        let ask = |method: &str, host: &str, uri: &str| {
+            call(&r, axum::http::Request::builder().method(method).uri(uri).header(header::HOST, host).body(Body::empty()).unwrap())
+        };
+        let gw = "gw.hac.lp1.vermillion.srv.nintendo.net";
+        for (method, uri) in [
+            ("POST", "/v1/accounts/notify"),
+            ("POST", "/v1/accounts/notify-to-family"),
+            ("GET", "/v1/accounts/devices"),
+            ("POST", "/v1/accounts/config"),
+            ("DELETE", "/v1/devices/abc"),
+            ("GET", "/v1/devices"),
+        ] {
+            let (s, _, body) = ask(method, gw, uri).await;
+            assert_eq!((s, serde_json::from_str::<Value>(&body).ok()), (StatusCode::OK, Some(json!({}))), "{method} {uri}");
+        }
+        for method in ["GET", "POST", "PUT"] {
+            assert_eq!(ask(method, "god.hac.lp1.penne.srv.nintendo.net", "/v1/penne_ids").await.0, StatusCode::OK, "{method}");
+        }
+        assert_eq!(ask("PUT", "e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com", "/1.0.0/login").await.0, StatusCode::METHOD_NOT_ALLOWED);
     }
 }

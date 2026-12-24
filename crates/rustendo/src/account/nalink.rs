@@ -16,13 +16,20 @@
 //! shortcut: the authorize parameters, the redirect format, the token reply and the users/me
 //! fields come from community notes on the phone apps, not a capture of the console; every request
 //! here is logged (`nalink` target) so the shapes can be fixed from a real console's attempt.
+//!
+//! What a console that was linked before also calls (unlink, device accounts, image upload, silent
+//! authorize, terms) and what it expects back was read from OpenPak's nx-baas `internal/baas`,
+//! `internal/nxaccount` and `internal/token` (AGPL-3.0-only; README Credits) and the wiki.
 
 use super::*;
+use super::baas_friends::{Reply, fail, internal};
 use base64::Engine as _;
 use sha2::Digest as _;
 use axum::{
     body::Bytes,
     extract::{Path, Query},
+    http::Uri,
+    routing::{any, patch},
     http::header,
     response::{Html, Redirect},
 };
@@ -60,6 +67,17 @@ pub(super) struct DeviceAccount {
     created: u64,
 }
 
+/// What a player's console set on its BaaS user with `PATCH /1.0.0/users/{id}`.
+#[derive(Serialize, Deserialize, Default)]
+pub(super) struct Profile {
+    /// `friendRequestReception`, `friends`, `presence`, `personalAnalytics`, `personalNotification`.
+    #[serde(default)]
+    pub(super) permissions: BTreeMap<String, Value>,
+    /// The console's own profile blob (`extras.self.nxAccount`), given back as sent.
+    #[serde(default)]
+    nx_account: String,
+}
+
 /// A code from the sign-in page, waiting to be swapped for tokens.
 #[derive(Serialize, Deserialize)]
 pub(super) struct NaCode {
@@ -77,12 +95,36 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/connect/1.0.0/api/token", post(na_token))
         .route("/1.0.0/certificates", get(certificates))
         .route("/2.0.0/users/me", get(users_me))
-        .route("/1.0.0/users", post(create_user))
+        .route("/1.0.0/users", post(create_user).get(super::baas_friends::search))
         .route("/1.0.0/federation", post(federation))
         .route("/1.0.0/users/{id}", get(get_user).patch(patch_user))
         .route("/1.0.0/users/{id}/link", post(link_user))
-        .route("/1.0.0/devices/snapshot", post(devices_snapshot))
-        .route("/1.0.0/push_channels/{user}/{device}", put(push_channel))
+        .route("/1.0.0/users/{id}/unlink", post(unlink_user))
+        .route("/1.0.0/users/{id}/device_accounts/{device}", patch(device_presence).delete(delete_device))
+        .route("/1.0.0/users/{id}/device_histories", get(|| async { Json(json!({ "count": 0, "deviceHistories": [] })) }))
+        .route("/1.0.0/users/{id}/generate_code", post(generate_code))
+        .route("/1.0.0/image_upload", post(image_upload).layer(DefaultBodyLimit::max(4 << 20)))
+        .route("/1.0.0/devices/me/delete", post(|| async { Json(json!({})) }))
+        // `any`: the wiki does not know the method, and a 405 stops the link.
+        .route("/1.0.0/devices/snapshot", any(devices_snapshot))
+        .route("/1.0.0/push_channels/{user}/{device}", any(push_channel))
+        // Asked around the sign-in page. Rustendo has no terms to agree to.
+        .route("/2.0.0/agreements", get(|| async { Json(json!({ "agreements": [] })) }).post(|| async { StatusCode::NO_CONTENT }))
+        .route("/connect/1.0.0/term_confirm", any(|| async { Json(json!({ "status": 200 })) }))
+        // `capi.lp1.op2.nintendo.net`: every account counts as a Nintendo Switch Online member.
+        .route("/v1/users/{id}/membership", get(|| async { Json(json!({ "membership": membership() })) }))
+        .route("/v1/users/{id}/memberships", get(memberships))
+}
+
+/// Active, for a year from now.
+fn membership() -> Value {
+    json!({ "active": true, "expires_at": now() + 365 * 86400 })
+}
+
+/// `default` is Nintendo Switch Online, `ex` its Expansion Pack.
+async fn memberships(Path(id): Path<String>) -> Json<Value> {
+    let item = |context: &str| json!({ "context": context, "membership": membership(), "user_id": id });
+    Json(json!({ "count": 2, "items": [item("ex"), item("default")], "total": 2 }))
 }
 
 /// The console asks which of its users still exist. Never report one deleted: an id we do not know
@@ -121,9 +163,12 @@ fn hex16() -> String {
 
 /// A device-account password: 40 random alphanumeric characters (BAAS-Server wiki). The console
 /// validates this format and rejects (2124-3121) a device account whose password is not 40 [A-Za-z0-9].
+///
+/// Hex digits only: OpenPak found that the account module writes the profile's local record only for
+/// a 40-hex-digit password, and only once. A profile linked without that record never publishes
+/// presence nor takes notifications until it is unlinked and linked again.
 fn device_password() -> String {
-    const CS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    random_bytes(40).iter().map(|b| CS[*b as usize % CS.len()] as char).collect()
+    random_bytes(20).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn esc(s: &str) -> String {
@@ -186,9 +231,16 @@ async fn authorize_submit(
     headers: HeaderMap,
     uri: axum::http::Uri,
     Query(q): Query<HashMap<String, String>>,
-    Form(f): Form<SignIn>,
+    body: Bytes,
 ) -> Response {
     let query = uri.query().unwrap_or("");
+    let form = body_fields(&headers, &body);
+    if field(&form, "prompt") == "none" {
+        return silent_authorize(&app, &headers, &form);
+    }
+    let Ok(f) = serde_urlencoded::from_bytes::<SignIn>(&body) else {
+        return (StatusCode::BAD_REQUEST, page(query, "Enter your username and password.")).into_response();
+    };
     let redirect = field(&q, "redirect_uri");
     if !console_redirect(redirect) {
         tracing::warn!(target: "nalink", redirect, "authorize: refused redirect");
@@ -201,16 +253,9 @@ async fn authorize_submit(
         Ok(pid) => pid,
         Err(msg) => return (StatusCode::UNAUTHORIZED, page(query, msg)).into_response(),
     };
-    let code = random_token(32);
-    let challenge = [field(&q, "session_token_code_challenge"), field(&q, "code_challenge")].concat();
-    let saved = app.db.write(|d| {
-        let t = now();
-        d.na_codes.retain(|_, c| c.exp > t);
-        d.na_codes.insert(token_key(&code), NaCode { pid, client_id: field(&q, "client_id").into(), challenge, exp: t + CODE_TTL });
-    });
-    if saved.is_err() {
+    let Some(code) = new_code(&app, pid, &q) else {
         return (StatusCode::INTERNAL_SERVER_ERROR, page(query, "Something went wrong. Try again.")).into_response();
-    }
+    };
     // The phone apps get `session_token_code` in the fragment; a plain OAuth `code` goes in the
     // query unless the client asked for response_mode=fragment.
     let state = oauth::percent_encode(field(&q, "state"));
@@ -223,6 +268,44 @@ async fn authorize_submit(
     };
     tracing::info!(target: "nalink", pid, response_type, redirect, "authorize: signed in");
     Redirect::to(&target).into_response()
+}
+
+/// A one-time code for `pid`, tied to the request's client and PKCE challenge.
+fn new_code(app: &App, pid: u64, q: &HashMap<String, String>) -> Option<String> {
+    let code = random_token(32);
+    let challenge = [field(q, "session_token_code_challenge"), field(q, "code_challenge")].concat();
+    let saved = app.db.write(|d| {
+        let t = now();
+        d.na_codes.retain(|_, c| c.exp > t);
+        d.na_codes.insert(token_key(&code), NaCode { pid, client_id: field(q, "client_id").into(), challenge, exp: t + CODE_TTL });
+    });
+    saved.is_ok().then_some(code)
+}
+
+/// `POST /connect/1.0.0/authorize` with `prompt=none`: the console signs a linked user in to another
+/// client (a game, a system applet) with the access token it holds, showing no page. The answer is
+/// in the redirect's fragment.
+fn silent_authorize(app: &App, headers: &HeaderMap, f: &HashMap<String, String>) -> Response {
+    let account = bearer(headers).and_then(|t| app.keys.verify(t, "na_access")).and_then(|c| usable(app, c.pid?));
+    let Some((a, na)) = account else {
+        return na_error(StatusCode::UNAUTHORIZED, "login_required", "sign in first");
+    };
+    let (redirect, client) = (field(f, "redirect_uri"), field(f, "client_id"));
+    if !console_redirect(redirect) {
+        return na_error(StatusCode::BAD_REQUEST, "invalid_request", "redirect_uri");
+    }
+    let Some(code) = new_code(app, a.pid, f) else {
+        return na_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "saving the code failed");
+    };
+    let mut target = format!("{redirect}#state={}&session_state={}&code={code}", oauth::percent_encode(field(f, "state")), random_token(16));
+    if field(f, "response_type").contains("id_token") {
+        match na_id_token(app, &na, client, a.pid, IdTokenFor::Code { code: &code, nonce: field(f, "nonce") }) {
+            Ok(t) => target += &format!("&id_token={t}"),
+            Err(e) => return ApiError::from(e).into_response(),
+        }
+    }
+    tracing::info!(target: "nalink", pid = a.pid, client, redirect, "authorize: silent sign-in");
+    (StatusCode::FOUND, [(header::LOCATION, target)]).into_response()
 }
 
 /// The website's sign-in rules: username, password, lock-outs, ban, 2FA, verified email.
@@ -335,7 +418,7 @@ async fn na_token(State(app): S, headers: HeaderMap, body: Bytes) -> Response {
             "token_type": "Bearer",
             "expires_in": NA_ACCESS_TTL,
             "access_token": access.clone(),
-            "id_token": na_id_token(&app, &na, &client, pid, &access)?,
+            "id_token": na_id_token(&app, &na, &client, pid, IdTokenFor::Access(&access))?,
             "scope": NX_SCOPES,
         });
         if new_session {
@@ -352,19 +435,36 @@ async fn na_token(State(app): S, headers: HeaderMap, body: Bytes) -> Response {
     }
 }
 
+/// What an NA id_token is returned with, which decides the hash that ties it to the reply.
+enum IdTokenFor<'a> {
+    Access(&'a str),
+    /// A game rejects the token (2124-0041) without the code's hash and the nonce it sent.
+    Code { code: &'a str, nonce: &'a str },
+}
+
 /// The OpenID Connect id_token the account applet validates. `iss`/`jku` name the issuer and its
 /// key set so the console can verify the signature (a kid/issuer mismatch is 2124-312x), and
-/// `at_hash` ties the token to the access token returned with it. It also carries the `typ`/`pid`
+/// `at_hash` (or `c_hash`) ties the token to the access token (or code) returned with it. It also carries the `typ`/`pid`
 /// that `federation` reads when the console later hands this id_token to BaaS.
-fn na_id_token(app: &App, na: &str, client: &str, pid: u64, access_token: &str) -> anyhow::Result<String> {
+fn na_id_token(app: &App, na: &str, client: &str, pid: u64, with: IdTokenFor) -> anyhow::Result<String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
-    let at_hash = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&sha2::Sha256::digest(access_token.as_bytes())[..16]);
+    let half_hash = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&sha2::Sha256::digest(s.as_bytes())[..16]);
+    let mut claims = json!({
+        "iss": NA_ISSUER, "aud": client, "sub": na,
+        "iat": now, "exp": now + NA_ACCESS_TTL, "jti": random_token(16),
+        "typ": "na_id_token", "pid": pid,
+    });
+    match with {
+        IdTokenFor::Access(token) => claims["at_hash"] = json!(half_hash(token)),
+        IdTokenFor::Code { code, nonce } => {
+            claims["c_hash"] = json!(half_hash(code));
+            if !nonce.is_empty() {
+                claims["nonce"] = json!(nonce);
+            }
+        }
+    }
     app.keys.sign_value(
-        &json!({
-            "iss": NA_ISSUER, "aud": client, "sub": na,
-            "iat": now, "exp": now + NA_ACCESS_TTL, "jti": random_token(16),
-            "typ": "na_id_token", "pid": pid, "at_hash": at_hash,
-        }),
+        &claims,
         Some(&format!("{NA_ISSUER}/1.0.0/certificates")),
         Some(NA_KID),
     )
@@ -427,7 +527,23 @@ async fn users_me(State(app): S, headers: HeaderMap) -> ApiResult<Json<Value>> {
 
 /// BaaS user object (kinnay's wiki, BAAS Server). `device` is shown with its password only on
 /// creation.
-fn user_json(app: &App, pid: Option<u64>, user_id: &str, created: u64, new_device: Option<(&str, &str)>) -> Value {
+/// The website's avatar render key (base64url JSON of the layer ids and the nickname): the default
+/// render (name gradient + initials) matches the site's Avatar component.
+pub(super) fn avatar_token(a: Option<&Account>) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        json!({
+            "b": a.and_then(|a| a.avatar.background.as_deref()),
+            "i": a.and_then(|a| a.avatar.icon.as_deref()),
+            "f": a.and_then(|a| a.avatar.frame.as_deref()),
+            "n": a.map_or("", |a| a.username.as_str()),
+        })
+        .to_string(),
+    )
+}
+
+pub(super) const CDN_IMAGE: &str = "https://cdn-image-e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com";
+
+pub(super) fn user_json(app: &App, pid: Option<u64>, user_id: &str, created: u64, new_device: Option<(&str, &str)>) -> Value {
     let linked = pid.and_then(|pid| app.db.read(|d| d.accounts.get(&pid).map(|a| (a.clone(), na_id(a)))));
     let country = linked.as_ref().map_or("", |(a, _)| a.country.as_str()).to_string();
     // A linked user's createdAt is the account's real age, not now: the console reads this to tell a
@@ -439,7 +555,8 @@ fn user_json(app: &App, pid: Option<u64>, user_id: &str, created: u64, new_devic
             a.username.clone(),
             json!({
                 "nintendoAccount": { "id": na, "createdAt": a.created, "updatedAt": a.created },
-                "friendCode": { "id": a.friend_code, "regenerable": false, "regenerableAt": 0, "createdAt": a.created, "updatedAt": a.created },
+                // Dashed, no SW- (the form the console searches with: filter.links.friendCode.id.$in=1234-5678-9012).
+                "friendCode": { "id": format_code(&a.friend_code)[3..].to_string(), "regenerable": false, "regenerableAt": 0, "createdAt": a.created, "updatedAt": a.created },
             }),
         ),
         None => (user_id.to_string(), String::new(), json!({})),
@@ -449,18 +566,14 @@ fn user_json(app: &App, pid: Option<u64>, user_id: &str, created: u64, new_devic
     // "add account", so always serve a URL (a default one when the account kept its default avatar).
     // The website composites the avatar layers; the token carries them plus the nickname so the
     // default render (name gradient + initials) matches the site's Avatar component.
-    let thumb = linked.as_ref().map(|(a, _)| &a.avatar);
-    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
-        json!({
-            "b": thumb.and_then(|x| x.background.as_deref()),
-            "i": thumb.and_then(|x| x.icon.as_deref()),
-            "f": thumb.and_then(|x| x.frame.as_deref()),
-            "n": nickname.as_str(),
-        })
-        .to_string(),
-    );
-    let thumb1 = format!("{}/icons/avatar/256/{token}", app.base_url);
-    let thumb2 = format!("{}/icons/avatar/512/{token}", app.base_url);
+    // Served from Nintendo's image CDN host (Core proxies the website's render, baas_friends::avatar):
+    // the friends module shows "?" for a friend whose icon is on any other host. The URL stays short,
+    // `/1/<user id>-<fingerprint>`: the console keeps only 127 characters of it, which cut the old
+    // token-in-the-URL form off mid-token. The fingerprint changes the URL when the avatar changes.
+    let digest = sha2::Sha256::digest(avatar_token(linked.as_ref().map(|(a, _)| a)).as_bytes());
+    let fp = format!("{:02x}{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2], digest[3]);
+    let thumb1 = format!("{CDN_IMAGE}/1/{id}-{fp}");
+    let thumb2 = format!("{CDN_IMAGE}/2/{id}-{fp}");
     let mut devices: Vec<Value> = match pid {
         Some(pid) => app.db.read(|d| d.device_accounts.iter().filter(|(_, v)| v.pid == Some(pid)).map(|(k, _)| json!({ "id": k })).collect()),
         None => Vec::new(),
@@ -472,7 +585,19 @@ fn user_json(app: &App, pid: Option<u64>, user_id: &str, created: u64, new_devic
     // "Register a profile" is an import: the console restores the profile from extras.self.nxAccount.
     // A bare self (no blob) fails and the console reports the account was never used on a Switch. Mint
     // a structurally valid blob (magic 01606150 + base64 of 168 bytes, first 16 a non-zero id).
-    let self_extras = if linked.is_some() {
+    // The console's own blob is given back once it has sent one.
+    let (mut permissions, nx_account, friends_at) = pid
+        .and_then(|pid| {
+            app.db.read(|d| {
+                let p = d.baas_profiles.get(&pid);
+                Some((p.map(|p| p.permissions.clone()).unwrap_or_default(), p.map(|p| p.nx_account.clone()).unwrap_or_default(), d.friends_updated.get(&pid).copied()))
+            })
+        })
+        .unwrap_or_default();
+    let mut permission = |name: &str, default: Value| permissions.remove(name).unwrap_or(default);
+    let self_extras = if !nx_account.is_empty() {
+        json!({ "nxAccount": nx_account, "isMediaUploaded": true })
+    } else if linked.is_some() {
         let mut b = [0u8; 168];
         b[..16].copy_from_slice(&sha2::Sha256::digest(format!("nxAccount:{id}").as_bytes())[..16]);
         json!({ "nxAccount": format!("01606150{}", base64::engine::general_purpose::STANDARD.encode(b)), "isMediaUploaded": true })
@@ -488,8 +613,10 @@ fn user_json(app: &App, pid: Option<u64>, user_id: &str, created: u64, new_devic
         "thumbnailUrl": thumb1, "thumbnail2Url": thumb2, "thumbnailUploadedAt": created_at,
         "deviceAccounts": devices, "links": links,
         "permissions": {
-            "personalAnalytics": true, "personalNotification": true, "friendRequestReception": true,
-            "friends": "EVERYONE", "presence": "FRIENDS",
+            "personalAnalytics": permission("personalAnalytics", json!(true)),
+            "personalNotification": permission("personalNotification", json!(true)),
+            "friendRequestReception": permission("friendRequestReception", json!(true)),
+            "friends": permission("friends", json!("EVERYONE")), "presence": permission("presence", json!("FRIENDS")),
             "presenceUpdatedAt": created, "personalAnalyticsUpdatedAt": created, "personalNotificationUpdatedAt": created,
         },
         "extras": { "self": self_extras, "favoriteFriends": {}, "friends": {}, "foaf": {}, "everyone": {} },
@@ -498,30 +625,48 @@ fn user_json(app: &App, pid: Option<u64>, user_id: &str, created: u64, new_devic
             "extras": { "self": {}, "favoriteFriends": {}, "friends": {}, "foaf": {}, "everyone": {} },
             "updatedAt": created, "logoutAt": 0,
         },
-        "deleted": false, "blocksUpdatedAt": created_at, "friendsUpdatedAt": created_at,
+        "deleted": false, "blocksUpdatedAt": created_at, "friendsUpdatedAt": friends_at.unwrap_or(created_at),
         "createdAt": created_at, "updatedAt": created,
     })
 }
 
-fn app_client(app: &App, headers: &HeaderMap) -> ApiResult<Claims> {
-    bearer(headers).and_then(|t| app.keys.verify(t, "baas_app")).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "invalid_token"))
+fn app_client(app: &App, headers: &HeaderMap, uri: &Uri) -> Result<Claims, Response> {
+    bearer(headers).and_then(|t| app.keys.verify(t, "baas_app")).ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "invalid_token", "Token is invalid", uri))
 }
 
 /// New BaaS user for a console profile: one device account, not yet linked.
-async fn create_user(State(app): S, headers: HeaderMap) -> ApiResult<Response> {
-    app_client(&app, &headers)?;
+async fn create_user(State(app): S, uri: Uri, headers: HeaderMap) -> Reply {
+    app_client(&app, &headers, &uri)?;
     let (device, password, user_id, t) = (hex16(), device_password(), hex16(), now());
-    app.db.write(|d| d.device_accounts.insert(device.clone(), DeviceAccount { password: token_key(&password), user_id: user_id.clone(), pid: None, created: t }))?;
+    app.db.write(|d| d.device_accounts.insert(device.clone(), DeviceAccount { password: token_key(&password), user_id: user_id.clone(), pid: None, created: t })).map_err(internal(&uri))?;
     let body = user_json(&app, None, &user_id, t, Some((&device, &password)));
-    tracing::info!(target: "nalink", device, user_id, body = %body, "baas: user created");
+    tracing::info!(target: "nalink", device, user_id, "baas: user created");
     Ok((StatusCode::CREATED, [(header::LOCATION, format!("/1.0.0/users/{user_id}"))], Json(body)).into_response())
 }
 
 /// `/1.0.0/login` for a console's device account: (pid if linked, BaaS user id, created).
+///
+/// A device account never seen here (a profile that was linked at Nintendo or another network, as
+/// on an emuMMC copied from the system) becomes a new unlinked user with the password it came with.
+/// Refused, such a profile could neither sign in nor be unlinked to link it to Rustendo.
 pub(super) fn device_login(app: &App, id: &str, password: &str) -> Option<(Option<u64>, String, u64)> {
-    app.db.read(|d| {
-        d.device_accounts.get(&id.to_ascii_lowercase()).filter(|a| ct_eq(&a.password, &token_key(password))).map(|a| (a.pid, a.user_id.clone(), a.created))
-    })
+    let id = id.to_ascii_lowercase();
+    let found = app.db.read(|d| match d.device_accounts.get(&id) {
+        Some(a) => Err(ct_eq(&a.password, &token_key(password)).then(|| (a.pid, a.user_id.clone(), a.created))),
+        // A website id with a wrong password, or a device account deleted here, stays refused.
+        None => Ok(!d.gone_devices.contains(&id) && !d.accounts.values().any(|a| a.baas_id.eq_ignore_ascii_case(&id))),
+    });
+    match found {
+        Err(known) => known,
+        Ok(new) if new && id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) && (20..=128).contains(&password.len()) => {
+            let (user_id, t) = (hex16(), now());
+            tracing::info!(target: "nalink", device = id, user_id, "baas: device account from another network taken in");
+            let account = DeviceAccount { password: token_key(password), user_id: user_id.clone(), pid: None, created: t };
+            // `or_insert`: a second login racing this one must not replace it.
+            app.db.write(|d| d.device_accounts.entry(id).or_insert(account).user_id == user_id).ok()?.then_some((None, user_id, t))
+        }
+        Ok(_) => None,
+    }
 }
 
 /// Login reply: tokens plus the user. Unlinked users get tokens without a pid, which game servers
@@ -549,38 +694,42 @@ fn baas_id_token(app: &App, sub: &str, device_id: &str, pid: Option<u64>) -> any
     )
 }
 
-pub(super) fn login_reply(app: &App, pid: Option<u64>, user_id: &str, device_id: &str, created: u64, aud: &str) -> ApiResult<Json<Value>> {
+pub(super) fn login_reply(app: &App, pid: Option<u64>, user_id: &str, device_id: &str, created: u64, aud: &str, uri: &Uri) -> Result<Json<Value>, Response> {
     if let Some(pid) = pid {
         let (banned, verified) = app.db.read(|d| d.accounts.get(&pid).map(|a| (a.banned || a.locked, a.email_verified))).unwrap_or((true, false));
         if banned {
-            return Err(err(StatusCode::FORBIDDEN, "this account is suspended"));
+            return Err(fail(StatusCode::FORBIDDEN, "banned_user", "This account is suspended", uri));
         }
         if app.require_verified_email && !verified {
-            return Err(err(StatusCode::FORBIDDEN, "verify your email address on the website first"));
+            return Err(fail(StatusCode::FORBIDDEN, "forbidden", "Verify your email address on the website first", uri));
         }
     }
     let user = user_json(app, pid, user_id, created, None);
-    tracing::info!(target: "nalink", body = %user, "login/federation user");
     let sub = user["id"].as_str().unwrap_or(user_id).to_string();
-    let id_token = baas_id_token(app, &sub, device_id, pid)?;
-    let access = app.keys.sign(&Claims::new("baas_access", &sub, aud, TOKEN_TTL, pid), None)?;
+    let sign = || -> anyhow::Result<(String, String)> {
+        // The access token names its device account: unlinking is about that one, not the user's others.
+        let mut access = serde_json::to_value(Claims::new("baas_access", &sub, aud, TOKEN_TTL, pid))?;
+        access["bs:did"] = json!(device_id.to_ascii_lowercase());
+        Ok((baas_id_token(app, &sub, device_id, pid)?, app.keys.sign_value(&access, None, None)?))
+    };
+    let (id_token, access) = sign().map_err(internal(uri))?;
     Ok(Json(json!({ "idToken": id_token, "accessToken": access, "tokenType": "Bearer", "expiresIn": TOKEN_TTL, "user": user })))
 }
 
 /// The pid an NA id_token from `/connect/1.0.0/api/token` names.
-fn na_pid(app: &App, f: &HashMap<String, String>) -> ApiResult<u64> {
+fn na_pid(app: &App, f: &HashMap<String, String>, uri: &Uri) -> Result<u64, Response> {
     app.keys
         .verify(field(f, "idToken"), "na_id_token")
         .and_then(|c| c.pid)
-        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "invalid_idp_account"))
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "invalid_idp_account", "Invalid IdP Account", uri))
 }
 
 /// Sign in with the Nintendo Account id_token: the device account (made here or unknown to us)
 /// joins that Rustendo account.
-async fn federation(State(app): S, headers: HeaderMap, Form(f): Fields) -> ApiResult<Json<Value>> {
+async fn federation(State(app): S, uri: Uri, headers: HeaderMap, Form(f): Fields) -> Result<Json<Value>, Response> {
     tracing::info!(target: "nalink", fields = ?f.keys().collect::<Vec<_>>(), "baas: federation");
-    let client = app_client(&app, &headers)?;
-    let pid = na_pid(&app, &f)?;
+    let client = app_client(&app, &headers, &uri)?;
+    let pid = na_pid(&app, &f, &uri)?;
     let (id, password) = (field(&f, "id").to_ascii_lowercase(), field(&f, "password"));
     let t = now();
     if !id.is_empty() {
@@ -592,63 +741,192 @@ async fn federation(State(app): S, headers: HeaderMap, Form(f): Fields) -> ApiRe
             }
             None => {
                 d.device_accounts.insert(id.clone(), DeviceAccount { password: token_key(password), user_id: hex16(), pid: Some(pid), created: t });
+                d.gone_devices.remove(&id);
                 true
             }
-        })?;
+        }).map_err(internal(&uri))?;
         if !joined {
-            return Err(err(StatusCode::BAD_REQUEST, "invalid_device_account"));
+            return Err(fail(StatusCode::BAD_REQUEST, "invalid_device_account", "Invalid Device Account", &uri));
         }
     }
     tracing::info!(target: "nalink", pid, device = id, "baas: federation linked");
-    login_reply(&app, Some(pid), "", &id, t, &client.aud)
+    login_reply(&app, Some(pid), "", &id, t, &client.aud, &uri)
 }
 
 /// User token from `/1.0.0/login` -> (pid, BaaS user id it was issued for).
-fn user_token(app: &App, headers: &HeaderMap) -> ApiResult<(Option<u64>, String)> {
+pub(super) fn user_token(app: &App, headers: &HeaderMap) -> ApiResult<(Option<u64>, String)> {
     bearer(headers)
         .and_then(|t| app.keys.verify(t, "baas_access"))
         .map(|c| (c.pid, c.sub))
         .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "invalid_token"))
 }
 
-/// Link the logged-in BaaS user to the Nintendo Account (Rustendo account) in the id_token.
-async fn link_user(State(app): S, headers: HeaderMap, Path(id): Path<String>, Form(f): Fields) -> ApiResult<Json<Value>> {
+/// The device account a verified access token was issued to (tokens from before it was named: none).
+fn token_device(headers: &HeaderMap) -> Option<String> {
+    let payload = bearer(headers)?.split('.').nth(1)?;
+    let claims: Value = serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload).ok()?).ok()?;
+    claims["bs:did"].as_str().filter(|d| !d.is_empty()).map(str::to_string)
+}
+
+/// The caller as user `id`: (pid, device account). A linked user answers to the account's BaaS id and
+/// to the id its profile was created with, which is the one a console keeps when linking stopped
+/// halfway on its side.
+pub(super) fn own_user(app: &App, headers: &HeaderMap, id: &str, uri: &Uri) -> Result<(Option<u64>, Option<String>), Response> {
+    let (pid, sub) = user_token(app, headers).map_err(|_| fail(StatusCode::UNAUTHORIZED, "invalid_token", "Token is invalid", uri))?;
+    let device = token_device(headers);
+    let created_as = || device.as_ref().is_some_and(|dev| app.db.read(|d| d.device_accounts.get(dev).is_some_and(|a| a.user_id.eq_ignore_ascii_case(id))));
+    if sub.eq_ignore_ascii_case(id) || created_as() {
+        Ok((pid, device))
+    } else {
+        Err(fail(StatusCode::FORBIDDEN, "insufficient_scope", "Token is insufficient", uri))
+    }
+}
+
+/// Link the logged-in BaaS user to the Nintendo Account (Rustendo account) in the id_token. Linking
+/// again, to the same account or another, moves this device account.
+async fn link_user(State(app): S, uri: Uri, headers: HeaderMap, Path(id): Path<String>, Form(f): Fields) -> Result<Json<Value>, Response> {
     tracing::info!(target: "nalink", id, fields = ?f.keys().collect::<Vec<_>>(), "baas: link");
-    let (token_pid, sub) = user_token(&app, &headers)?;
-    if !sub.eq_ignore_ascii_case(&id) {
-        return Err(err(StatusCode::FORBIDDEN, "insufficient_scope"));
-    }
-    let pid = na_pid(&app, &f)?;
-    if token_pid.is_some_and(|p| p != pid) {
-        return Err(err(StatusCode::CONFLICT, "user_link_already_exists"));
-    }
-    let created = app.db.write(|d| {
-        let mut created = None;
-        for a in d.device_accounts.values_mut().filter(|a| a.user_id.eq_ignore_ascii_case(&id)) {
-            a.pid = Some(pid);
-            created = Some(a.created);
-        }
-        created
-    })?;
-    let created = created.ok_or_else(|| err(StatusCode::NOT_FOUND, "resource_is_not_found"))?;
+    let (token_pid, device) = own_user(&app, &headers, &id, &uri)?;
+    let pid = na_pid(&app, &f, &uri)?;
+    let created = app
+        .db
+        .write(|d| {
+            let mut created = None;
+            for (dev, a) in d.device_accounts.iter_mut() {
+                if device.as_ref().map_or(a.user_id.eq_ignore_ascii_case(&id), |x| x == dev) {
+                    a.pid = Some(pid);
+                    created = Some(a.created);
+                }
+            }
+            created
+        })
+        .map_err(internal(&uri))?;
+    // No device account: the id and password shown on the website, which belong to that account already.
+    let created = created.or_else(|| (token_pid == Some(pid)).then(now)).ok_or_else(|| fail(StatusCode::CONFLICT, "user_link_already_exists", "User link already exists", &uri))?;
     tracing::info!(target: "nalink", pid, id, "baas: linked");
     Ok(Json(user_json(&app, Some(pid), &id, created, None)))
 }
 
-async fn get_user(State(app): S, headers: HeaderMap, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    let (pid, sub) = user_token(&app, &headers)?;
-    if !sub.eq_ignore_ascii_case(&id) {
-        return Err(err(StatusCode::FORBIDDEN, "insufficient_scope"));
+/// `POST /1.0.0/users/{id}/unlink`: the console removes the Nintendo Account from the profile. Only
+/// the caller's device account leaves; the account's other consoles stay linked. The path's id is
+/// not checked, as a profile from another network still names its user there.
+async fn unlink_user(State(app): S, uri: Uri, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Value>, Response> {
+    let (pid, sub) = user_token(&app, &headers).map_err(|_| fail(StatusCode::UNAUTHORIZED, "invalid_token", "Token is invalid", &uri))?;
+    let device = token_device(&headers).unwrap_or_default();
+    let user = app
+        .db
+        .write(|d| {
+            d.device_accounts.get_mut(&device).map(|a| {
+                a.pid = None;
+                (a.user_id.clone(), a.created)
+            })
+        })
+        .map_err(internal(&uri))?;
+    tracing::info!(target: "nalink", id, device, found = user.is_some(), "baas: unlinked");
+    if let Some(pid) = pid {
+        console_presence::withdraw(&app, pid, &device, false);
     }
+    let (user_id, created) = user.unwrap_or((sub, now()));
+    Ok(Json(user_json(&app, None, &user_id, created, None)))
+}
+
+/// `DELETE /1.0.0/users/{id}/device_accounts/{device}`: the console drops the profile's sign-in. Only
+/// the caller's own device account.
+async fn delete_device(State(app): S, uri: Uri, headers: HeaderMap, Path((_, device)): Path<(String, String)>) -> Reply {
+    let (pid, _) = user_token(&app, &headers).map_err(|_| fail(StatusCode::UNAUTHORIZED, "invalid_token", "Token is invalid", &uri))?;
+    let device = device.to_ascii_lowercase();
+    if token_device(&headers).as_ref() != Some(&device) {
+        return Err(fail(StatusCode::FORBIDDEN, "insufficient_scope", "Token is insufficient", &uri));
+    }
+    app.db.write(|d| d.device_accounts.remove(&device)).map_err(internal(&uri))?;
+    if let Some(pid) = pid {
+        console_presence::withdraw(&app, pid, &device, false);
+    }
+    tracing::info!(target: "nalink", device, "baas: device account deleted");
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `PATCH /1.0.0/users/{id}/device_accounts/{device}`: presence over REST, a JSON patch. Consoles send
+/// it up the frontline instead (penne.rs); emulators use this.
+async fn device_presence(State(app): S, uri: Uri, headers: HeaderMap, Path((id, device)): Path<(String, String)>, body: Bytes) -> Reply {
+    let (pid, _) = own_user(&app, &headers, &id, &uri)?;
+    let ops: Vec<Value> = serde_json::from_slice(&body).unwrap_or_default();
+    let claim = console_presence::Claim::from_patch(&ops).ok_or_else(|| fail(StatusCode::BAD_REQUEST, "invalid_params", "Invalid Params", &uri))?;
+    if let Some(pid) = pid {
+        console_presence::publish(&app, pid, &device.chars().take(32).collect::<String>().to_ascii_lowercase(), claim);
+    }
+    Ok(get_user(State(app), uri, headers, Path(id)).await?.into_response())
+}
+
+/// `POST /1.0.0/users/{id}/generate_code`: friend codes do not change on Rustendo (the user object
+/// says `regenerable: false`), so the refusal the console knows for "not now".
+async fn generate_code(uri: Uri) -> Response {
+    fail(StatusCode::UNPROCESSABLE_ENTITY, "friend_code_unregenerable_state", "Friend Code Unregenerable State", &uri)
+}
+
+/// `POST /1.0.0/image_upload`: the profile picture, sent while adding an account (a 404 is 2124-5104).
+/// The picture is not kept, as the website owns avatars; the console needs `content.url`, which it
+/// compares with the user's `thumbnailUrl`, and `content.format` (2124-3121 without them).
+async fn image_upload(State(app): S, uri: Uri, headers: HeaderMap, _body: Bytes) -> Result<Json<Value>, Response> {
+    let (pid, sub) = user_token(&app, &headers).map_err(|_| fail(StatusCode::UNAUTHORIZED, "invalid_token", "Token is invalid", &uri))?;
+    let (id, t) = (hex16(), now());
+    let url = user_json(&app, pid, &sub, t, None)["thumbnailUrl"].clone();
+    Ok(Json(json!({
+        "id": id, "ownerId": sub, "owner": { "id": sub }, "state": "STORED",
+        "content": { "id": id, "width": 256, "height": 256, "format": "jpg", "url": url, "urlExpiresAt": 2147483647 },
+        "createdAt": t, "updatedAt": t,
+    })))
+}
+
+async fn get_user(State(app): S, uri: Uri, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Value>, Response> {
+    let (pid, _) = own_user(&app, &headers, &id, &uri)?;
     let created = pid.and_then(|p| app.db.read(|d| d.accounts.get(&p).map(|a| a.created))).unwrap_or(0);
     Ok(Json(user_json(&app, pid, &id, created, None)))
 }
 
-/// The console syncs its profile here. shortcut: changes are logged and ignored (the website owns
-/// the name); keep the nickname or permissions if players miss them.
-async fn patch_user(State(app): S, headers: HeaderMap, Path(id): Path<String>, body: Bytes) -> ApiResult<Json<Value>> {
-    tracing::info!(target: "nalink", id, body = %String::from_utf8_lossy(&body), "baas: patch user (ignored)");
-    get_user(State(app), headers, Path(id)).await
+/// The console syncs its profile here, as a JSON patch, and fails the sync (2124-3121) unless the
+/// reply repeats what it sent. Permissions and its profile blob are kept.
+///
+/// shortcut: name, country, birthday and picture are repeated once and not kept (the website owns
+/// them); keep them per profile if players miss their console's own.
+async fn patch_user(State(app): S, uri: Uri, headers: HeaderMap, Path(id): Path<String>, body: Bytes) -> Result<Json<Value>, Response> {
+    let (pid, _) = own_user(&app, &headers, &id, &uri)?;
+    let ops: Vec<Value> = serde_json::from_slice(&body).unwrap_or_default();
+    tracing::info!(target: "nalink", id, paths = ?ops.iter().filter_map(|o| o["path"].as_str()).collect::<Vec<_>>(), "baas: patch user");
+    let set = |path: &str| ops.iter().rev().find(|o| o["path"] == path).map(|o| &o["value"]);
+    let mut permissions = BTreeMap::new();
+    for name in ["personalAnalytics", "personalNotification", "friendRequestReception"] {
+        if let Some(v) = set(&format!("/permissions/{name}")).filter(|v| v.is_boolean()) {
+            permissions.insert(name.to_string(), v.clone());
+        }
+    }
+    for (name, known) in [("friends", &["EVERYONE", "FRIENDS", "SELF"][..]), ("presence", &["FRIENDS", "FAVORITE_FRIENDS", "SELF"][..])] {
+        if let Some(v) = set(&format!("/permissions/{name}")).filter(|v| v.as_str().is_some_and(|s| known.contains(&s))) {
+            permissions.insert(name.to_string(), v.clone());
+        }
+    }
+    let nx_account = set("/extras/self/nxAccount").and_then(Value::as_str).filter(|s| s.len() <= 4096);
+    if let Some(pid) = pid.filter(|_| !permissions.is_empty() || nx_account.is_some()) {
+        app.db
+            .write(|d| {
+                let p = d.baas_profiles.entry(pid).or_default();
+                p.permissions.extend(permissions);
+                if let Some(blob) = nx_account {
+                    p.nx_account = blob.into();
+                }
+            })
+            .map_err(internal(&uri))?;
+    }
+    let Json(mut user) = get_user(State(app), uri, headers, Path(id)).await?;
+    for name in ["nickname", "country", "birthday", "thumbnailUrl"] {
+        if let Some(v) = set(&format!("/{name}")).filter(|v| v.is_string()) {
+            user[name] = v.clone();
+        }
+    }
+    if let Some(blob) = nx_account {
+        user["extras"]["self"]["nxAccount"] = json!(blob);
+    }
+    Ok(Json(user))
 }
 
 /// Logs requests nothing answers, so a console's link attempt shows what is still missing.
@@ -659,7 +937,13 @@ pub(super) async fn log_request(req: axum::extract::Request, next: axum::middlew
     if !host.starts_with("fro-") {
         tracing::info!(target: "req", method = %req.method(), host, uri = %req.uri(), "req");
     }
-    next.run(req).await
+    let (method, path) = (req.method().clone(), req.uri().path().to_string());
+    let reply = next.run(req).await;
+    // A console shows a refusal only as an error code, so name the call that got it.
+    if host.contains(".nintendo.") && (reply.status().is_client_error() || reply.status().is_server_error()) {
+        tracing::warn!(target: "nalink", status = reply.status().as_u16(), %method, host, path, "console refused");
+    }
+    reply
 }
 
 pub(super) async fn log_unknown(req: axum::extract::Request) -> Response {
@@ -678,6 +962,16 @@ pub(super) async fn log_unknown(req: axum::extract::Request) -> Response {
     } else {
         StatusCode::NOT_FOUND.into_response()
     }
+}
+
+/// A known path asked with a method it does not take. Without this the router answers a silent 405,
+/// `gw.` included. Suspected cause of 2259-6405 after sign-in (2154-5404 was a 404 the same way).
+pub(super) async fn log_wrong_method(req: axum::extract::Request) -> Response {
+    let mut reply = log_unknown(req).await;
+    if reply.status() == StatusCode::NOT_FOUND {
+        *reply.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
+    }
+    reply
 }
 
 #[cfg(test)]

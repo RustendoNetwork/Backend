@@ -1,8 +1,9 @@
 # Rustendo (public backend)
 
-A free, community-run replacement for the Nintendo Switch online services, written from
-scratch in Rust. This is the self-hosting build: everything needed to run your own Rustendo
-on your own machine or network, with no separate website to set up.
+A free, community-run replacement for the Nintendo Switch online services, written in Rust
+(some parts follow other projects' code, see [Credits](#credits)). This is the self-hosting
+build: everything needed to run your own Rustendo on your own machine or network, with no
+separate website to set up.
 
 What differs from the Rustendo network's own deployment:
 
@@ -49,7 +50,7 @@ One binary, one subcommand per service. `rustendo all` runs `sni-router`, `nncs`
 | `account`    | Accounts, the sign-in page, BaaS login, JWK Set, app API, `/internal/*` for game servers, BCAT | BaaS `[::]:8002`, page and API `127.0.0.1:8080` |
 | `scsi`       | Cloud saves, one archive per account per title | `[::]:8003` |
 | `nncs`       | NAT check for peer-to-peer titles | UDP `10025`, `10125` |
-| `nex-auth` / `nex-secure` | NEX auth and secure servers for one title (`NEX_GAME=acnh` for Animal Crossing: New Horizons, `mk8dx` for Mario Kart 8 Deluxe; see [below](#mario-kart-8-deluxe)) | `[::]:60000` / `[::]:60001` |
+| `nex-auth` / `nex-secure` | NEX auth and secure servers for one title (`NEX_GAME=acnh` for Animal Crossing: New Horizons, `mk8dx` for Mario Kart 8 Deluxe, `ssbu` for Super Smash Bros. Ultimate; see [below](#mario-kart-8-deluxe) and [docs/ssbu.md](docs/ssbu.md)) | `[::]:60000` / `[::]:60001` |
 | `datastore-api` | The games' own APIs and NEX DataStore file transfers (crates/datastore; `acnh-api` still works as its old name); ACNH: see [docs/acnh.md](docs/acnh.md) | `[::]:8004` |
 | `npln`       | NPLN for Switch 2 games; see [docs/npln.md](docs/npln.md) | `[::]:8006` |
 
@@ -121,6 +122,10 @@ own Nintendo Account screen. The account service answers the hosts that flow use
 2. On the console, link the user and sign in with your Rustendo username and password.
 3. The console's BaaS user now belongs to that account: games get id_tokens with its pid.
 
+A linked console also gets its friend list, friend requests (sent by friend code, from the page or
+the console) and friends' presence from this server, pushed over its Penne frontline. Friends'
+icons show the default: the public build has no avatar renderer.
+
 Each request is logged (targets `nalink`, `req`, `sni`), so a link that stops shows the last
 endpoint the console reached. eShop and licence lists are empty, and in-game push (the Penne
 frontline) is held open but sends nothing.
@@ -139,6 +144,16 @@ host's UDP port as the NAT check saw it (`nncs` reports each probe to every
 The game server's address and the NAT check's must be two different IPs (locally `127.0.0.1` and
 `127.0.0.2`); one IP for both fails the NAT check (2618-0201).
 
+## Super Smash Bros. Ultimate
+
+`NEX_GAME=ssbu` on its own `nex-auth` (`NEX_AUTH_LISTEN=[::]:60020`) and `nex-secure` pair.
+`sni-router` sends `g23380901-lp1.s.n.srv.nintendo.net` to `127.0.0.1:60020`; if you set
+`SNI_ROUTES` yourself, put that host before `*.s.n.srv.nintendo.net` (Animal Crossing's).
+Battle Arenas (create, browse, join by five-character ID) and Quickplay are built; Quickplay and
+joining an arena are not yet confirmed with the game. Utility and DataStore calls answer empty, so
+there are no in-game events, shared stages or replays. Tournaments are not built.
+See [docs/ssbu.md](docs/ssbu.md).
+
 ## Security notes
 
 - This build is made for a home or LAN server. The page listens on loopback by default; to
@@ -152,6 +167,21 @@ The game server's address and the NAT check's must be two different IPs (locally
 ## Credits
 
 - DevilsAvocado: Dream Suite address search (`q[id]` on `GET dream_lands`).
+- [SmashNet](https://github.com/lofyisback-web/citron-nextendo-android) (Copyright (C) 2026 SmashNet
+  contributors, AGPL-3.0-or-later): the Super Smash Bros. Ultimate support is adapted from its server,
+  which builds on [Pretendo Network](https://github.com/PretendoNetwork)'s NEX libraries (AGPL-3.0).
+- OpenPak (Copyright the OpenPak contributors, AGPL-3.0-only),
+  [nx-baas](https://github.com/openpak/nx-baas) and [nx-penne](https://github.com/openpak/nx-penne).
+  Written again in Rust from reading their source, in `crates/rustendo/src/account/`:
+  - `console_presence.rs`: the presence model and the `presence_updated` event.
+  - `penne.rs`, `penne_proto.rs`: the `PowerState` and `DAPresence` frames, and what a friend event must carry.
+  - `nalink.rs`: the device account password format, taking in device accounts from another network,
+    unlinking, silent authorize, image upload, the profile sync reply and the membership replies.
+  - `baas_friends.rs`: the friend-code query, blocks and friend settings.
+  - `npln.rs`, `vermillion.rs`: account links answering any method, and the family and nearby-console replies.
+
+  Also from OpenPak's [switch-nex](https://github.com/openpak/switch-nex) (AGPL-3.0-only): the shapes of
+  Super Smash Bros. Ultimate's DataStore answers and its queue answer, in `crates/nex/src/secure.rs`.
 
 ## License
 

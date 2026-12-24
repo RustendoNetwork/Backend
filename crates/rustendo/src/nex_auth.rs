@@ -5,7 +5,8 @@
 //! WebSocket, needs `NEX_CERT_FILE`/`NEX_KEY_FILE`) or `udp` (PRUDP v1).
 //! One process per title, since each title has its own access key and secure server.
 //! `NEX_GAME=acnh` fills in Animal Crossing: New Horizons' access key and title id, `NEX_GAME=mk8dx`
-//! Mario Kart 8 Deluxe's (4.0.1, NEX 4.0.0, game server `g2b309e01-lp1.s.n.srv.nintendo.net`).
+//! Mario Kart 8 Deluxe's (4.0.1, NEX 4.0.0, game server `g2b309e01-lp1.s.n.srv.nintendo.net`), `NEX_GAME=ssbu`
+//! Super Smash Bros. Ultimate's (13.0.5, game server `g23380901-lp1.s.n.srv.nintendo.net`).
 
 use crate::{
     http::tls_acceptor,
@@ -60,7 +61,10 @@ pub(crate) fn log_call(name: &str, addr: std::net::SocketAddr, pid: u64, msg: &[
         // shortcut: Dodo searches (109/52) are logged too until a live search is confirmed to match.
         // shortcut: NAT traversal (3/x: probes, results, properties) too, until a live visit works.
         let dodo_search = matches!((req.protocol, req.method), (109, 52) | (109, 51) | (109, 38) | (3, _));
-        if (outcome.starts_with("ERROR") || dodo_search) && req.protocol != 10 /* TicketGranting */ {
+        // shortcut: Super Smash Bros. Ultimate's undocumented Utility and DataStore calls too (no other title
+        // has these numbers), until Quickplay is confirmed to work.
+        let smash = matches!((req.protocol, req.method), (110, 9..=11) | (115, 47..));
+        if (outcome.starts_with("ERROR") || dodo_search || smash) && req.protocol != 10 /* TicketGranting */ {
             let hex: String = req.params.iter().take(1024).map(|b| format!("{b:02x}")).collect();
             let answer = reply.as_ref().map_or(0, Vec::len);
             tracing::info!("{name} {}/{} params ({} bytes, answer {answer} bytes): {hex}", req.protocol, req.method, req.params.len());
@@ -90,7 +94,9 @@ pub(crate) async fn serve_websocket(name: &str, listen: &str, service: Arc<Servi
         let (tcp, peer) = match listener.accept().await {
             Ok(c) => c,
             Err(e) => {
+                // Out of file handles and the like: back off rather than spin on the error.
                 tracing::warn!("{name} accept: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
         };
@@ -116,6 +122,8 @@ fn preset(name: &str) -> Option<&'static str> {
         ("acnh", "NEX_TITLE_ID") => Some("01006F8002326000"),
         ("mk8dx", "NEX_ACCESS_KEY") => Some("09c1c475"),
         ("mk8dx", "NEX_TITLE_ID") => Some("0100152000022000"),
+        ("ssbu", "NEX_ACCESS_KEY") => Some("9587602b"),
+        ("ssbu", "NEX_TITLE_ID") => Some("01006A800016E000"),
         _ => None,
     }
 }

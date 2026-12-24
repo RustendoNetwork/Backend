@@ -21,6 +21,7 @@ dcert-lp1.ndas.srv.nintendo.net=127.0.0.1:8001,\
 accounts.nintendo.com=127.0.0.1:8002,\
 api.accounts.nintendo.com=127.0.0.1:8002,\
 g2b309e01-lp1.s.n.srv.nintendo.net=127.0.0.1:60010,\
+g23380901-lp1.s.n.srv.nintendo.net=127.0.0.1:60020,\
 *.s.n.srv.nintendo.net=127.0.0.1:60000,\
 api.hac.lp1.acbaa.srv.nintendo.net=127.0.0.1:8004,\
 api-lp1.znc.srv.nintendo.net=127.0.0.1:8001,\
@@ -29,7 +30,10 @@ gamesync.npln.nintendo.net=127.0.0.1:8006,\
 *.vermillion.srv.nintendo.net=127.0.0.1:8002,\
 *.penne.srv.nintendo.net=127.0.0.1:8002,\
 *.dragons.nintendo.net=127.0.0.1:8002,\
-*.eshop.nintendo.net=127.0.0.1:8002";
+*.eshop.nintendo.net=127.0.0.1:8002,\
+api-lp1.frs.srv.nintendo.net=127.0.0.1:8002,\
+*.five.nintendo.net=127.0.0.1:8002,\
+capi.lp1.op2.nintendo.net=127.0.0.1:8002";
 
 pub async fn run() -> anyhow::Result<()> {
     let listen = env("SNI_LISTEN", "[::]:443");
@@ -38,7 +42,15 @@ pub async fn run() -> anyhow::Result<()> {
     let listener = crate::util::bind_tcp(&listen)?;
     tracing::info!("sni-router listening on {listen}, {} routes", routes.len());
     loop {
-        let (sock, peer) = listener.accept().await?;
+        let (sock, peer) = match listener.accept().await {
+            Ok(c) => c,
+            // Out of file handles and the like: back off and keep serving, rather than exit.
+            Err(e) => {
+                tracing::warn!("sni-router accept: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let (routes, fallback) = (routes.clone(), fallback.clone());
         tokio::spawn(async move {
             if let Err(e) = handle(sock, &routes, fallback.as_deref()).await {
@@ -65,7 +77,7 @@ async fn handle(mut client: TcpStream, routes: &[(String, String)], fallback: Op
         bail!("no route for {host}");
     };
     tracing::info!(target: "sni", %host, %backend, "routed");
-    let mut upstream = TcpStream::connect(backend).await?;
+    let mut upstream = timeout(Duration::from_secs(10), TcpStream::connect(backend)).await.with_context(|| format!("connecting to {backend} timed out"))??;
     upstream.write_all(&buf).await?;
     copy_bidirectional(&mut client, &mut upstream).await?;
     Ok(())
@@ -190,6 +202,14 @@ mod tests {
         assert_eq!(lookup(&r, "other.example"), None);
         // One nex-auth per title: MK8 Deluxe's server comes before the catch-all (ACNH's).
         assert_eq!(lookup(&r, "g2b309e01-lp1.s.n.srv.nintendo.net"), Some("127.0.0.1:60010"));
+        assert_eq!(lookup(&r, "g23380901-lp1.s.n.srv.nintendo.net"), Some("127.0.0.1:60020"));
         assert_eq!(lookup(&r, "g2ee2e300-lp1.s.n.srv.nintendo.net"), Some("127.0.0.1:60000"));
+        // The system friends module: account logs its requests (nalink::log_unknown) until it serves them.
+        assert_eq!(lookup(&r, "api-lp1.frs.srv.nintendo.net"), Some("127.0.0.1:8002"));
+        // Online-play invitations (POST /v2/invitation_groups, the inbox and its unread count).
+        assert_eq!(lookup(&r, "app.lp1.five.nintendo.net"), Some("127.0.0.1:8002"));
+        // NSO membership check: account logs it (nalink::log_unknown) until its reply format is known.
+        assert_eq!(lookup(&r, "capi.lp1.op2.nintendo.net"), Some("127.0.0.1:8002"));
+        assert_eq!(lookup(&r, "aauth.lp1.op2.nintendo.net"), None);
     }
 }

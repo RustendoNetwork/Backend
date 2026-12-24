@@ -4,16 +4,16 @@
 //! stalls the bootstrap and the console shows 2124-4798, so each is answered with the smallest shape
 //! that lets the loop finish. Hosts are routed here by the sni-router and gated per handler.
 //!
-//! shortcut: `login_tickets` names a `frontline_fqdn` the console opens a persistent push connection
-//! to; that frontline (`fro-`) is not stood up, so in-game NPNS push does not work yet. It is *not*
-//! needed for the account link (which uses only the REST hosts here plus account/dauth); stand up a
-//! frontline service only if in-game push is needed. The elicense/eShop lists are empty ("you own
-//! none"): fill them from a real catalog if online entitlements are ever served.
+//! `login_tickets` names a `frontline_fqdn` the console then opens a persistent push connection to;
+//! that frontline is penne.rs.
+//!
+//! shortcut: the elicense/eShop lists are empty ("you own none"): fill them from a real catalog if
+//! online entitlements are ever served.
 
 use super::*;
-use axum::{body::Bytes, http::header, response::Response};
+use axum::{body::Bytes, http::header, response::Response, routing::any};
 
-/// The persistent-connection frontline the console is told to open after login. Not served yet.
+/// The persistent-connection frontline the console is told to open after login (penne.rs).
 const FRONTLINE: &str = "fro-3.hac.lp1.penne.srv.nintendo.net";
 
 pub(super) fn routes() -> Router<Arc<App>> {
@@ -28,11 +28,15 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/v2/elicenses/exercise", post(exercise))
         .route("/v2/elicenses/migration_state", get(migration_state).post(migration_state))
         // god: push notification registration during account linking. A 404 fails the link.
-        .route("/v1/accounts/{account}/notification_tokens", post(notification_tokens))
-        .route("/v1/accounts/{account}/links", post(account_links))
+        // `any`: the console also PATCHes `links` shortly after linking, and a console that linked before
+        // may ask in ways the wiki does not list. A 405 here is the suspected cause of 2259-6405.
+        .route("/v1/penne_ids", any(penne_ids))
+        .route("/v1/accounts/{account}/notification_tokens", any(notification_tokens))
+        .route("/v1/accounts/{account}/links", any(account_links).delete(unlink))
+        .route("/v1/accounts/{account}", axum::routing::delete(delete_account))
         // val: penne login.
-        .route("/v1/login_tickets", post(login_tickets))
-        .route("/v1/frontlines", post(frontlines).get(frontlines))
+        .route("/v1/login_tickets", any(login_tickets))
+        .route("/v1/frontlines", any(frontlines))
         // beach: eShop device content.
         .route("/v1/devices/digital_bundle/contents", get(digital_bundle))
 }
@@ -109,33 +113,146 @@ async fn penne_id(headers: HeaderMap) -> Response {
     if !gate(&headers, "dragons.") {
         return deny();
     }
-    Json(json!({ "id": format!("nxd{:016x}{:016x}", random_u64(), random_u64()), "password": random_token(24) })).into_response()
+    new_penne_id()
+}
+
+/// The console's own Penne registration (`god.`), made before it asks for a login ticket. A 404
+/// here leaves the console without a penne id and it fails with 2154-5404. Same shape as above.
+async fn penne_ids(headers: HeaderMap, body: Bytes) -> Response {
+    if !gate(&headers, "god.") {
+        return deny();
+    }
+    // The request is `Authorization: Bearer <JWT>` with an empty JSON body (2026-12-20 capture).
+    // shortcut: logs the bearer's unverified iss/sub so a console that stops after this call (new
+    // profiles, 2154-7023) can be matched to its `baas: user created` line. Drop once explained.
+    let claims = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(|t| t.split('.').nth(1))
+        .and_then(|p| base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, p).ok())
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .unwrap_or_default();
+    let claim = |k: &str| claims[k].as_str().unwrap_or("").to_string();
+    tracing::info!(target: "penne", iss = %claim("iss"), sub = %claim("sub"), len = body.len(), "penne_ids request");
+    new_penne_id()
+}
+
+/// The console validates these shapes when it stores them in `penne_persistent.bin`: the id is
+/// `p` plus 32 lowercase alphanumeric characters, and the password is 32 lowercase alphanumeric
+/// characters. A console may reject a malformed pair right after `/v1/penne_ids` with 2154-7023.
+fn new_penne_id() -> Response {
+    Json(json!({ "id": format!("p{}", penne_random(32)), "password": penne_random(32) })).into_response()
+}
+
+fn penne_random(n: usize) -> String {
+    const ALPHABET: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut out = String::with_capacity(n);
+    // Reject bytes >= 252 so every character is equally likely.
+    while out.len() < n {
+        for b in random_bytes(64) {
+            if b < 252 {
+                out.push(ALPHABET[(b % 36) as usize] as char);
+                if out.len() == n {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Account notification token the console registers while linking. The console only needs a token
 /// back; a 404 here fails the link with the generic "could not be linked" error.
+/// The token is 36 hex digits, as the console receives from the real service.
 async fn notification_tokens(headers: HeaderMap) -> Response {
     if !gate(&headers, "god.") {
         return deny();
     }
-    Json(json!({ "notification_token": random_token(18) })).into_response()
+    let token: String = random_bytes(18).iter().map(|b| format!("{b:02x}")).collect();
+    Json(json!({ "notification_token": token })).into_response()
+}
+
+/// `DELETE /v1/accounts/<id>/links` `{penne_id, password}`: the console unlinks an account. Forgets
+/// the link so push stops; answers with the NSA it was linked to.
+async fn unlink(State(app): S, Path(account): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+    if !gate(&headers, "god.") {
+        return deny();
+    }
+    let nsa = forget_link(&app, &account, body_field(&body, "penne_id")).unwrap_or_default();
+    Json(json!({ "nsa_id": nsa })).into_response()
+}
+
+/// `DELETE /v1/accounts/<id>` `{penne_id}`: the console removes the account from Penne.
+async fn delete_account(State(app): S, Path(account): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+    if !gate(&headers, "god.") {
+        return deny();
+    }
+    forget_link(&app, &account, body_field(&body, "penne_id"));
+    Json(json!({ "result": "ok" })).into_response()
+}
+
+/// Drops one console account's link (under its penne id, or any when the body named none) and
+/// returns the NSA it pointed at.
+fn forget_link(app: &App, account: &str, penne: Option<String>) -> Option<String> {
+    let account = account.to_ascii_lowercase();
+    let removed = app.db.write(|d| {
+        let mut nsa = None;
+        for (p, links) in d.penne_links.iter_mut() {
+            if penne.as_ref().is_none_or(|want| want == p) {
+                nsa = links.remove(&account).or(nsa);
+            }
+        }
+        d.penne_links.retain(|_, links| !links.is_empty());
+        nsa
+    });
+    removed.unwrap_or_else(|e| {
+        tracing::error!(target: "penne", error = %e, "removing penne link failed");
+        None
+    })
 }
 
 /// Bind the console profile to the NSA named in the nsa_id_token (its `sub`). The final link step;
 /// a 404 here fails it with the generic "could not be linked" error.
-async fn account_links(headers: HeaderMap, body: Bytes) -> Response {
+///
+/// Also remembers which console account (the path id) on which penne registration is this NSA, so
+/// friend events for it reach that console's frontline (penne.rs). Those events and the friends'
+/// presence are private, so only a BaaS id_token signed here makes a link.
+async fn account_links(State(app): S, Path(account): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
     if !gate(&headers, "god.") {
         return deny();
     }
-    let input: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
-    let nsa = input["nsa_id_token"]
-        .as_str()
-        .and_then(|t| t.split('.').nth(1))
-        .and_then(|p| base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, p).ok())
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| v["sub"].as_str().map(String::from))
-        .unwrap_or_default();
+    let token = body_field(&body, "nsa_id_token").unwrap_or_default();
+    let penne = body_field(&body, "penne_id");
+    let Some(nsa) = app.keys.verify(&token, "id_token").map(|c| c.sub) else {
+        // An update without a token (PATCH) is about the link already there.
+        let known = app.db.read(|d| d.penne_links.get(penne.as_ref()?)?.get(&account.to_ascii_lowercase()).cloned());
+        tracing::warn!(target: "penne", %account, has_token = !token.is_empty(), known = known.is_some(), "account link without a valid nsa token; push will not reach it unless known");
+        let claimed = token.split('.').nth(1).and_then(|p| base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, p).ok());
+        let claimed = claimed.and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["sub"].as_str().map(String::from));
+        return Json(json!({ "nsa_id": known.or(claimed).unwrap_or_default() })).into_response();
+    };
+    // shortcut: field name `penne_id` is from public docs, not a capture; a miss is logged, and only
+    // costs push for this console.
+    match penne {
+        Some(penne) if !nsa.is_empty() && account.len() == 32 && account.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            let account = account.to_ascii_lowercase();
+            if let Err(e) = app.db.write(|d| d.penne_links.entry(penne).or_default().insert(account, nsa.clone())) {
+                tracing::error!(target: "penne", error = %e, "saving penne link failed");
+            }
+        }
+        _ => tracing::warn!(target: "penne", %account, "account link without penne id or nsa; push will not reach it"),
+    }
     Json(json!({ "nsa_id": nsa })).into_response()
+}
+
+/// A string field of a JSON or form-encoded request body.
+fn body_field(body: &[u8], name: &str) -> Option<String> {
+    let found = match serde_json::from_slice::<Value>(body) {
+        Ok(v) => v[name].as_str().map(String::from),
+        Err(_) => serde_urlencoded::from_bytes::<HashMap<String, String>>(body).ok().and_then(|m| m.get(name).cloned()),
+    };
+    found.filter(|s| !s.is_empty())
 }
 
 /// Which of the requested rights have an elicense available: none.
@@ -173,9 +290,10 @@ fn conn_params() -> Value {
     })
 }
 
-/// penne login: issues a login ticket. The id+password the console presents are adopted as-is (the
-/// frontline that would check the ticket is not served yet).
-async fn login_tickets(headers: HeaderMap) -> Response {
+/// penne login: issues a login ticket. The id+password the console presents are adopted as-is. The
+/// ticket is remembered against the penne id so the frontline it opens can be found for push; the
+/// frontline still accepts any ticket (penne.rs).
+async fn login_tickets(State(app): S, headers: HeaderMap, body: Bytes) -> Response {
     if !gate(&headers, "val.") {
         return deny();
     }
@@ -183,6 +301,18 @@ async fn login_tickets(headers: HeaderMap) -> Response {
     let ttl = 4 * 24 * 3600i64;
     let expires = issued + ttl;
     let ticket = random_token(48);
+    match body_field(&body, "id") {
+        Some(penne) => {
+            let saved = app.db.write(|d| {
+                d.penne_tickets.retain(|_, (_, exp)| *exp > issued as u64);
+                d.penne_tickets.insert(token_key(&ticket), (penne, expires as u64));
+            });
+            if let Err(e) = saved {
+                tracing::error!(target: "penne", error = %e, "saving penne ticket failed");
+            }
+        }
+        None => tracing::warn!(target: "penne", "login ticket request without penne id; its frontline gets no push"),
+    }
     let body = Json(json!({
         "expires_at": expires, "issued_at": issued, "frontline_fqdn": FRONTLINE,
         "persistent_connection_params_simple": conn_params(), "ticket": ticket,
@@ -206,68 +336,4 @@ async fn digital_bundle(headers: HeaderMap) -> Response {
         return deny();
     }
     Json(json!({ "contents": [] })).into_response()
-}
-
-/// The frontline body: emits one `HandoverResult(0)` frame (the single message the console reads on
-/// connect, with a 70s deadline — silence or any other message fails the connection), which also
-/// flushes the 200 so the console sees it accepted; then holds open with no further content until
-/// the console disconnects, when axum drops it and the connection closes. Deliberately silent after
-/// the handover: the console parses this stream as length-prefixed push frames, so a newline-byte
-/// "keepalive" would be read as a frame length and desync the parser. nginx keeps the idle
-/// connection open via a long read timeout.
-struct Frontline {
-    sent: bool,
-}
-
-impl futures_core::Stream for Frontline {
-    type Item = Result<axum::body::Bytes, std::convert::Infallible>;
-    fn poll_next(mut self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
-        if self.sent {
-            std::task::Poll::Pending
-        } else {
-            self.sent = true;
-            std::task::Poll::Ready(Some(Ok(super::penne_proto::handover_frame().into())))
-        }
-    }
-}
-
-/// The held-open frontline response for `fro-N.hac.lp1.penne.srv`: 200 octet-stream, the
-/// HandoverResult(0) frame, then held open until the console disconnects.
-///
-/// shortcut: only the handover frame is sent; no push frames (room codes) are delivered yet. Push a
-/// real length-prefixed frame from here once a capture of one exists; the lifecycle is unchanged.
-fn frontline_response() -> Response {
-    (
-        [(header::CONTENT_TYPE, "application/octet-stream")],
-        axum::body::Body::from_stream(Frontline { sent: false }),
-    )
-        .into_response()
-}
-
-/// Intercepts any request on a `fro-` host before route matching and holds it open as the frontline,
-/// whatever path or method the console uses (its frontline path is not captured). Every other host
-/// falls through to normal routing.
-/// The console reports its last frontline attempt back on its Penne-family requests: `X-Fro-Result`
-/// is the result code it recorded, `X-Login-Try` how many times it has tried, `X-Npc`/`X-Execution`
-/// its own state counters. Logged whenever not the all-zero value, so the console tells us directly
-/// why a login or frontline failed.
-fn log_fro_result(headers: &HeaderMap) {
-    let h = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let fro = h("x-fro-result");
-    if !fro.is_empty() && fro != "000-0000" {
-        tracing::info!(target: "nalink", fro_result = %fro, login_try = %h("x-login-try"),
-            npc = %h("x-npc"), execution = %h("x-execution"), host = %host(headers),
-            "console reports last frontline result");
-    }
-}
-
-pub(super) async fn frontline_intercept(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    log_fro_result(req.headers());
-    let fro = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).is_some_and(|h| h.to_ascii_lowercase().starts_with("fro-"));
-    if fro {
-        tracing::info!(target: "nalink", host = %host(req.headers()), uri = %req.uri(), "penne frontline held open");
-        frontline_response()
-    } else {
-        next.run(req).await
-    }
 }

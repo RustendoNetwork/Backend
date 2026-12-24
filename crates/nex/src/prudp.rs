@@ -33,6 +33,9 @@ pub enum PacketType {
     Data = 2,
     Disconnect = 3,
     Ping = 4,
+    /// Not publicly documented; Super Smash Bros. Ultimate sends one about every 3 s on its secure
+    /// connection (seen by SmashNet). Treated as a second kind of ping.
+    Heartbeat = 8,
 }
 
 impl TryFrom<u16> for PacketType {
@@ -44,6 +47,7 @@ impl TryFrom<u16> for PacketType {
             2 => PacketType::Data,
             3 => PacketType::Disconnect,
             4 => PacketType::Ping,
+            8 => PacketType::Heartbeat,
             _ => return Err(Error::Invalid("unknown PRUDP packet type")),
         })
     }

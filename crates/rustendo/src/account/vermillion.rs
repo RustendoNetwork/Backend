@@ -8,7 +8,7 @@
 //! fine; a 200 with the right envelope is what breaks the loop.
 
 use super::*;
-use axum::{extract::Path, http::header, response::Response};
+use axum::{extract::Path, http::header, response::Response, routing::any};
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 /// Borealis routes `*.vermillion.srv.nintendo.net` here; these paths are unique to that host, so
@@ -18,10 +18,22 @@ pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/v1/accounts/config", get(accounts_config))
         .route("/v1/accounts/vphyms", get(vphyms).post(vphyms).put(vphyms))
+        // Family lending and nearby consoles: Rustendo has neither, said in the shape the console reads
+        // (OpenPak nx-baas `internal/services/eshop_unserved.go`, AGPL-3.0-only; README Credits).
+        .route("/v1/accounts/vphym-borrowers/candidates", any(|h: HeaderMap| none(h, json!({ "candidates": [] }))))
+        .route("/v1/accounts/in-same-family", any(|h: HeaderMap| none(h, json!({ "inSameFamily": false }))))
+        .route("/v1/nearness-checks", any(|h: HeaderMap| none(h, json!({ "nearnessChecks": [] }))))
         .route("/v1/devices/vermillion-device-id", get(vermillion_device_id))
         .route("/v1/devices/initialize", post(device_ack))
         .route("/v1/devices/{id}", get(device_get).put(device_ack).post(device_ack))
         .route("/v1/devices/{id}/penne_id/register", post(device_ack).put(device_ack))
+}
+
+async fn none(headers: HeaderMap, body: Value) -> Response {
+    if !is_gw(&headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Json(body).into_response()
 }
 
 fn host(h: &HeaderMap) -> String {
