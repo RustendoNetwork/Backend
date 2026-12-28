@@ -22,6 +22,13 @@ pub enum Value {
     List(Vec<Value>),
     Map(Map),
     Null,
+    /// A value kept as its wire bytes ([`exact`]).
+    Raw(Vec<u8>),
+}
+
+/// An explicit null (null_value, field 1). Splatoon 3 aborts on a value with no type, which is what [`Value::Null`] is.
+pub fn null() -> Value {
+    Value::Raw(vec![0x08, 0])
 }
 
 impl Value {
@@ -44,8 +51,25 @@ impl Value {
 }
 
 pub fn value(m: &[u8]) -> Value {
+    read(m, false, 0)
+}
+
+/// [`value`] for Splatoon 3, which reads field 1 as null, not an int32: nulls, timestamps (with their nanoseconds)
+/// and references stay as they came.
+pub fn exact(m: &[u8]) -> Value {
+    read(m, true, 0)
+}
+
+/// Deeper values read as null: a message nested without end would overflow the stack and end the server.
+const MAX_DEPTH: usize = 64;
+
+fn read(m: &[u8], exact: bool, depth: usize) -> Value {
+    if depth > MAX_DEPTH {
+        return if exact { null() } else { Value::Null };
+    }
     for (n, v) in decode(m).unwrap_or_default() {
         return match (n, v) {
+            (1 | 6 | 11, _) if exact => Value::Raw(m.to_vec()),
             (1 | 3, Val::Varint(x)) => Value::Int(x as i64),
             (2, Val::Varint(x)) => Value::Bool(x != 0),
             (4, Val::I32(x)) => Value::Fixed32(x),
@@ -53,19 +77,27 @@ pub fn value(m: &[u8]) -> Value {
             (6, Val::Len(b)) => Value::Time(super::pb::uint(b, 1).unwrap_or(0)),
             (7 | 11, Val::Len(b)) => Value::Str(String::from_utf8_lossy(b).into_owned()),
             (8, Val::Len(b)) => Value::Bytes(b.to_vec()),
-            (9, Val::Len(b)) => Value::List(super::pb::all(b, 1).into_iter().map(value).collect()),
-            (10, Val::Len(b)) => Value::Map(map(b)),
+            (9, Val::Len(b)) => Value::List(super::pb::all(b, 1).into_iter().map(|x| read(x, exact, depth + 1)).collect()),
+            (10, Val::Len(b)) => Value::Map(read_map(b, exact, depth + 1)),
             _ => continue,
         };
     }
-    Value::Null
+    if exact { null() } else { Value::Null }
 }
 
 /// A map body (repeated {1 key, 2 MapValue}).
 pub fn map(body: &[u8]) -> Map {
+    read_map(body, false, 0)
+}
+
+pub fn exact_map(body: &[u8]) -> Map {
+    read_map(body, true, 0)
+}
+
+fn read_map(body: &[u8], exact: bool, depth: usize) -> Map {
     super::pb::all(body, 1)
         .into_iter()
-        .map(|e| (super::pb::string(e, 1), super::pb::first(e, 2).map(value).unwrap_or(Value::Null)))
+        .map(|e| (super::pb::string(e, 1), read(super::pb::first(e, 2).unwrap_or_default(), exact, depth)))
         .collect()
 }
 
@@ -83,7 +115,7 @@ pub fn to_json(v: &Value) -> serde_json::Value {
         Value::Bytes(b) => json!(format!("{} bytes", b.len())),
         Value::List(items) => items.iter().map(to_json).collect(),
         Value::Map(m) => map_json(m),
-        Value::Null => serde_json::Value::Null,
+        Value::Null | Value::Raw(_) => serde_json::Value::Null,
     }
 }
 
@@ -106,6 +138,7 @@ pub fn encode(v: &Value) -> Out {
         }
         Value::Map(m) => Out::new().msg(10, &encode_map(m)),
         Value::Null => Out::new(),
+        Value::Raw(b) => Out(b.clone()),
     }
 }
 
@@ -116,6 +149,26 @@ pub fn encode_map(m: &Map) -> Out {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn endless_nesting_does_not_end_the_server() {
+        // a list in a list in a list..., written backwards from the innermost
+        let mut backwards = vec![1u8, 0x18];
+        for _ in 0..150_000 {
+            for key in [0x0a, 0x4a] {
+                let (mut len, mut n) = (Vec::new(), backwards.len());
+                while n >= 128 {
+                    len.push(n as u8 | 128);
+                    n >>= 7;
+                }
+                len.push(n as u8);
+                backwards.extend(len.iter().rev());
+                backwards.push(key);
+            }
+        }
+        backwards.reverse();
+        assert!(matches!(exact(&backwards), Value::List(_)));
+    }
 
     #[test]
     fn round_trips_a_map() {
@@ -131,5 +184,10 @@ mod tests {
         // an int32 (1) reads as an Int and goes back as int64 (3)
         assert_eq!(value(&[0x08, 5]), Value::Int(5));
         assert_eq!(encode(&Value::Int(5)).0, vec![0x18, 5]);
+        // Splatoon 3: a null and a timestamp's nanoseconds survive, a value with no type becomes a null
+        for wire in [&[0x08, 0][..], &[0x32, 4, 0x08, 9, 0x10, 7]] {
+            assert_eq!(encode(&exact(wire)).0, wire);
+        }
+        assert_eq!(encode(&exact(&[])).0, vec![0x08, 0]);
     }
 }

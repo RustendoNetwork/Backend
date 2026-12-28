@@ -26,6 +26,8 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/v2/penne_id", post(penne_id).put(penne_id))
         .route("/v2/rights/available_elicenses", post(available_elicenses))
         .route("/v2/elicenses/exercise", post(exercise))
+        // Success is an empty reply too (Dragons-Servers wiki), and there are no licences to revoke.
+        .route("/v2/elicenses/revoke", post(exercise))
         .route("/v2/elicenses/migration_state", get(migration_state).post(migration_state))
         // god: push notification registration during account linking. A 404 fails the link.
         // `any`: the console also PATCHes `links` shortly after linking, and a console that linked before

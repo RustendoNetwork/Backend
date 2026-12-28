@@ -114,6 +114,7 @@ by codeword (not captured: no visitor in this run).
 | `PUT /api/v1/web_service_resources/catalog` | `{data: bin}` | `{id, digest: str, created_at}` |
 | `GET /api/v2/designs?offset&limit&with_binaries&q[player_id]` | | `{total, count, headers: [{id}]}` |
 | `GET /api/v2/designs?offset&limit&q[name]&q[pro]` | | same list shape |
+| `GET /api/v2/designs?offset&limit&q[design_id]` | | same list shape: that design, or none (Design ID search) |
 | `GET /api/v1/designs/{id}/meta`, `/body` | **no auth** | raw `application/octet-stream` (144 / ~900 bytes) |
 | `POST /api/v1/design_players` | `{name}` | `{id}` (Creator ID, 12 digits) |
 | `POST /api/v1/designs` | `{body, meta, net_image, preview_image}` | `{id}` |
@@ -421,6 +422,9 @@ ACNH's part (the `acnh.slumber` upload restriction) is `acnh/slumber.rs`:
 - Custom designs: Creator ID, upload, update, delete, lists (ids only with
   `with_binaries=false`, full headers otherwise) and
   unauthenticated meta/body downloads.
+- Design IDs: the game shows and reads a design's 12-digit id in base 30, digits
+  `0123456789BCDFGHJKLMNPQRSTVWXY` (3.0.3 main+0x3f80b86): 632585696716 is MO-0000-XWQ9-YVBJ
+  (`util::design_code`). Creator IDs (MA-) and dream addresses (DA-) are decimal.
 - Design search: `q[name]` matches the design name as a case-insensitive substring and
   `q[pro]` the Pro flag; both are kept in the store from the uploaded meta.
 - Imported designs: `rustendo acnh-import-designs <folder>` publishes every NHSE `.nhd` and

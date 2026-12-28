@@ -1,0 +1,31 @@
+# Checks the locked dependencies for known security problems, every Monday and on request (Run workflow).
+# Not on pull requests: a new advisory should not block unrelated work.
+name: Dependency audit
+
+permissions:
+  contents: read
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      # Ignored: RUSTSEC-2023-0071 (rsa, timing of private-key operations; no stable fix). Rustendo only makes and
+      # reads its key with that crate; ring does the signing.
+      - name: cargo audit
+        env:
+          VERSION: 0.23.0
+          SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+        run: |
+          name="cargo-audit-x86_64-unknown-linux-musl-v$VERSION"
+          curl -sSfL -o /tmp/audit.tgz "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv$VERSION/$name.tgz"
+          echo "$SHA256  /tmp/audit.tgz" | sha256sum -c -
+          tar -xzf /tmp/audit.tgz -C /tmp
+          "/tmp/$name/cargo-audit" audit --ignore RUSTSEC-2023-0071

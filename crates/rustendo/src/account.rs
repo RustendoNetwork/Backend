@@ -22,6 +22,7 @@
 mod baas_friends;
 mod bcat;
 mod console_presence;
+mod met;
 mod nalink;
 mod npln;
 mod penne;
@@ -36,6 +37,13 @@ mod oauth {
 
 /// baas_friends.rs fetches friends' avatars from the full build's website through this. The public
 /// build has no website (`base_url` is empty), so it never gets this far: consoles show the default.
+/// met.rs badges admins; the public build has none.
+mod manage {
+    pub(super) fn is_admin(_app: &super::App, _a: &super::Account) -> bool {
+        false
+    }
+}
+
 mod discord {
     pub(super) async fn send(_host: &str, _request: &[u8]) -> anyhow::Result<Vec<u8>> {
         anyhow::bail!("no website in the public build")
@@ -88,6 +96,7 @@ const REFRESH_TTL: u64 = 30 * 86400;
 const FIRST_PID: u64 = 1_000_000;
 const FRIEND_LIMIT: usize = 300; // the console's own friend list limit
 const PENDING_LIMIT: usize = 100;
+const BLOCK_LIMIT: usize = 300;
 const DEFAULT_JKU: &str = "https://e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com/1.0.0/internal_certificates";
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -124,7 +133,7 @@ struct Account {
     avatar: Avatar,
 }
 
-#[derive(Clone, Default)]
+#[derive(Serialize, Clone, Default)]
 struct Avatar {
     icon: Option<String>,
     background: Option<String>,
@@ -230,9 +239,18 @@ struct Data {
     /// What a player set about a friend on their console, by "player:friend" (baas_friends.rs).
     #[serde(default)]
     friend_prefs: BTreeMap<String, baas_friends::Prefs>,
-    /// (who blocks, who is blocked), from the console.
+    /// (who blocks, who is blocked), from the console or a launcher.
     #[serde(default)]
     blocks: BTreeSet<(u64, u64)>,
+    /// pid -> when the list of those they block last changed (the console's `blocksUpdatedAt`).
+    #[serde(default)]
+    blocks_updated: BTreeMap<u64, u64>,
+    /// Requests sent by pid (from the players met), whose sender has not seen the friend code.
+    #[serde(default)]
+    codeless_requests: BTreeSet<(u64, u64)>,
+    /// pid -> players met in online sessions, latest first (met.rs).
+    #[serde(default)]
+    met: BTreeMap<u64, Vec<met::Met>>,
     /// Friend request ids the receiver's console marked read, so its badge clears.
     #[serde(default)]
     read_requests: BTreeSet<u64>,
@@ -308,18 +326,25 @@ impl Data {
     /// A new pending request from `from` to `to`, with a fresh id and send time.
     fn add_request(&mut self, from: u64, to: u64) {
         self.requests.insert((from, to));
+        self.codeless_requests.remove(&(from, to));
         self.request_meta.insert(format!("{from}:{to}"), (random_u64(), now()));
     }
 
-    /// Asks `to` to be friends and tells their console.
-    fn request_friend(&mut self, from: u64, to: u64) -> ApiResult<()> {
+    /// Asks `to` to be friends and tells their console. `codeless`: `from` does not know their friend code.
+    fn request_friend(&mut self, from: u64, to: u64, codeless: bool) -> ApiResult<()> {
         if self.requests.iter().filter(|r| r.0 == from).count() >= PENDING_LIMIT {
             return Err(err(StatusCode::CONFLICT, "too many pending requests"));
         }
-        if self.blocks.contains(&(to, from)) || self.blocks.contains(&(from, to)) || !self.takes_requests(to) {
+        if self.blocks.contains(&(from, to)) {
+            return Err(err(StatusCode::CONFLICT, "you blocked that user; unblock them first"));
+        }
+        if self.blocks.contains(&(to, from)) || !self.takes_requests(to) {
             return Err(err(StatusCode::CONFLICT, "that user does not take friend requests from you"));
         }
         self.add_request(from, to);
+        if codeless {
+            self.codeless_requests.insert((from, to));
+        }
         penne::notify_friend(self, to, "friend_request_received", from);
         Ok(())
     }
@@ -337,6 +362,63 @@ impl Data {
         }
     }
 
+    /// Blocks a player: also ends the friendship and any request between the two.
+    fn block(&mut self, me: u64, other: u64) -> ApiResult<()> {
+        if self.blocks.contains(&(me, other)) {
+            return Ok(());
+        }
+        if self.blocked_by(me).len() >= BLOCK_LIMIT {
+            return Err(err(StatusCode::CONFLICT, "block list is full"));
+        }
+        self.unfriend(me, other);
+        self.requests.remove(&(me, other));
+        self.requests.remove(&(other, me));
+        self.blocks.insert((me, other));
+        self.blocks_changed(me);
+        Ok(())
+    }
+
+    fn unblock(&mut self, me: u64, other: u64) {
+        if self.blocks.remove(&(me, other)) {
+            self.blocks_changed(me);
+        }
+    }
+
+    /// Whether `me` knows `other` only from playing together (a request sent by pid counts as that) or blocks
+    /// them, so must not be shown their friend code. `me` 0 is a console without an account.
+    fn hides_code(&self, me: u64, other: u64) -> bool {
+        if self.friends.contains(&pair(me, other)) {
+            return false;
+        }
+        match [(me, other), (other, me)].into_iter().find(|r| self.requests.contains(r)) {
+            Some(r) => self.codeless_requests.contains(&r),
+            None => me == 0 || self.has_met(me, other) || self.blocks.contains(&(me, other)),
+        }
+    }
+
+    /// The friend code of `other` as `me` may see it, else "".
+    fn code_for(&self, me: u64, other: u64) -> String {
+        if self.hides_code(me, other) {
+            return String::new();
+        }
+        self.accounts.get(&other).map(|a| format_code(&a.friend_code)).unwrap_or_default()
+    }
+
+    /// Whether `other` is on one of `me`'s lists: friends, requests either way, blocked, met.
+    fn knows(&self, me: u64, other: u64) -> bool {
+        self.friends.contains(&pair(me, other)) || self.requests.contains(&(me, other)) || self.requests.contains(&(other, me)) || self.blocks.contains(&(me, other)) || self.has_met(me, other)
+    }
+
+    /// Those `pid` blocks.
+    fn blocked_by(&self, pid: u64) -> Vec<u64> {
+        self.blocks.range((pid, 0)..=(pid, u64::MAX)).map(|b| b.1).collect()
+    }
+
+    fn blocks_changed(&mut self, pid: u64) {
+        let v = self.blocks_updated.entry(pid).or_default();
+        *v = now().max(*v + 1);
+    }
+
     /// Strictly increasing, so two changes in one second are two versions of the list.
     fn friends_changed(&mut self, a: u64, b: u64) {
         for p in [a, b] {
@@ -345,10 +427,11 @@ impl Data {
         }
     }
 
-    /// The other account for a friend action: by pid, or by friend code.
+    /// The other account for a friend action: by friend code, or by the pid of a player already on one
+    /// of `me`'s lists. pids can be guessed and the lists show friend codes: a stranger is named by code only.
     fn target(&self, me: u64, t: &Target) -> ApiResult<u64> {
         let other = match t.pid {
-            Some(pid) => self.accounts.contains_key(&pid).then_some(pid).ok_or_else(|| err(StatusCode::NOT_FOUND, "no such user"))?,
+            Some(pid) => self.knows(me, pid).then_some(pid).ok_or_else(|| err(StatusCode::NOT_FOUND, "no such user"))?,
             None => {
                 let code = parse_code(&t.friend_code).ok_or_else(|| err(StatusCode::BAD_REQUEST, "friend codes look like SW-1234-5678-9012"))?;
                 self.accounts.values().find(|a| a.friend_code == code).ok_or_else(|| err(StatusCode::NOT_FOUND, "no user has that friend code"))?.pid
@@ -361,7 +444,8 @@ impl Data {
     }
 
     /// A friend request, or friends at once when they had asked first. True when now friends.
-    fn add_friend(&mut self, me: u64, other: u64) -> ApiResult<bool> {
+    /// `codeless`: asked by pid, so `me` has not seen their friend code.
+    fn add_friend(&mut self, me: u64, other: u64, codeless: bool) -> ApiResult<bool> {
         if self.friends.contains(&pair(me, other)) {
             return Ok(true);
         }
@@ -369,7 +453,7 @@ impl Data {
             self.make_friends(me, other)?;
             return Ok(true);
         }
-        self.request_friend(me, other)?;
+        self.request_friend(me, other, codeless)?;
         Ok(false)
     }
 
@@ -485,6 +569,10 @@ fn router(app: Arc<App>) -> anyhow::Result<Router> {
     let internal = Router::new()
         .route("/accounts/{pid}", get(internal_account))
         .route("/accounts/baas/{baas_id}", get(internal_account_by_baas))
+        .route("/accounts/baas/{baas_id}/people", get(internal_people))
+        .route("/blocks", get(internal_blocks))
+        .route("/blocks/baas", get(internal_baas_blocks))
+        .merge(met::internal_routes())
         // Mii names nex-secure saw: kept by the full build for admin search only, so taken and dropped here.
         .route("/accounts/{pid}/mii-names", post(|| async { StatusCode::NO_CONTENT }))
         .route("/friends/{pid}", get(internal_friends))
@@ -521,8 +609,11 @@ fn router(app: Arc<App>) -> anyhow::Result<Router> {
         .route("/api/friends/accept", post(friend_accept))
         .route("/api/friends/remove", post(friend_remove))
         .route("/api/friends/decline", post(friend_decline))
-        .route("/api/friends/blocked", get(|| async { Json(json!({ "blocked": [] })) }))
-        .route("/api/recent-players", get(|| async { Json(json!({ "players": [] })) }))
+        .route("/api/friends/block", post(friend_block))
+        .route("/api/friends/unblock", post(friend_unblock))
+        .route("/api/friends/blocked", get(friends_blocked))
+        .route("/api/friends/settings", post(friend_settings))
+        .merge(met::routes())
         .route("/api/status/live", get(|| async { Json(json!({ "games": [] })) }))
         // shortcut: nex-secure does not tell the account service who is in which session yet.
         .route("/api/my-lobby", get(|| async { Json(json!({ "in_lobby": false })) }))
@@ -670,6 +761,11 @@ fn signed_in(app: &App, headers: &HeaderMap) -> ApiResult<u64> {
         .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "not signed in"))
 }
 
+/// met.rs asks for a scope; every app here has every scope.
+fn current_for(app: &App, headers: &HeaderMap, _scope: &str) -> ApiResult<u64> {
+    signed_in(app, headers)
+}
+
 /// Apps only (Bearer access token): a cookie would let any page the player visits use it.
 fn app_pid(app: &App, headers: &HeaderMap) -> ApiResult<u64> {
     if bearer(headers).is_none() {
@@ -714,12 +810,18 @@ async fn home(State(app): S, headers: HeaderMap) -> Html<String> {
 }
 
 fn home_page(app: &App, headers: &HeaderMap, error: &str) -> Html<String> {
+    // Everyone signed in now (console awake, launcher or game server) and every account.
+    let counts = format!("<p><small>{} signed in now, {} accounts.</small></p>", console_presence::signed_in(app).len(), app.db.read(|d| d.accounts.len()));
     let Some(pid) = signed_in(app, headers).ok().filter(|_| bearer(headers).is_none()) else {
-        return page("Rustendo", &login_forms(error, "/"));
+        return page("Rustendo", &(login_forms(error, "/") + &counts));
     };
     let body = app.db.read(|d| {
         let a = &d.accounts[&pid];
-        let name = |p: &u64| d.accounts.get(p).map_or_else(|| "?".into(), |x| format!("{} ({})", esc(&x.username), format_code(&x.friend_code)));
+        let name = |p: &u64| match (d.accounts.get(p), d.code_for(pid, *p)) {
+            (None, _) => "?".into(),
+            (Some(x), code) if code.is_empty() => esc(&x.username),
+            (Some(x), code) => format!("{} ({code})", esc(&x.username)),
+        };
         let button = |p: u64, action: &str, label: &str| {
             format!(r#"<form method="post" action="/friends" style="display:inline"><input type="hidden" name="pid" value="{p}"><button name="action" value="{action}">{label}</button></form>"#)
         };
@@ -743,7 +845,7 @@ fn home_page(app: &App, headers: &HeaderMap, error: &str) -> Html<String> {
             country = esc(&a.country),
         )
     });
-    page("Rustendo", &body)
+    page("Rustendo", &(body + &counts))
 }
 
 /// Only local paths: never an open redirect to another site.
@@ -786,7 +888,7 @@ async fn page_friends(State(app): S, headers: HeaderMap, Form(f): Fields) -> Res
     let done = app.db.write(|d| {
         let other = d.target(me, &t)?;
         match action.as_str() {
-            "add" => d.add_friend(me, other).map(drop),
+            "add" => d.add_friend(me, other, t.pid.is_some()).map(drop),
             "accept" if d.requests.contains(&(other, me)) => d.make_friends(me, other),
             "remove" => {
                 d.remove_friend(me, other);
@@ -1102,10 +1204,8 @@ async fn friends(State(app): S, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let online: HashMap<u64, String> = app.online.lock().unwrap().iter().filter(|e| e.1 .1 > t).map(|(p, (title, _))| (*p, title.clone())).collect();
     Ok(Json(app.db.read(|d| {
         let user = |p: u64| {
-            let (name, code, baas_id) = d.accounts.get(&p).map_or_else(
-                || ("?".into(), String::new(), String::new()),
-                |a| (a.username.clone(), format_code(&a.friend_code), a.baas_id.clone()),
-            );
+            let (name, baas_id) = d.accounts.get(&p).map_or_else(|| ("?".into(), String::new()), |a| (a.username.clone(), a.baas_id.clone()));
+            let code = d.code_for(pid, p);
             // baas_id: what the friend's console announces in games; ACNH and NPLN games match friends by it.
             // playing: what a game server saw, else what the player's game or console reported.
             let playing = presence.get(&p).or_else(|| online.get(&p)).filter(|t| !t.is_empty()).or_else(|| console.get(&p));
@@ -1121,6 +1221,7 @@ async fn friends(State(app): S, headers: HeaderMap) -> ApiResult<Json<Value>> {
             "friends": d.friends_of(pid).into_iter().map(user).collect::<Vec<_>>(),
             "requests": incoming, "sent": outgoing,
             "incoming": incoming, "outgoing": outgoing,
+            "receive_requests": d.takes_requests(pid),
         })
     })))
 }
@@ -1141,11 +1242,55 @@ async fn friend_add(State(app): S, headers: HeaderMap, Json(t): Json<Target>) ->
     let me = signed_in(&app, &headers)?;
     app.db.write(|d| {
         let other = d.target(me, &t)?;
-        let already = d.add_friend(me, other)?;
+        let already = d.add_friend(me, other, t.pid.is_some())?;
         let a = &d.accounts[&other];
-        let friend = json!({ "pid": a.pid, "username": a.username, "friend_code": format_code(&a.friend_code), "npln_account_id": a.baas_id });
+        let friend = json!({ "pid": a.pid, "username": a.username, "friend_code": d.code_for(me, other), "npln_account_id": a.baas_id });
         Ok(Json(json!({ "status": if already { "friends" } else { "requested" }, "friend": friend, "already": already })))
     })?
+}
+
+async fn friend_block(State(app): S, headers: HeaderMap, Json(t): Json<Target>) -> ApiResult<Json<Value>> {
+    let me = signed_in(&app, &headers)?;
+    app.db.write(|d| {
+        let other = d.target(me, &t)?;
+        d.block(me, other)
+    })??;
+    Ok(Json(json!({ "status": "blocked" })))
+}
+
+async fn friend_unblock(State(app): S, headers: HeaderMap, Json(t): Json<Target>) -> ApiResult<Json<Value>> {
+    let me = signed_in(&app, &headers)?;
+    app.db.write(|d| {
+        let other = d.target(me, &t)?;
+        d.unblock(me, other);
+        Ok::<_, ApiError>(())
+    })??;
+    Ok(Json(json!({ "status": "unblocked" })))
+}
+
+/// Those the caller blocks, without presence (the two are not friends) or friend code.
+async fn friends_blocked(State(app): S, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let me = signed_in(&app, &headers)?;
+    let blocked: Vec<Value> = app.db.read(|d| {
+        d.blocked_by(me)
+            .iter()
+            .filter_map(|p| d.accounts.get(p))
+            .map(|a| json!({ "pid": a.pid, "username": a.username, "npln_account_id": a.baas_id, "avatar": no_avatar(), "badge": null }))
+            .collect()
+    });
+    Ok(Json(json!({ "blocked": blocked })))
+}
+
+#[derive(Deserialize)]
+struct FriendSettings {
+    receive_requests: bool,
+}
+
+/// The console's own "receive friend requests" setting. Requests already here stay.
+async fn friend_settings(State(app): S, headers: HeaderMap, Json(s): Json<FriendSettings>) -> ApiResult<Json<Value>> {
+    let me = signed_in(&app, &headers)?;
+    app.db.write(|d| d.baas_profiles.entry(me).or_default().permissions.insert("friendRequestReception".into(), json!(s.receive_requests)))?;
+    Ok(Json(json!({ "receive_requests": s.receive_requests })))
 }
 
 async fn friend_accept(State(app): S, headers: HeaderMap, Json(t): Json<Target>) -> ApiResult<Json<Value>> {
@@ -1264,6 +1409,32 @@ async fn internal_account(State(app): S, Path(pid): Path<u64>) -> ApiResult<Json
 async fn internal_account_by_baas(State(app): S, Path(baas_id): Path<String>) -> ApiResult<Json<Value>> {
     let pid = app.db.read(|d| d.accounts.values().find(|a| a.baas_id.eq_ignore_ascii_case(&baas_id)).map(|a| a.pid));
     internal_account(State(app), Path(pid.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such account"))?)).await
+}
+
+/// `{friends, blocked}`: the `baas_id`s of an account's friends and of those it blocks, for npln.
+async fn internal_people(State(app): S, Path(baas_id): Path<String>) -> ApiResult<Json<Value>> {
+    app.db
+        .read(|d| {
+            let pid = d.accounts.values().find(|a| a.baas_id.eq_ignore_ascii_case(&baas_id))?.pid;
+            let ids = |pids: Vec<u64>| pids.iter().filter_map(|p| Some(d.accounts.get(p)?.baas_id.to_ascii_lowercase())).collect::<Vec<_>>();
+            Some(Json(json!({ "friends": ids(d.friends_of(pid)), "blocked": ids(d.blocked_by(pid)) })))
+        })
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "no such account"))
+}
+
+/// `{blocks: [[who blocks, who is blocked]]}` by pid, for the game servers' matchmaking.
+/// shortcut: every account's, asked every few seconds; ask by player once there are 100 000s of blocks.
+async fn internal_blocks(State(app): S) -> Json<Value> {
+    Json(json!({ "blocks": app.db.read(|d| d.blocks.clone()) }))
+}
+
+/// The same by `baas_id`, for npln's matchmaking.
+async fn internal_baas_blocks(State(app): S) -> Json<Value> {
+    let blocks = app.db.read(|d| {
+        let id = |pid: &u64| Some(d.accounts.get(pid)?.baas_id.to_ascii_lowercase());
+        d.blocks.iter().filter_map(|(a, b)| Some((id(a)?, id(b)?))).collect::<Vec<_>>()
+    });
+    Json(json!({ "blocks": blocks }))
 }
 
 async fn internal_friends(State(app): S, Path(pid): Path<u64>) -> Json<Value> {
@@ -1580,5 +1751,51 @@ mod tests {
             assert_eq!(ask(method, "god.hac.lp1.penne.srv.nintendo.net", "/v1/penne_ids").await.0, StatusCode::OK, "{method}");
         }
         assert_eq!(ask("PUT", "e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com", "/1.0.0/login").await.0, StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    /// Players met in a game are asked by pid and never see each other's friend code; strangers by pid
+    /// are refused; a block ends it all and reaches the game servers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn players_met_blocks_and_hidden_codes() {
+        let (r, app) = test_app();
+        let mut cookies = Vec::new();
+        for name in ["alice", "bob"] {
+            let (_, h, _) = call(&r, form("/register", &format!("username={name}&password=password1&next=/"), None)).await;
+            cookies.push(cookie_of(&h));
+        }
+        let pid = |name: &str| app.db.read(|d| d.by_name(name).unwrap().pid);
+        let (a, b) = (pid("alice"), pid("bob"));
+        let json_req = |method: &str, uri: &str, cookie: &str, body: Value| {
+            axum::http::Request::builder().method(method).uri(uri).header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/json").body(Body::from(body.to_string())).unwrap()
+        };
+        let internal = |method: &str, uri: &str, body: Value| {
+            axum::http::Request::builder().method(method).uri(uri).header("x-internal-key", "k3y")
+                .header(header::CONTENT_TYPE, "application/json").body(Body::from(body.to_string())).unwrap()
+        };
+        let json_of = |b: &str| serde_json::from_str::<Value>(b).unwrap();
+
+        assert_eq!(call(&r, json_req("POST", "/api/friends", &cookies[0], json!({"pid": b}))).await.0, StatusCode::NOT_FOUND, "a stranger by pid");
+        assert_eq!(call(&r, internal("POST", "/internal/met", json!({"title_id": "", "players": [a, b]}))).await.0, StatusCode::NO_CONTENT);
+        let (_, _, body) = call(&r, axum::http::Request::get("/api/recent-players").header(header::COOKIE, &cookies[0]).body(Body::empty()).unwrap()).await;
+        assert_eq!(json_of(&body)["players"][0]["pid"], json!(b));
+
+        let (s, _, body) = call(&r, json_req("POST", "/api/friends", &cookies[0], json!({"pid": b}))).await;
+        assert_eq!((s, json_of(&body)["friend"]["friend_code"].clone()), (StatusCode::OK, json!("")), "{body}");
+        let (_, _, body) = call(&r, axum::http::Request::get("/api/friends").header(header::COOKIE, &cookies[1]).body(Body::empty()).unwrap()).await;
+        let incoming = &json_of(&body)["incoming"][0];
+        assert_eq!((incoming["pid"].clone(), incoming["friend_code"].clone()), (json!(a), json!("")));
+
+        // Blocking ends the request; the blocked side cannot ask again, even by friend code.
+        assert_eq!(call(&r, json_req("POST", "/api/friends/block", &cookies[1], json!({"pid": a}))).await.0, StatusCode::OK);
+        let code = app.db.read(|d| format_code(&d.accounts[&b].friend_code));
+        assert_eq!(call(&r, json_req("POST", "/api/friends", &cookies[0], json!({"friend_code": code}))).await.0, StatusCode::CONFLICT);
+        let (_, _, body) = call(&r, internal("GET", "/internal/blocks", Value::Null)).await;
+        assert_eq!(json_of(&body), json!({"blocks": [[b, a]]}));
+        let (_, _, body) = call(&r, axum::http::Request::get("/api/friends/blocked").header(header::COOKIE, &cookies[1]).body(Body::empty()).unwrap()).await;
+        assert_eq!(json_of(&body)["blocked"][0]["pid"], json!(a));
+        assert_eq!(call(&r, json_req("POST", "/api/friends/unblock", &cookies[1], json!({"pid": a}))).await.0, StatusCode::OK);
+        assert_eq!(app.db.read(|d| d.blocks.len()), 0);
+
     }
 }

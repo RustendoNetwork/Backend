@@ -70,10 +70,44 @@ impl Backend for GhostNames {
     }
 }
 
+/// How old the block lists may get: a new block counts in searches after this long at most.
+const BLOCKS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The account service's block lists, (who blocks, who is blocked) by pid.
+async fn blocks(host: &str, key: &str) -> anyhow::Result<Vec<(u64, u64)>> {
+    #[derive(serde::Deserialize)]
+    struct Answer {
+        blocks: Vec<(u64, u64)>,
+    }
+    let body = presence::request(host, key, "GET", "/internal/blocks", "").await?;
+    Ok(serde_json::from_str::<Answer>(&body).context("not the block lists")?.blocks)
+}
+
+/// Keeps `secure`'s block lists up to date. While the account service does not answer, the last ones
+/// stay and matchmaking goes on.
+async fn follow_blocks(secure: Arc<SecureServer>, host: String, key: String) {
+    let mut failing = false;
+    loop {
+        match blocks(&host, &key).await {
+            Ok(b) => {
+                secure.set_blocks(b);
+                failing = false;
+            }
+            Err(e) => {
+                if !failing {
+                    tracing::warn!("block lists not known anew, matchmaking uses the last ones: {e:#}");
+                }
+                failing = true;
+            }
+        }
+        tokio::time::sleep(BLOCKS_EVERY).await;
+    }
+}
+
 pub async fn run() -> anyhow::Result<()> {
     let access_key = required("NEX_ACCESS_KEY")?;
     let secure = Arc::new(SecureServer::new(secure_key()?.into_bytes()));
-    // DataStore (Slumber Islands, MK8 ghosts), one store per game: its file URLs are signed with
+    // DataStore (Slumber Islands, MK8 ghosts, Smash player records), one store per game: its file URLs are signed with
     // the internal key datastore-api checks.
     let game = env("NEX_GAME", "acnh");
     anyhow::ensure!(game.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()), "NEX_GAME {game:?}: lower-case letters and digits only");
@@ -93,6 +127,8 @@ pub async fn run() -> anyhow::Result<()> {
         }
     })?;
     if let Some(p) = presence.clone() {
+        let met = p.clone();
+        secure.set_met_sink(move |pids| met.met(pids.to_vec()));
         // Names players race under (MK8 Deluxe's profile), for the admin tools to find cheaters by.
         secure.set_mii_name_sink(move |pid, block| match rustendo_nex::ranking::mii_name(block) {
             Some(name) => p.mii_name(pid, name),
@@ -101,7 +137,6 @@ pub async fn run() -> anyhow::Result<()> {
         });
     }
     match env_opt("RUSTENDO_INTERNAL_KEY") {
-        Some(_) if game == "ssbu" => {} // its DataStore calls get fixed answers (rustendo_nex `secure`)
         Some(key) => {
             let store = crate::datastore::Store::open(&crate::util::data_dir().join(&game), &game, key, env_opt("DATASTORE_URL"))?;
             match presence.clone().filter(|_| game == "mk8dx") {
@@ -109,14 +144,17 @@ pub async fn run() -> anyhow::Result<()> {
                 None => secure.set_datastore(store),
             }
         }
-        None => tracing::warn!("RUSTENDO_INTERNAL_KEY not set: DataStore (Slumber Islands) is off"),
+        None => tracing::warn!("RUSTENDO_INTERNAL_KEY not set: DataStore (Slumber Islands, ghosts, Smash player records) is off"),
     }
     if let Some(key) = env_opt("RUSTENDO_INTERNAL_KEY") {
         let listen = env("NEX_SECURE_INTERNAL_LISTEN", "127.0.0.1:60081");
         let tcp = tokio::net::TcpListener::bind(&listen).await.with_context(|| format!("bind {listen}"))?;
         tracing::info!("nex-secure internal API on http://{listen}");
-        let app = internal_routes(secure.clone(), key, game.clone());
+        let app = internal_routes(secure.clone(), key.clone(), game.clone());
         tokio::spawn(async move { axum::serve(tcp, app).await });
+        let url = env("NEX_ACCOUNT_URL", "http://127.0.0.1:8080");
+        let host = url.strip_prefix("http://").context("NEX_ACCOUNT_URL must start with http://")?.trim_end_matches('/').to_owned();
+        tokio::spawn(follow_blocks(secure.clone(), host, key));
     }
     let listen = env("NEX_SECURE_LISTEN", "[::]:60001");
     if websocket()? {
@@ -296,6 +334,23 @@ mod tests {
             Response::Success { body, .. } => body,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn reads_block_lists() {
+        use axum::{http::HeaderMap, routing::get};
+        let app = axum::Router::new().route(
+            "/internal/blocks",
+            get(|h: HeaderMap| async move { if h["x-internal-key"] == "k3y" { r#"{"blocks":[[5,6],[7,5]]}"# } else { "{}" } }),
+        );
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = tcp.local_addr().unwrap().to_string();
+        let account = tokio::spawn(async move { axum::serve(tcp, app).await });
+        assert_eq!(super::blocks(&host, "k3y").await.unwrap(), [(5, 6), (7, 5)]);
+        assert!(super::blocks(&host, "nope").await.is_err(), "another answer is an error, not an empty list");
+        account.abort();
+        let _ = account.await;
+        assert!(super::blocks(&host, "k3y").await.is_err(), "no answer");
     }
 
     #[tokio::test]

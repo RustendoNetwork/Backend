@@ -1377,7 +1377,7 @@ fn reported(d: &Data, me: u64, r: &GameReport) -> (Value, Option<u64>) {
     // shortcut: a design report's `ugc_data` is not captured yet; taken to be `{id, digest}` as a card's.
     if let Some(x) = id.and_then(|id| d.designs.iter().find(|x| x.id == id)) {
         let creator = system_parts(d).get(&x.id).copied().or_else(|| d.users.get(&x.owner)?.design_player.as_ref().map(|p| p.0)).unwrap_or(0);
-        let content = json!({"kind": "design", "design_id": x.id.to_string(), "code": nooklink::dashed("MO", x.id), "name": x.name, "pro": x.pro, "use": x.usage,
+        let content = json!({"kind": "design", "design_id": x.id.to_string(), "code": rustendo_common::util::design_code(x.id), "name": x.name, "pro": x.pro, "use": x.usage,
             "creator": nooklink::dashed("MA", creator), "owner_user_id": x.owner.to_string(), "uploaded_at": x.created_at, "exporter_pid": x.exporter_pid});
         return (content, Some(x.owner));
     }
@@ -1605,7 +1605,8 @@ async fn save_resource(State(app): S, headers: HeaderMap, Path(name): Path<Strin
 const MAX_DESIGNS_PER_USER: usize = 300;
 const DESIGN_PARTS: [&str; 4] = ["body", "meta", "net_image", "preview_image"];
 
-/// Creator and design ids are 12 digits, as the game shows them (MA-/MO-XXXX-XXXX-XXXX).
+/// Creator and design ids are 12 digits. The game shows a Creator ID as it is (MA-XXXX-XXXX-XXXX), a design id in
+/// base 30 (`design_code`).
 fn twelve_digit_id() -> u64 {
     100_000_000_000 + random_u64() % 900_000_000_000
 }
@@ -1808,8 +1809,9 @@ fn system_parts(d: &Data) -> HashMap<u64, u64> {
         .collect()
 }
 
-/// `?offset&limit[&with_binaries=false][&q[player_id]][&q[name]][&q[pro]]`, newest first.
+/// `?offset&limit[&with_binaries=false][&q[design_id]][&q[player_id]][&q[name]][&q[pro]]`, newest first.
 /// `with_binaries=false` answers ids only, as captured.
+/// A Design ID search sends `q[design_id]` alone (3.0.3 main+0x5e02e4); one that is not a number finds nothing.
 /// `q[name]` and `q[pro]` match the design's meta (`mMtDNm`, `mMtPro`).
 /// shortcut: a name matches as a case-insensitive substring, Nintendo's rule is not known.
 async fn designs(State(app): S, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> ApiResult<Mp<List>> {
@@ -1817,10 +1819,11 @@ async fn designs(State(app): S, headers: HeaderMap, Query(q): Query<HashMap<Stri
     let num = |k: &str| q.get(k).and_then(|v| v.parse::<u64>().ok());
     let (offset, limit) = (num("offset").unwrap_or(0) as usize, num("limit").unwrap_or(40).min(256) as usize);
     let player = num("q[player_id]");
+    let design = q.get("q[design_id]").map(|v| v.parse::<u64>().ok());
     let ids_only = q.get("with_binaries").is_some_and(|v| v == "false");
     let name = q.get("q[name]").map(|n| n.to_lowercase()).filter(|n| !n.is_empty());
     let pro = q.get("q[pro]").map(|v| v == "true");
-    let wanted = |x: &Design| name.as_ref().is_none_or(|n| x.name.to_lowercase().contains(n)) && pro.is_none_or(|p| p == x.pro);
+    let wanted = |x: &Design| design.is_none_or(|id| id == Some(x.id)) && name.as_ref().is_none_or(|n| x.name.to_lowercase().contains(n)) && pro.is_none_or(|p| p == x.pro);
     let (total, list) = app.db.read(|d| {
         let parts = system_parts(d);
         // A Rustendo design answers as its part's Creator ID, except to a search by the main one.
@@ -2383,7 +2386,7 @@ async fn design_catalog(State(app): S, headers: HeaderMap, Query(q): Query<HashM
 
 /// A catalog design as the website and ACPatterns see it; `creator` is its part's Creator ID.
 fn design_entry(x: &Design, creator: u64) -> Value {
-    json!({ "id": x.id.to_string(), "code": nooklink::dashed("MO", x.id), "name": x.name, "pro": x.pro, "use": x.usage, "creator": nooklink::dashed("MA", creator), "created_at": x.created_at })
+    json!({ "id": x.id.to_string(), "code": rustendo_common::util::design_code(x.id), "name": x.name, "pro": x.pro, "use": x.usage, "creator": nooklink::dashed("MA", creator), "created_at": x.created_at })
 }
 
 /// Exports from ACPatterns per Rustendo account: per rolling day, and live at once.
@@ -2418,7 +2421,7 @@ async fn acpatterns_export(State(app): S, headers: HeaderMap, axum::Json(r): axu
     let t = now();
     let (design, creator) = app.db.write(|d| {
         if let Some(x) = d.designs.iter().find(|x| !x.removed && x.fingerprint.as_deref() == Some(print.as_str())) {
-            return Err(err(StatusCode::CONFLICT, format!("this design already exists on Rustendo as {}", nooklink::dashed("MO", x.id))));
+            return Err(err(StatusCode::CONFLICT, format!("this design already exists on Rustendo as {}", rustendo_common::util::design_code(x.id))));
         }
         let mine = d.designs.iter().filter(|x| x.exporter_pid == Some(r.pid));
         if mine.clone().filter(|x| x.created_at + 86400 > t).count() >= EXPORTS_PER_DAY {
@@ -3191,7 +3194,7 @@ mod tests {
         let page: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(s, StatusCode::OK);
         assert_eq!(page["total"], 450);
-        assert_eq!(page["designs"][0], json!({"id": "500000000200", "code": "MO-5000-0000-0200", "name": "D500000000200", "pro": false, "use": 99, "creator": "MA-1000-0000-0002", "created_at": 0}));
+        assert_eq!(page["designs"][0], json!({"id": "500000000200", "code": "MO-0000-QTV3-XHRB", "name": "D500000000200", "pro": false, "use": 99, "creator": "MA-1000-0000-0002", "created_at": 0}));
         let (_, body) = internal("/internal/designs?use=104".into()).await;
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["designs"][0]["id"], "600000000000", "by type");
         let (_, body) = internal("/internal/designs?id=500000000007".into()).await;
@@ -3269,6 +3272,18 @@ mod tests {
         assert_eq!(h["body"], format!("https://api.hac.lp1.acbaa.srv.nintendo.net/api/v1/designs/{id}/body"));
         assert_eq!(h["digest"], sha1_hex(&[1, 2, 3]));
 
+        // A Design ID search: that design alone, not the newest ones.
+        let (_, d) = call(&app, "POST", "/api/v1/designs", t, Some(json!({"body": [4], "meta": meta}))).await;
+        let newer = d["id"].as_u64().unwrap();
+        let by_id = "/api/v2/designs?offset=0&limit=40&q%5Bdesign_id%5D=";
+        for one in [id, newer] {
+            let (_, list) = call(&app, "GET", &format!("{by_id}{one}"), t, None).await;
+            assert_eq!((list["total"].as_u64(), list["count"].as_u64(), list["headers"][0]["id"].as_u64()), (Some(1), Some(1), Some(one)));
+        }
+        for none in ["1", "x", ""] {
+            assert_eq!(call(&app, "GET", &format!("{by_id}{none}"), t, None).await.1, json!({"total": 0, "count": 0, "headers": []}));
+        }
+
         // The binaries download without a token; images are not served.
         let get = |uri: String| {
             let app = app.clone();
@@ -3284,6 +3299,7 @@ mod tests {
 
         assert_eq!(call(&app, "DELETE", &format!("/api/v1/designs/{id}"), t, None).await.0, StatusCode::OK);
         assert_eq!(get(format!("/api/v1/designs/{id}/body")).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(call(&app, "GET", &format!("{by_id}{id}"), t, None).await.1["total"], 0, "a deleted design is not found");
     }
 
     #[tokio::test]
@@ -3442,7 +3458,7 @@ mod tests {
         // A custom design, by its id; anyone can report it.
         d.designs.push(Design { id: 500_000_000_001, owner: 11, created_at: 7, updated_at: 7, digest: String::new(), name: "Leaf".into(), pro: false, usage: 99, removed: false, source: None, fingerprint: None, exporter_pid: None });
         let (content, target) = reported(&d, 33, &report(500_000_000_001));
-        assert_eq!((content["kind"].as_str(), content["code"].as_str(), content["name"].as_str(), target), (Some("design"), Some("MO-5000-0000-0001"), Some("Leaf"), Some(11)));
+        assert_eq!((content["kind"].as_str(), content["code"].as_str(), content["name"].as_str(), target), (Some("design"), Some("MO-0000-QTV3-XHJP"), Some("Leaf"), Some(11)));
 
         // A dream, found by its body's digest (its `id` is always 1).
         d.lands.insert(9, Land { password: String::new(), pid: 1, name: "Dreamland".into(), display_id: 2, in_app_id: 3, region: 0, hemisphere: 0 });

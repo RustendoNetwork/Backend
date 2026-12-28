@@ -1,0 +1,73 @@
+# Checks pull requests into `main`, `main` itself after every push or merge, and on request (Run workflow).
+# Mirrors the private repository's Forgejo CI, without its deployment checks.
+# Give this workflow no secrets: any pull request can run code here.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      # No health check: it is up long before Clippy finishes and the tests start.
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: ci
+        ports:
+          - 5432:5432
+    env:
+      # The store's Postgres test passes without testing anything when this is unset.
+      RUSTENDO_TEST_DATABASE_URL: postgres://postgres:ci@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+
+      # The latest stable.
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-${{ hashFiles('Cargo.lock') }}
+
+      # Fails on clippy's errors (likely bugs); its style warnings only show in the log.
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked
+
+      # The workspace builds the store with SQLite (the public build's storage), so this covers it too.
+      - name: Tests
+        run: cargo test --workspace --locked
+
+  secrets:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Only the pull request's own commits. A false alarm: end that line with a `gitleaks:allow` comment.
+      - name: Look for committed secrets
+        env:
+          VERSION: 8.30.1
+          SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          curl -sSfL -o /tmp/gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v$VERSION/gitleaks_${VERSION}_linux_x64.tar.gz"
+          echo "$SHA256  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks git --no-banner --redact --verbose --log-opts="origin/main..HEAD" .

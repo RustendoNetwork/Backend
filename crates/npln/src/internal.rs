@@ -1,11 +1,17 @@
 //! `/internal/*` (`X-Internal-Key`) for the account service's admin tools, on a plain-HTTP listener of its own
-//! (`NPLN_INTERNAL_LISTEN`; the gRPC one is TLS only): Mario Kart World's time-trial leaderboards and ghosts, listed
+//! (`NPLN_INTERNAL_LISTEN`; the gRPC one is TLS only): Splatoon 3's posts, and Mario Kart World's time-trial leaderboards and ghosts, listed
 //! and taken down (cheated times). 404 without the key, like the other services' `/internal`.
 //!
 //! ```text
 //! GET    /internal/mkw                              {leaderboards: [{category, scores}], ghosts: [...]}
 //! DELETE /internal/mkw/scores/{category}/{user}     the score and the ghost its ugc_path names
 //! DELETE /internal/mkw/ghosts/{path}                one ghost document and its bytes (users/<u>/publicItems/…)
+//! GET    /internal/splatoon3/posts                  {posts: [{path, kind, user, name, at, votes, fields, attachments}]}
+//! POST   /internal/splatoon3/posts/delete           {path}: the post, its document and its attachments
+//! POST   /internal/splatoon3/attachment             {name} -> the bytes of a post's attachment
+//! GET    /internal/splatoon3/orders/{user}          {orders: [fields]}: gear ordered for the player, the next first
+//! POST   /internal/splatoon3/orders/{user}          {kind, gear_id, main_skill, price}: orders one more
+//! DELETE /internal/splatoon3/orders/{user}          takes all of them back
 //! ```
 
 use axum::{
@@ -14,8 +20,9 @@ use axum::{
     http::StatusCode,
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get},
+    routing::{delete, get, post},
 };
+use crate::splatoon3::store;
 use serde_json::{Value, json};
 
 /// The internal API; every route needs `X-Internal-Key: <key>`.
@@ -24,6 +31,10 @@ pub fn router(key: String) -> Router {
         .route("/internal/mkw", get(list))
         .route("/internal/mkw/scores/{category}/{user}", delete(remove_score))
         .route("/internal/mkw/ghosts/{*path}", delete(remove_ghost))
+        .route("/internal/splatoon3/posts", get(posts))
+        .route("/internal/splatoon3/posts/delete", post(remove_post))
+        .route("/internal/splatoon3/attachment", post(attachment))
+        .route("/internal/splatoon3/orders/{user}", get(orders).post(order).delete(drop_orders))
         .layer(middleware::from_fn_with_state(key, guard))
 }
 
@@ -63,6 +74,46 @@ async fn remove_ghost(Path(path): Path<String>) -> Response {
     Json(json!({ "ok": true })).into_response()
 }
 
+async fn posts() -> Json<Value> {
+    Json(json!({ "posts": store::admin_posts() }))
+}
+
+/// A post's path is the game's to choose, so it comes in the body and not in the address.
+async fn remove_post(Json(r): Json<Value>) -> Response {
+    let path = r["path"].as_str().unwrap_or_default();
+    match store::take_down(path) {
+        None => not_found("no such post"),
+        Some(Err(_)) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "the post could not be deleted" }))).into_response(),
+        Some(Ok(())) => {
+            tracing::info!("npln admin: deleted Splatoon 3 post {path:?}");
+            Json(json!({ "ok": true })).into_response()
+        }
+    }
+}
+
+async fn orders(Path(user): Path<String>) -> Json<Value> {
+    Json(json!({ "orders": store::orders(&user) }))
+}
+
+async fn order(Path(user): Path<String>, Json(o): Json<Value>) -> Response {
+    match store::order(&user, &o) {
+        Ok(()) => orders(Path(user)).await.into_response(),
+        Err(why) => (StatusCode::BAD_REQUEST, Json(json!({ "error": why }))).into_response(),
+    }
+}
+
+async fn drop_orders(Path(user): Path<String>) -> Response {
+    // no file is made for a player who has none
+    if store::orders(&user).as_array().is_some_and(|o| !o.is_empty()) && store::drop_orders(&user).is_err() {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "the orders could not be deleted" }))).into_response();
+    }
+    orders(Path(user)).await.into_response()
+}
+
+async fn attachment(Json(r): Json<Value>) -> Response {
+    store::admin_attachment(r["name"].as_str().unwrap_or_default()).map_or_else(|| not_found("no such attachment"), IntoResponse::into_response)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,7 +134,7 @@ mod tests {
     /// A document, as the game writes it (CommitDocuments write 1).
     fn write(name: &str) {
         let set = Out::new().msg(1, &Out::new().str(1, &format!("tenants/current/documents/{name}")));
-        crate::ugc::commit_documents(&Out::new().msg(2, &Out::new().msg(1, &set)).0, "u-test");
+        crate::ugc::commit_documents(&Out::new().msg(2, &Out::new().msg(1, &set)).0, "t-x", "u-test");
     }
 
     async fn call(method: &str, uri: &str, key: Option<&str>) -> (StatusCode, Value) {

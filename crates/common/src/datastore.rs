@@ -1,5 +1,5 @@
 //! Rustendo's NEX DataStore (protocol 115, see `rustendo_nex::datastore`): ACNH's Slumber Islands,
-//! Mario Kart 8 Deluxe's ghosts. Each game has its own store: nex-secure keeps the metadata in
+//! Mario Kart 8 Deluxe's ghosts, Super Smash Bros. Ultimate's player records (metadata only, no file). Each game has its own store: nex-secure keeps the metadata in
 //! `<data>/<game>/datastore.json`; files live in `<data>/<game>/datastore/`. The game uploads and downloads them through datastore-api (crates/datastore) at URLs
 //! signed with `RUSTENDO_INTERNAL_KEY`, so datastore-api checks a URL without reading this store.
 //!
@@ -9,7 +9,7 @@
 use crate::{store::JsonStore, util::now};
 use hmac::{Hmac, Mac};
 use rustendo_nex::{
-    datastore::{AdminObject, Backend, MetaInfo, PostParam, SearchParam, Transfer, error},
+    datastore::{AdminObject, Backend, MetaInfo, PostParam, RecordKey, SearchParam, Transfer, error, modifies},
     kerberos::datetime,
 };
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,11 @@ use std::path::{Path, PathBuf};
 
 /// Largest file accepted (Slumber Islands are about 1.3 MB).
 pub const MAX_BYTES: u32 = 16 << 20;
+/// Largest metadata binary of a record (NEX's own limit; Smash sends about 900 bytes).
+const MAX_META: usize = 1024;
+/// NEX gives each player this many persistence slots; `NO_SLOT` means none.
+const SLOTS: u16 = 16;
+const NO_SLOT: u16 = 0xffff;
 /// Default upload / download base: a Nintendo name, so the runtime sends it to Rustendo and
 /// sni-router hands it to datastore-api.
 const DEFAULT_URL: &str = "https://api.hac.lp1.acbaa.srv.nintendo.net/datastore";
@@ -53,9 +58,16 @@ struct Object {
     version: u32,
     /// Visible to searches and downloads (its first upload completed).
     done: bool,
+    /// The persistence slot of a record (metadata only); None for objects with a file.
+    #[serde(default)]
+    slot: Option<u16>,
 }
 
 impl Object {
+    fn is(&self, key: RecordKey) -> bool {
+        self.slot.is_some() && if key.data_id != 0 { self.id == key.data_id } else { self.owner == key.owner && self.slot == Some(key.slot) }
+    }
+
     fn readable_by(&self, pid: u64) -> bool {
         // shortcut: only the owner reads anything not public; widen once a second player's
         // PrepareGetObject on a shared Slumber Island is captured (it fails with PERMISSION_DENIED).
@@ -205,6 +217,7 @@ impl Backend for Store {
                 updated: t,
                 version: 0,
                 done: false,
+                slot: None,
             });
             Ok(id)
         })?;
@@ -279,6 +292,82 @@ impl Backend for Store {
             }
             let size = self.take_part(id, version).ok_or(error::NOT_FOUND)?;
             (o.size, o.version, o.updated) = (size, version, now());
+            Ok(())
+        })
+    }
+
+    fn post_record(&self, pid: u64, slot: u16, p: &PostParam) -> Result<u64, u32> {
+        if p.meta_binary.len() > MAX_META || (slot >= SLOTS && slot != NO_SLOT) {
+            return Err(error::OVER_CAPACITY);
+        }
+        self.save(|d| {
+            // shortcut: a player also keeps only their last record posted without a slot, so posts
+            // cannot fill the store; keep more once a game needs them.
+            d.objects.retain(|o| o.owner != pid || o.slot != Some(slot));
+            d.next_id = d.next_id.max(1);
+            let (id, t) = (d.next_id, now());
+            d.next_id += 1;
+            d.objects.push(Object {
+                id,
+                owner: pid,
+                size: 0,
+                name: p.name.clone(),
+                data_type: p.data_type,
+                meta_binary: p.meta_binary.clone(),
+                permission: p.permission,
+                del_permission: p.del_permission,
+                flag: p.flag,
+                period: p.period,
+                tags: p.tags.clone(),
+                created: t,
+                updated: t,
+                version: 0,
+                done: true,
+                slot: Some(slot),
+            });
+            Ok(id)
+        })
+    }
+
+    fn record(&self, pid: u64, key: RecordKey) -> Result<MetaInfo, u32> {
+        self.db.read(|d| {
+            let o = d.objects.iter().find(|o| o.is(key)).ok_or(error::NOT_FOUND)?;
+            if o.readable_by(pid) { Ok(o.meta()) } else { Err(error::PERMISSION_DENIED) }
+        })
+    }
+
+    fn change_record(&self, pid: u64, key: RecordKey, flags: u32, p: &PostParam) -> Result<(), u32> {
+        let has = |bit| flags & bit != 0;
+        if has(modifies::META_BINARY) && p.meta_binary.len() > MAX_META {
+            return Err(error::OVER_CAPACITY);
+        }
+        self.save(|d| {
+            let o = d.objects.iter_mut().find(|o| o.is(key)).ok_or(error::NOT_FOUND)?;
+            if o.owner != pid {
+                return Err(error::PERMISSION_DENIED);
+            }
+            if has(modifies::NAME) {
+                o.name = p.name.clone();
+            }
+            if has(modifies::PERMISSION) {
+                o.permission = p.permission;
+            }
+            if has(modifies::DEL_PERMISSION) {
+                o.del_permission = p.del_permission;
+            }
+            if has(modifies::PERIOD) {
+                o.period = p.period;
+            }
+            if has(modifies::META_BINARY) {
+                o.meta_binary = p.meta_binary.clone();
+            }
+            if has(modifies::TAGS) {
+                o.tags = p.tags.clone();
+            }
+            if has(modifies::DATA_TYPE) {
+                o.data_type = p.data_type;
+            }
+            o.updated = now();
             Ok(())
         })
     }
@@ -415,6 +504,98 @@ mod tests {
         s.admin_delete(id).unwrap();
         assert!(s.admin_objects().is_empty());
         assert!(!file_path(&dir, id).exists(), "its file is gone too");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Super Smash Bros. Ultimate's player record, through the wire calls the game makes.
+    #[test]
+    fn player_record_is_posted_read_changed_and_kept() {
+        use rustendo_nex::{datastore::{call_record, method as m}, stream::{Reader, Writer}};
+        let dir = std::env::temp_dir().join(format!("rustendo-datastore-ssbu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let open = || Store::open(&dir, "ssbu", "k".into(), None).unwrap();
+        let s = open();
+
+        fn permission(w: &mut Writer, p: u8) {
+            w.structure(0, |w| {
+                w.u8(p).u32(0);
+            });
+        }
+        fn target(w: &mut Writer, owner: u64, slot: u16) {
+            w.structure(0, |w| {
+                w.u64(owner).u16(slot);
+            });
+        }
+        let get = |s: &Store, pid: u64, id: u64, owner: u64| {
+            let mut w = Writer::new();
+            w.structure(0, |w| {
+                w.u64(id);
+                target(w, owner, 0);
+                w.u8(4).u64(0);
+            });
+            // data id, owner, data type, meta binary
+            call_record(s, pid, m::GET_META, &w.0).map(|b| {
+                Reader::new(&b)
+                    .structure(|r, _| {
+                        let (id, owner, _size, _name) = (r.u64()?, r.u64()?, r.u32()?, r.string()?);
+                        Ok((id, owner, r.u16()?, r.qbuffer()?.to_vec()))
+                    })
+                    .unwrap()
+            })
+        };
+        let post = |s: &Store, pid: u64, slot: u16, meta: &[u8]| {
+            let mut w = Writer::new();
+            w.structure(0, |w| {
+                w.u32(0).string("rec").u16(16).qbuffer(meta);
+                permission(w, 0);
+                permission(w, 3);
+                w.u32(0).u16(90).u32(0).u32(0); // flag, period, referDataId, no tags
+                w.u32(1).structure(0, |w| {
+                    w.u8(0).structure(0, |w| {
+                        w.bytes(&[0; 22]);
+                    });
+                });
+                w.structure(0, |w| {
+                    w.u16(slot).bool(true);
+                });
+                w.u32(0); // no extraData
+            });
+            call_record(s, pid, m::POST_META_BINARY, &w.0).map(|b| u64::from_le_bytes(b.try_into().expect("a u64 and nothing else")))
+        };
+        // As the game sends it after a match: flags 0x58, no persistence target.
+        let change = |s: &Store, pid: u64, id: u64, meta: &[u8]| {
+            let mut w = Writer::new();
+            w.structure(1, |w| {
+                w.u64(id).u32(0x58).string("ignored");
+                permission(w, 3);
+                permission(w, 3);
+                w.u16(90).qbuffer(meta).u32(0).u64(0).u32(0).u16(99).u8(0);
+                w.structure(0, |w| {
+                    w.u32(0);
+                });
+                target(w, 0, 0xffff);
+            });
+            call_record(s, pid, m::CHANGE_META, &w.0)
+        };
+
+        assert_eq!(get(&s, 7, 0, 7), Err(Some(error::NOT_FOUND)), "none at first login");
+        let old = post(&s, 7, 0, b"one").unwrap();
+        let other = post(&s, 8, 0, b"eight").unwrap();
+        let id = post(&s, 7, 0, b"two").unwrap();
+        assert_eq!(get(&s, 7, 0, 7), Ok((id, 7, 16, b"two".to_vec())), "the slot holds the last one");
+        assert_eq!(get(&s, 7, old, 7), Err(Some(error::NOT_FOUND)));
+
+        assert_eq!(change(&s, 7, id, b"after the match"), Ok(vec![]), "an empty answer");
+        assert_eq!(change(&s, 7, other, b"x"), Err(Some(error::PERMISSION_DENIED)), "another player's");
+        assert_eq!(change(&s, 7, id, &[0; MAX_META + 1]), Err(Some(error::OVER_CAPACITY)));
+        assert_eq!(post(&s, 7, SLOTS, b"x"), Err(Some(error::OVER_CAPACITY)));
+        assert_eq!(call_record(&s, 7, m::CHANGE_META, &[1, 2]), Err(None));
+
+        drop(s);
+        let s = open();
+        // By id; the data type was not among the flags, so it stays.
+        assert_eq!(get(&s, 8, id, 0), Ok((id, 7, 16, b"after the match".to_vec())), "kept across restarts, public");
+        assert_eq!(get(&s, 8, 0, 8), Ok((other, 8, 16, b"eight".to_vec())));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

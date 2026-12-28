@@ -141,6 +141,13 @@ pub(super) struct Consoles {
     shown: HashMap<u64, Shown>,
 }
 
+impl Consoles {
+    /// Players a device says are signed in at time `t`, at HOME or in a game.
+    fn signed_in(&self, t: u64) -> impl Iterator<Item = u64> + '_ {
+        self.claims.iter().filter(move |(_, devices)| devices.values().any(|(claim, until)| claim.state != State::Offline && *until > t)).map(|(p, _)| *p)
+    }
+}
+
 fn consoles(app: &App) -> std::sync::MutexGuard<'_, Consoles> {
     app.consoles.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -189,6 +196,16 @@ fn claimed(app: &App, pid: u64) -> Claim {
 pub(super) fn playing(app: &App) -> HashMap<u64, String> {
     let pids: Vec<u64> = consoles(app).claims.keys().copied().collect();
     pids.into_iter().filter_map(|p| title(app, p).map(|t| (p, t))).collect()
+}
+
+/// Everyone signed in now, in a game or not: on a console that is awake, in a launcher or game that
+/// reports itself, or on a game server.
+pub(super) fn signed_in(app: &App) -> std::collections::HashSet<u64> {
+    let t = now();
+    let mut pids: std::collections::HashSet<u64> = consoles(app).signed_in(t).collect();
+    pids.extend(app.online.lock().unwrap().iter().filter(|(_, (_, until))| *until > t).map(|(p, _)| *p));
+    pids.extend(app.presence.lock().unwrap().keys());
+    pids
 }
 
 pub(super) fn title(app: &App, pid: u64) -> Option<String> {
@@ -308,6 +325,15 @@ pub(super) fn presence_json(app: &App, pid: u64, viewer: u64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_in_consoles_are_live_and_not_offline() {
+        let claim = |state, until| HashMap::from([("dev".to_string(), (Claim { state, ..Default::default() }, until))]);
+        let claims = HashMap::from([(1, claim(State::Inactive, 200)), (2, claim(State::Online, 200)), (3, claim(State::Offline, 200)), (4, claim(State::Online, 100))]);
+        let mut pids: Vec<u64> = Consoles { claims, ..Default::default() }.signed_in(100).collect();
+        pids.sort_unstable();
+        assert_eq!(pids, [1, 2], "at HOME counts; offline and lapsed do not");
+    }
 
     #[test]
     fn claims_read_the_console_forms() {

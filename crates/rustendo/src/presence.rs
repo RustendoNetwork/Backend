@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 enum Update {
     Online(u64, bool),
     MiiName(u64, String),
+    Met(Vec<u64>),
 }
 
 #[derive(Clone)]
@@ -24,6 +25,11 @@ impl Presence {
     /// Queues a Mii name the player was seen with, for the admin tools.
     pub fn mii_name(&self, pid: u64, name: String) {
         let _ = self.0.send(Update::MiiName(pid, name));
+    }
+
+    /// Queues the players of one session, for "players you met".
+    pub fn met(&self, pids: Vec<u64>) {
+        let _ = self.0.send(Update::Met(pids));
     }
 }
 
@@ -50,6 +56,13 @@ pub fn start(on_console_id: impl Fn(u64, u64) + Send + 'static) -> anyhow::Resul
                     let body = serde_json::json!({ "title_id": title, "name": name }).to_string();
                     if let Err(e) = request(&host, &key, "POST", &format!("/internal/accounts/{pid}/mii-names"), &body).await {
                         tracing::warn!("Mii name of {pid} not recorded: {e:#}");
+                    }
+                    continue;
+                }
+                Update::Met(pids) => {
+                    let body = serde_json::json!({ "title_id": title, "players": pids }).to_string();
+                    if let Err(e) = request(&host, &key, "POST", "/internal/met", &body).await {
+                        tracing::warn!("players who met not recorded: {e:#}");
                     }
                     continue;
                 }

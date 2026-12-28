@@ -1,5 +1,5 @@
 //! nn.npln.leaderboard.v1.LeaderboardService: rankings (Mario Kart World: time trials, one category per course,
-//! `TimeAttack_<course hash>`). Message shapes are read off the game's own code (MKW 1.8.0, docs/mkw.md "Time trials").
+//! `TimeAttack_<course hash>`). Message shapes are read off the game's own code (MKW 1.8.0).
 //!
 //! A score is one per user and category: the best one registered (lowest for times). Names follow
 //! `tenants/current/categories/<category>/seasons/<season>/scoreHolders/<user>`; the game says `current` for itself.

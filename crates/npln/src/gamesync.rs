@@ -27,13 +27,14 @@
 use super::mapvalue::{self, Map, Value};
 use super::matchmaking::{random_hex, user_session_id, with, Session, Watcher};
 use super::pb::{self, now, Out};
+use super::splatoon3::rooms;
 use std::collections::HashMap;
 
 const TARGET_ADDED: u64 = 1;
 const TARGET_CURRENT: u64 = 2;
 const TARGET_REMOVED: u64 = 3;
 pub const DOC_ADDED: u64 = 1;
-const DOC_MODIFIED: u64 = 2;
+pub const DOC_MODIFIED: u64 = 2;
 const DOC_REMOVED: u64 = 3;
 
 /// The game's Gamesync bearer token, from its authorization header.
@@ -53,6 +54,7 @@ pub fn issue_token(request: &[u8]) -> Vec<u8> {
             .values()
             .filter(|gs| gs.members.contains(&uid) && user_session.starts_with(&gs.name))
             .chain(s.sessions.values().filter(|gs| gs.members.contains(&uid)))
+            .filter(|gs| gs.room.is_none())
             .max_by_key(|gs| gs.created)
             .map(|gs| gs.id.clone());
         match sid {
@@ -67,23 +69,28 @@ pub fn issue_token(request: &[u8]) -> Vec<u8> {
     Out::new().msg(1, &t).0
 }
 
-/// (session id, uid) for a Gamesync token.
+/// (session id, uid) for a Gamesync token whose player is still in the session.
 pub fn session_of(token: &str) -> Option<(String, String)> {
-    with(|s| s.gamesync_tokens.get(token).cloned())
+    with(|s| {
+        let (sid, uid) = s.gamesync_tokens.get(token)?;
+        s.sessions.get(sid)?.members.contains(uid).then(|| (sid.clone(), uid.clone()))
+    })
 }
 
-fn document(gs: &Session, path: &str) -> Out {
+/// A document as the member `reader` gets it (only Splatoon 3 has one that differs by reader).
+pub fn document(gs: &Session, path: &str, reader: &str) -> Out {
     let doc = Out::new().str(1, &format!("docs/{path}"));
     let doc = match gs.docs.get(path) {
+        _ if gs.room.is_some() => doc.msg(2, &mapvalue::encode_map(&rooms::view(gs, path, reader))),
         Some(m) => doc.msg(2, &mapvalue::encode_map(m)),
         None => doc,
     };
     doc.msg(3, &pb::seconds(gs.created)).msg(4, &pb::seconds(*gs.updated.get(path).unwrap_or(&gs.created)))
 }
 
-fn change(target: &str, gs: &Session, path: &str, kind: u64) -> Vec<u8> {
-    let c = if gs.docs.contains_key(path) {
-        Out::new().str(1, target).varint(2, kind).msg(3, &document(gs, path))
+fn change(target: &str, gs: &Session, path: &str, kind: u64, reader: &str) -> Vec<u8> {
+    let c = if gs.docs.contains_key(path) || (gs.room.is_some() && kind == DOC_ADDED) {
+        Out::new().str(1, target).varint(2, kind).msg(3, &document(gs, path, reader))
     } else {
         Out::new().str(1, target).varint(2, DOC_REMOVED).msg(3, &Out::new().str(1, &format!("docs/{path}")))
     };
@@ -94,7 +101,7 @@ fn target_status(target: &str, status: u64) -> Vec<u8> {
     Out::new().msg(3, &Out::new().str(1, target).varint(2, status)).0
 }
 
-fn strip_docs(p: &str) -> &str {
+pub fn strip_docs(p: &str) -> &str {
     p.strip_prefix("docs/").unwrap_or(p)
 }
 
@@ -107,7 +114,7 @@ fn covers(path: &str, docs: &[String], collection: &Option<String>) -> bool {
 
 /// False while a participants query (`…/__pus`) lacks some member's record.
 fn participants_complete(gs: &Session, collection: &Option<String>) -> bool {
-    let Some(c) = collection else { return true };
+    let Some(c) = collection.as_ref().filter(|_| gs.room.is_none()) else { return true };
     let c = strip_docs(c).trim_end_matches('/');
     if !c.ends_with("/__pus") {
         return true;
@@ -142,6 +149,10 @@ pub fn on_request(sid: &str, watcher: u64, request: &[u8]) -> Vec<Vec<u8>> {
     with(|s| {
         let Some(gs) = s.sessions.get_mut(sid) else { return Vec::new() };
         let mut replies = Vec::new();
+        if let Some(echo) = pb::first(request, 2).filter(|_| gs.jamboree() || gs.room.is_some()) {
+            replies.push(Out::new().bytes(1, echo).0);
+        }
+        let reader = gs.watchers.iter().find(|w| w.id == watcher).map(|w| w.uid.clone()).unwrap_or_default();
         let mut added = Vec::new();
         for add in pb::all(request, 3) {
             for target in pb::all(add, 1) {
@@ -162,7 +173,7 @@ pub fn on_request(sid: &str, watcher: u64, request: &[u8]) -> Vec<Vec<u8>> {
             };
             replies.push(target_status(&target, TARGET_ADDED));
             for p in &paths {
-                replies.push(change(&target, gs, p, DOC_ADDED));
+                replies.push(change(&target, gs, p, DOC_ADDED, &reader));
             }
             let complete = participants_complete(gs, &collection);
             if let Some(w) = gs.watchers.iter_mut().find(|w| w.id == watcher) {
@@ -197,16 +208,56 @@ pub fn close(sid: &str, watcher: u64) {
             tracing::info!("npln gamesync: {uid} left {sid}: deferred {name}");
             run_writes(gs, &writes, &uid);
         }
+        // Jamboree's player is gone with its stream (unless it has another open)
+        if gs.jamboree() && !gs.watchers.iter().any(|w| w.uid == uid) {
+            super::matchmaking::leave(s, sid, &uid);
+        } else if gs.room.is_some() {
+            rooms::left(s, sid, &uid);
+        }
     });
+}
+
+/// ReadDocuments {1 names} -> {1 {1 the document | 2 the name of a missing one}, 2 read time}.
+pub fn read_documents(token: &str, request: &[u8]) -> Option<Vec<u8>> {
+    let (sid, uid) = session_of(token)?;
+    with(|s| {
+        let gs = s.sessions.get(&sid)?;
+        let all = pb::all(request, 1).into_iter().fold(Out::new(), |o, n| {
+            let name = String::from_utf8_lossy(n);
+            let path = strip_docs(&name);
+            o.msg(1, &if gs.docs.contains_key(path) { Out::new().msg(1, &document(gs, path, &uid)) } else { Out::new().str(2, &name) })
+        });
+        Some(all.msg(2, &pb::seconds(now())).0)
+    })
+}
+
+/// ListDocuments {1 collection} -> {1 its documents}.
+pub fn list_documents(token: &str, request: &[u8]) -> Option<Vec<u8>> {
+    let (sid, uid) = session_of(token)?;
+    let collection = Some(pb::string(request, 1));
+    with(|s| {
+        let gs = s.sessions.get(&sid)?;
+        Some(gs.docs.keys().filter(|p| covers(p, &[], &collection)).fold(Out::new(), |o, p| o.msg(1, &document(gs, p, &uid))).0)
+    })
+}
+
+/// LazyWriteDocuments {1 writes} -> {1 commit time}: a write is 1 set or 2 transform, WriteDocuments' 2 and 3.
+pub fn lazy_write_documents(token: &str, request: &[u8]) -> Option<Vec<u8>> {
+    let writes = pb::all(request, 1).into_iter().fold(Out::new(), |o, w| {
+        let (n, body) = pb::first(w, 1).map(|b| (2, b)).unwrap_or_else(|| (3, pb::first(w, 2).unwrap_or_default()));
+        o.msg(1, &Out::new().bytes(n, body))
+    });
+    write_documents(token, &writes.0)?;
+    Some(Out::new().msg(1, &pb::seconds(now())).0)
 }
 
 /// GetDocument: the document, or None (NOT_FOUND).
 pub fn get_document(token: &str, request: &[u8]) -> Option<Vec<u8>> {
-    let (sid, _) = session_of(token)?;
+    let (sid, uid) = session_of(token)?;
     let path = pb::string(request, 1);
     with(|s| {
         let gs = s.sessions.get(&sid)?;
-        gs.docs.contains_key(strip_docs(&path)).then(|| document(gs, strip_docs(&path)).0)
+        gs.docs.contains_key(strip_docs(&path)).then(|| document(gs, strip_docs(&path), &uid).0)
     })
 }
 
@@ -233,7 +284,7 @@ pub fn write_documents(token: &str, request: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// "`prp`.`user_name`" or "a.b" -> its keys.
-fn field_path(p: &str) -> Vec<String> {
+pub(crate) fn field_path(p: &str) -> Vec<String> {
     let (mut keys, mut cur, mut quoted) = (Vec::new(), String::new(), false);
     for ch in p.chars() {
         match ch {
@@ -255,7 +306,7 @@ fn operand(b: &[u8]) -> Value {
 }
 
 /// The document a write touches.
-fn write_path(write: &[u8]) -> Option<String> {
+pub fn write_path(write: &[u8]) -> Option<String> {
     pb::decode(write)?.into_iter().find_map(|(n, v)| match (n, v) {
         (1 | 2, pb::Val::Len(b)) => Some(strip_docs(&pb::string(pb::first(b, 1)?, 1)).to_owned()),
         (3 | 4, pb::Val::Len(b)) => Some(strip_docs(&pb::string(b, 1)).to_owned()),
@@ -271,14 +322,20 @@ fn apply_write(gs: &mut Session, write: &[u8], uid: &str) -> (Option<String>, Ou
             1 | 2 => {
                 let doc = pb::first(body, 1).unwrap_or_default();
                 let path = strip_docs(&pb::string(doc, 1)).to_owned();
-                let fields = pb::first(doc, 2).map(mapvalue::map).unwrap_or_default();
+                let splatoon = gs.room.is_some();
+                let read = if splatoon { mapvalue::exact_map } else { mapvalue::map };
+                let fields = pb::first(doc, 2).map(read).unwrap_or_default();
                 let mask: Vec<String> = if n == 1 {
                     pb::all(body, 2).into_iter().flat_map(|m| pb::all(m, 1)).map(|p| String::from_utf8_lossy(p).into_owned()).collect()
                 } else {
                     vec!["*".into()]
                 };
                 if mask.is_empty() || mask.iter().any(|m| m == "*") || !gs.docs.contains_key(&path) {
-                    gs.docs.insert(path.clone(), fields);
+                    if splatoon {
+                        rooms::merge(gs.docs.entry(path.clone()).or_default(), fields);
+                    } else {
+                        gs.docs.insert(path.clone(), fields);
+                    }
                 } else {
                     let target = gs.docs.get_mut(&path).expect("checked above");
                     for p in mask {
@@ -305,6 +362,7 @@ fn apply_write(gs: &mut Session, write: &[u8], uid: &str) -> (Option<String>, Ou
                         };
                     }
                 }
+                rooms::restore(gs, &path);
                 return (Some(path), Out::new().bytes(1, &[]));
             }
             3 => {
@@ -321,7 +379,8 @@ fn apply_write(gs: &mut Session, write: &[u8], uid: &str) -> (Option<String>, Ou
                         let current = doc.get(&key).and_then(Value::int).unwrap_or(0);
                         match (m, v) {
                             (2, _) => {
-                                doc.insert(key.clone(), Value::Int(now() as i64));
+                                let time = if gs.room.is_some() { Value::Raw(Out::new().msg(6, &pb::seconds(now())).0) } else { Value::Int(now() as i64) };
+                                doc.insert(key.clone(), time);
                             }
                             (3..=5, pb::Val::Len(b)) => {
                                 let Some(x) = operand(b).int() else { continue };
@@ -352,6 +411,7 @@ fn apply_write(gs: &mut Session, write: &[u8], uid: &str) -> (Option<String>, Ou
                         }
                     }
                 }
+                rooms::restore(gs, &path);
                 let values = keys_in_order.iter().fold(Out::new(), |o, k| {
                     o.msg(1, &mapvalue::encode(gs.docs[&path].get(k).unwrap_or(&Value::Null)))
                 });
@@ -360,7 +420,7 @@ fn apply_write(gs: &mut Session, write: &[u8], uid: &str) -> (Option<String>, Ou
             4 => {
                 let path = strip_docs(&pb::string(body, 1)).to_owned();
                 gs.docs.remove(&path);
-                return (Some(path), Out::new().bytes(1, &[]));
+                return (Some(path), Out::new().bytes(if gs.room.is_some() { 3 } else { 1 }, &[]));
             }
             _ => {}
         }
@@ -398,6 +458,9 @@ fn run_writes(gs: &mut Session, writes: &[Vec<u8>], uid: &str) -> Vec<Out> {
             }
         }
     }
+    if gs.jamboree() && changed.iter().any(|p| p == "__gs/m") && gs.members.first().is_some_and(|h| h == uid) {
+        super::matchmaking::mirror_room(gs);
+    }
     if changed.iter().any(|p| p == "__gs/m") && gs.docs.get("__gs/m") != gs.docs.get("__gs/s") {
         if let Some(m) = gs.docs.get("__gs/m").cloned() {
             gs.docs.insert("__gs/s".into(), m);
@@ -412,8 +475,12 @@ fn run_writes(gs: &mut Session, writes: &[Vec<u8>], uid: &str) -> Vec<Out> {
             push(gs, p, DOC_MODIFIED);
         }
     }
-    release_current(gs);
-    referee(gs, &seen);
+    if gs.room.is_some() {
+        rooms::after_writes(gs, &seen, uid);
+    } else {
+        release_current(gs);
+        referee(gs, &seen);
+    }
     results
 }
 
@@ -421,7 +488,7 @@ pub fn push(gs: &Session, path: &str, kind: u64) {
     for w in &gs.watchers {
         for (target, (docs, collection)) in &w.targets {
             if covers(path, docs, collection) {
-                let _ = w.tx.send(change(target, gs, path, kind));
+                let _ = w.tx.send(change(target, gs, path, kind, &w.uid));
             }
         }
     }

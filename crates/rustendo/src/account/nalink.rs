@@ -586,11 +586,11 @@ pub(super) fn user_json(app: &App, pid: Option<u64>, user_id: &str, created: u64
     // A bare self (no blob) fails and the console reports the account was never used on a Switch. Mint
     // a structurally valid blob (magic 01606150 + base64 of 168 bytes, first 16 a non-zero id).
     // The console's own blob is given back once it has sent one.
-    let (mut permissions, nx_account, friends_at) = pid
+    let (mut permissions, nx_account, friends_at, blocks_at) = pid
         .and_then(|pid| {
             app.db.read(|d| {
                 let p = d.baas_profiles.get(&pid);
-                Some((p.map(|p| p.permissions.clone()).unwrap_or_default(), p.map(|p| p.nx_account.clone()).unwrap_or_default(), d.friends_updated.get(&pid).copied()))
+                Some((p.map(|p| p.permissions.clone()).unwrap_or_default(), p.map(|p| p.nx_account.clone()).unwrap_or_default(), d.friends_updated.get(&pid).copied(), d.blocks_updated.get(&pid).copied()))
             })
         })
         .unwrap_or_default();
@@ -625,7 +625,7 @@ pub(super) fn user_json(app: &App, pid: Option<u64>, user_id: &str, created: u64
             "extras": { "self": {}, "favoriteFriends": {}, "friends": {}, "foaf": {}, "everyone": {} },
             "updatedAt": created, "logoutAt": 0,
         },
-        "deleted": false, "blocksUpdatedAt": created_at, "friendsUpdatedAt": friends_at.unwrap_or(created_at),
+        "deleted": false, "blocksUpdatedAt": blocks_at.unwrap_or(created_at), "friendsUpdatedAt": friends_at.unwrap_or(created_at),
         "createdAt": created_at, "updatedAt": created,
     })
 }

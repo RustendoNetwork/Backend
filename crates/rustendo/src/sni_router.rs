@@ -28,6 +28,7 @@ api-lp1.znc.srv.nintendo.net=127.0.0.1:8001,\
 web.sd.lp1.acbaa.srv.nintendo.net=127.0.0.1:8004,*.npln.srv.nintendo.net=127.0.0.1:8006,\
 gamesync.npln.nintendo.net=127.0.0.1:8006,\
 *.vermillion.srv.nintendo.net=127.0.0.1:8002,\
+api.hac.lp1.ctest.srv.nintendo.net=127.0.0.1:8002,\
 *.penne.srv.nintendo.net=127.0.0.1:8002,\
 *.dragons.nintendo.net=127.0.0.1:8002,\
 *.eshop.nintendo.net=127.0.0.1:8002,\
@@ -206,6 +207,7 @@ mod tests {
         assert_eq!(lookup(&r, "g2ee2e300-lp1.s.n.srv.nintendo.net"), Some("127.0.0.1:60000"));
         // The system friends module: account logs its requests (nalink::log_unknown) until it serves them.
         assert_eq!(lookup(&r, "api-lp1.frs.srv.nintendo.net"), Some("127.0.0.1:8002"));
+        assert_eq!(lookup(&r, "api.hac.lp1.ctest.srv.nintendo.net"), Some("127.0.0.1:8002"));
         // Online-play invitations (POST /v2/invitation_groups, the inbox and its unread count).
         assert_eq!(lookup(&r, "app.lp1.five.nintendo.net"), Some("127.0.0.1:8002"));
         // NSO membership check: account logs it (nalink::log_unknown) until its reply format is known.

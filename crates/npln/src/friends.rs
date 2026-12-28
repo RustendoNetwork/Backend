@@ -44,7 +44,28 @@ fn everyone_friends() -> bool {
 
 /// A player signed in to a game (IssuePrearrangedUserToken).
 pub fn signed_in(uid: &str, tenant: &str) {
-    with(|u| u.entry(uid.to_owned()).or_default().tenant = tenant.to_owned());
+    with(|u| {
+        let user = u.entry(uid.to_owned()).or_default();
+        if user.tenant != tenant {
+            user.tenant = tenant.to_owned();
+            user.presence.clear(); // another game's
+        }
+    });
+}
+
+/// Every player seen in a game.
+pub fn known(tenant: &str) -> Vec<String> {
+    with(|u| u.iter().filter(|(_, x)| x.tenant == tenant).map(|(id, _)| id.clone()).collect())
+}
+
+/// A player's presence; None while offline.
+pub fn presence(uid: &str) -> Option<Map> {
+    with(|u| u.get(uid).filter(|x| x.streams > 0).map(|x| x.presence.clone()))
+}
+
+/// Whether the user signed in to this game since the server started.
+pub fn plays(uid: &str, tenant: &str) -> bool {
+    with(|u| u.get(uid).is_some_and(|x| x.tenant == tenant))
 }
 
 /// A KeepAlive stream opened (+1) or closed (-1).
@@ -56,24 +77,24 @@ pub fn stream(uid: &str, delta: i32) {
 }
 
 /// The presence a KeepAlive request carries, with the keys its field mask names (empty: every key).
-fn presence_of(request: &[u8]) -> Option<(Map, Vec<String>)> {
-    fn walk(m: &[u8], depth: u32) -> Option<Map> {
+fn presence_of(request: &[u8], read: fn(&[u8]) -> mapvalue::Value) -> Option<(Map, Vec<String>)> {
+    fn walk(m: &[u8], depth: u32, read: fn(&[u8]) -> mapvalue::Value) -> Option<Map> {
         if depth > 6 {
             return None;
         }
         if pb::first(m, 1).is_some_and(|n| n.ends_with(b"/presence")) {
             return Some(pb::all(m, 3).into_iter().fold(Map::new(), |mut acc, e| {
-                acc.insert(pb::string(e, 1), pb::first(e, 2).map(mapvalue::value).unwrap_or(mapvalue::Value::Null));
+                acc.insert(pb::string(e, 1), pb::first(e, 2).map(read).unwrap_or(mapvalue::Value::Null));
                 acc
             }));
         }
         pb::decode(m)?.into_iter().find_map(|(_, v)| match v {
-            pb::Val::Len(b) if pb::decode(b).is_some() => walk(b, depth + 1),
+            pb::Val::Len(b) if pb::decode(b).is_some() => walk(b, depth + 1, read),
             _ => None,
         })
     }
     let change = pb::first(request, 1)?;
-    let attrs = walk(change, 0)?;
+    let attrs = walk(change, 0, read)?;
     let mask = pb::all(change, 2)
         .into_iter()
         .flat_map(|m| pb::all(m, 1))
@@ -83,13 +104,17 @@ fn presence_of(request: &[u8]) -> Option<(Map, Vec<String>)> {
 }
 
 /// A presence change on KeepAlive: the whole set, or with a mask only the keys it names (a named key left out is
-/// cleared). The game sends everything once, then only what changed.
-pub fn presence_change(uid: &str, request: &[u8]) {
-    let Some((attrs, mask)) = presence_of(request) else { return };
+/// cleared). The game sends everything once, then only what changed. Splatoon 3 leaves the mask out then: its
+/// attributes add to what is there.
+pub fn presence_change(uid: &str, request: &[u8], splatoon: bool) {
+    let Some((attrs, mask)) = presence_of(request, if splatoon { mapvalue::exact } else { mapvalue::value }) else { return };
     with(|u| {
         let user = u.entry(uid.to_owned()).or_default();
         if mask.is_empty() {
-            user.presence = attrs;
+            if !splatoon {
+                user.presence.clear();
+            }
+            user.presence.extend(attrs);
         } else {
             for k in mask {
                 match attrs.get(&k) {
@@ -104,7 +129,7 @@ pub fn presence_change(uid: &str, request: &[u8]) {
 }
 
 /// The caller's friends: (uid, tenant), not the caller.
-fn friends_of(uid: &str) -> Vec<(String, String)> {
+pub fn friends_of(uid: &str) -> Vec<(String, String)> {
     if !everyone_friends() {
         return Vec::new();
     }
@@ -117,7 +142,7 @@ fn friends_of(uid: &str) -> Vec<(String, String)> {
     })
 }
 
-fn hex_id(uid: &str) -> String {
+pub fn hex_id(uid: &str) -> String {
     uid.strip_prefix("u-").unwrap_or(uid).to_owned()
 }
 
@@ -167,7 +192,7 @@ mod tests {
         let attr = Out::new().str(1, "SessionId").msg(2, &mapvalue::encode(&Value::Str("gs-1".into())));
         let p = Out::new().str(1, "tenants/t-f/users/current/presence").msg(3, &attr);
         let change = Out::new().msg(1, &p).msg(2, &Out::new().str(1, "attributes.SessionId"));
-        presence_change("u-bb02", &Out::new().msg(1, &change).0);
+        presence_change("u-bb02", &Out::new().msg(1, &change).0, false);
         let f = friend_users("u-aa01");
         assert_eq!(pb::all(&f, 1).len(), 1, "same game only");
         assert_eq!(pb::string(pb::first(&f, 1).unwrap(), 1), "bb02");

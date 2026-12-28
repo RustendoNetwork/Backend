@@ -13,7 +13,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::rmc::{Request, Response};
 use crate::stream::{Reader, Result, Writer};
 use crate::transport::{Accept, ConnectCheck, Connection, Event};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -69,6 +69,11 @@ fn smash_datastore_answer(method: u32) -> Vec<u8> {
     match method {
         // Reports the game sends (match start, language, statistics) and Quickplay's first check.
         82 | 83 | 94 | 97 => {}
+        // Only without a store (`Backend`): the player's record is not kept, but its calls get the shape they expect.
+        crate::datastore::method::CHANGE_META => {}
+        crate::datastore::method::POST_META_BINARY => {
+            w.u64(1);
+        }
         // Asked at login and before each Quickplay: a list, then {u32, u32, u32, u64}.
         84 => {
             w.u32(0).structure(0, |w| {
@@ -143,6 +148,8 @@ pub fn check_ticket(secure_key: &[u8], payload: &[u8], now: u64) -> Option<Accep
 type PushSink = Box<dyn Fn(SocketAddr, Vec<u8>) + Send + Sync>;
 /// Gets (pid, profile block) each time a player uploads their profile (Ranking).
 type MiiNameSink = Box<dyn Fn(u64, &[u8]) + Send + Sync>;
+/// Gets everyone in a session each time someone joins it.
+type MetSink = Box<dyn Fn(&[u64]) + Send + Sync>;
 
 /// Value of `key` in a station URL like `prudp:/address=1.2.3.4;port=5;PID=7`.
 fn url_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
@@ -212,10 +219,13 @@ pub struct SecureServer {
     push_sink: std::sync::OnceLock<PushSink>,
     /// Other ids players are known by (ACNH: the console id, baasUserID) -> NEX pid.
     aliases: Mutex<HashMap<u64, u64>>,
+    /// (who blocks, who is blocked), as last told by [`SecureServer::set_blocks`].
+    blocks: Mutex<Vec<(u64, u64)>>,
     /// DataStore objects; DataStore calls are not implemented without one.
     datastore: std::sync::OnceLock<Box<dyn crate::datastore::Backend>>,
     ranking: crate::ranking::Ranking,
     mii_name_sink: std::sync::OnceLock<MiiNameSink>,
+    met_sink: std::sync::OnceLock<MetSink>,
     /// UDP endpoint the NAT check last saw from each address, and when: Pia's real port.
     udp_seen: Mutex<HashMap<std::net::Ipv4Addr, (u16, std::time::Instant)>>,
 }
@@ -237,9 +247,11 @@ impl SecureServer {
             pushes_rx: Mutex::new(Some(rx)),
             push_sink: std::sync::OnceLock::new(),
             aliases: Mutex::default(),
+            blocks: Mutex::default(),
             datastore: std::sync::OnceLock::new(),
             ranking: Default::default(),
             mii_name_sink: std::sync::OnceLock::new(),
+            met_sink: std::sync::OnceLock::new(),
             udp_seen: Mutex::default(),
         }
     }
@@ -277,6 +289,18 @@ impl SecureServer {
     /// Records that `alias` (a console id) names player `pid`.
     pub fn set_alias(&self, alias: u64, pid: u64) {
         self.aliases.lock().unwrap_or_else(|e| e.into_inner()).insert(alias, pid);
+    }
+
+    /// Replaces the players' block lists, (who blocks, who is blocked): automatic matchmaking keeps
+    /// each pair apart, whichever of the two searches. Joining a chosen session is not affected.
+    pub fn set_blocks(&self, blocks: Vec<(u64, u64)>) {
+        *self.blocks.lock().unwrap_or_else(|e| e.into_inner()) = blocks;
+    }
+
+    /// Everyone whom one of `pids` blocks or who blocks one of them.
+    fn blocked_with(&self, pids: &[u64]) -> HashSet<u64> {
+        let blocks = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        blocks.iter().flat_map(|&(a, b)| [(a, b), (b, a)]).filter(|(me, _)| pids.contains(me)).map(|(_, other)| other).collect()
     }
 
     /// The NEX pid behind `id`: an alias's player, else `id` itself.
@@ -319,6 +343,11 @@ impl SecureServer {
     /// reads the name from it.
     pub fn set_mii_name_sink(&self, sink: impl Fn(u64, &[u8]) + Send + Sync + 'static) {
         let _ = self.mii_name_sink.set(Box::new(sink));
+    }
+
+    /// Called with the players of a session, two or more, each time someone joins it.
+    pub fn set_met_sink(&self, sink: impl Fn(&[u64]) + Send + Sync + 'static) {
+        let _ = self.met_sink.set(Box::new(sink));
     }
 
     pub fn set_push_sink(&self, sink: impl Fn(SocketAddr, Vec<u8>) + Send + Sync + 'static) {
@@ -399,6 +428,17 @@ impl SecureServer {
         out
     }
 
+    /// Sends [`Self::joined_notice`]s.
+    fn tell_joined(&self, notices: Vec<(Vec<u64>, NotificationEvent)>) {
+        for (to, e) in notices {
+            self.notify(&to, &e);
+            // The one to everyone; those to the joiner alone name one player each.
+            if let Some(sink) = self.met_sink.get().filter(|_| to.len() > 1) {
+                sink(&to);
+            }
+        }
+    }
+
     /// Tracks connections; returns `(pid, online)` when the player's presence changed.
     pub fn event(&self, addr: SocketAddr, conn: &Connection, event: Event) -> Option<(u64, bool)> {
         self.event_for(addr, conn.user_pid, event)
@@ -460,12 +500,21 @@ impl SecureServer {
         match req.protocol {
             PROTOCOL => self.call(addr, pid, req.method, &req.params),
             nat::PROTOCOL => self.call_nat(pid, req.method, &req.params),
+            crate::datastore::PROTOCOL if arenas => {
+                use crate::datastore::{call_record, error, method as d};
+                match self.datastore.get() {
+                    Some(b) if matches!(req.method, d::GET_META | d::POST_META_BINARY | d::CHANGE_META) => {
+                        call_record(b.as_ref(), pid, req.method, &req.params)
+                            .map_err(|e| if e == Some(error::NOT_FOUND) { Some(ARENA_DATASTORE_NOT_FOUND) } else { e })
+                    }
+                    // Super Smash Bros. Ultimate stops with "unstable network connection" when a start-up
+                    // call to DataStore or Utility (below) is refused.
+                    None if req.method == d::GET_META => Err(Some(ARENA_DATASTORE_NOT_FOUND)),
+                    _ => Ok(smash_datastore_answer(req.method)),
+                }
+            }
             crate::datastore::PROTOCOL => match self.datastore.get() {
                 Some(b) => crate::datastore::call(b.as_ref(), pid, req.method, &req.params),
-                // Super Smash Bros. Ultimate stops with "unstable network connection" when a start-up
-                // call to DataStore or Utility (below) is refused.
-                None if arenas && req.method == crate::datastore::method::GET_META => Err(Some(ARENA_DATASTORE_NOT_FOUND)),
-                None if arenas => Ok(smash_datastore_answer(req.method)),
                 None => Err(Some(code::NOT_IMPLEMENTED)),
             },
             protocol::MATCHMAKING | protocol::MATCHMAKING_EXT | protocol::MATCHMAKE_EXTENSION => {
@@ -546,11 +595,16 @@ impl SecureServer {
         k
     }
 
-    fn create_session(&self, pid: u64, mut template: MatchmakeSession) -> std::result::Result<MatchmakeSession, u32> {
+    /// What the server fills in on a session it creates.
+    fn stamp(template: &mut MatchmakeSession) {
         template.started_time = crate::kerberos::datetime(now());
         if template.matchmake_param.body == [0; 4] {
             template.matchmake_param.body = crate::matchmaking::created_session_params();
         }
+    }
+
+    fn create_session(&self, pid: u64, mut template: MatchmakeSession) -> std::result::Result<MatchmakeSession, u32> {
+        Self::stamp(&mut template);
         let s = self.matchmaker.lock().unwrap_or_else(|e| e.into_inner()).create(pid, template, Self::new_session_key()).cloned()?;
         // Debugging P2P only: the key decrypts every Pia packet of this session, so never in production.
         if std::env::var_os("NEX_LOG_SESSION_KEYS").is_some() {
@@ -568,9 +622,7 @@ impl SecureServer {
             let s = mm.join(gid, pid, user_pw, system_pw)?.clone();
             (s, if was_in { Vec::new() } else { Self::joined_notice(&mm, gid, pid, message) })
         };
-        for (to, e) in notice {
-            self.notify(&to, &e);
-        }
+        self.tell_joined(notice);
         Ok(s)
     }
 
@@ -583,16 +635,23 @@ impl SecureServer {
     }
 
     /// Joins a matching session (telling its players) or creates one. `group` is the session of
-    /// the players brought along (0: none); it is never left before the search.
+    /// the players brought along (0: none); it is never left before the search. `party` are those
+    /// players: their blocks count as the caller's do.
+    #[allow(clippy::too_many_arguments)]
     fn auto_session(
         &self,
         pid: u64,
         criteria: &[SearchCriteria],
         targets: &[u32],
-        template: MatchmakeSession,
+        mut template: MatchmakeSession,
         message: &str,
         group: u32,
+        party: &[u64],
     ) -> std::result::Result<MatchmakeSession, u32> {
+        // Super Smash Bros. Ultimate only, as SmashNet does; other games' searches work without it.
+        if self.rules().arenas {
+            Self::stamp(&mut template);
+        }
         if self.rules().leave_before_search {
             self.leave_all_but(group, pid, notification::kind::PARTICIPANT_DISCONNECTED);
         }
@@ -603,9 +662,10 @@ impl SecureServer {
             let nat = |u: &String| Some((url_param(u, "natm")?.parse().ok()?, url_param(u, "natf")?.parse().ok()?));
             online.into_iter().map(|p| (p, stations.get(&p).and_then(|s| s.urls.iter().find_map(nat)).unwrap_or_default())).collect()
         };
+        let avoid = self.blocked_with(&[&[pid], party].concat());
         let (s, notice, log) = {
             let mut mm = self.matchmaker.lock().unwrap_or_else(|e| e.into_inner());
-            let s = mm.auto_matchmake(pid, criteria, targets, template, Self::new_session_key(), &|p| seen.get(&p).copied()).cloned();
+            let s = mm.auto_matchmake(pid, criteria, targets, template, Self::new_session_key(), &|p| seen.get(&p).copied(), &avoid).cloned();
             // The creator of a new session is told of its own arrival too: Mario Kart 8 Deluxe's
             // Pia waits for it before hosting, and gives up with a communication error without it.
             let notice = s.as_ref().map(|s| Self::joined_notice(&mm, s.gathering.id, pid, message)).unwrap_or_default();
@@ -615,9 +675,7 @@ impl SecureServer {
             log_line(&line);
         }
         let s = s?;
-        for (to, e) in notice {
-            self.notify(&to, &e);
-        }
+        self.tell_joined(notice);
         Ok(s)
     }
 
@@ -705,9 +763,7 @@ impl SecureServer {
             let notices: Vec<_> = added.iter().flat_map(|&m| Self::joined_notice(&mm, gid, m, message)).collect();
             (mm.get(gid).map(|e| e.session.clone()).unwrap_or_default(), notices)
         };
-        for (to, e) in notices {
-            self.notify(&to, &e);
-        }
+        self.tell_joined(notices);
         session
     }
 
@@ -750,7 +806,7 @@ impl SecureServer {
                 let criteria = r.list(SearchCriteria::read).map_err(bad)?;
                 let template = MatchmakeSession::read_holder(&mut r).map_err(bad)?;
                 let message = r.string().map_err(bad)?;
-                self.auto_session(pid, &criteria, &[], template, &message, 0).map_err(Some)?.write_holder(&mut w);
+                self.auto_session(pid, &criteria, &[], template, &message, 0, &[]).map_err(Some)?.write_holder(&mut w);
             }
             // The NEX 4 variants take one parameter structure and return the session itself.
             // Party members (`additional_participants`) come along with the caller.
@@ -764,9 +820,7 @@ impl SecureServer {
                 // The creator is told of its own join before the answer (ACNH capture); Pia waits
                 // for this and gives up after 10 s without it.
                 let notice = Self::joined_notice(&self.matchmaker.lock().unwrap_or_else(|e| e.into_inner()), gid, pid, &p.join_message);
-                for (to, e) in notice {
-                    self.notify(&to, &e);
-                }
+                self.tell_joined(notice);
                 self.bring_party(gid, pid, p.gid_for_participation_check, &p.additional_participants, &p.join_message).write(&mut w);
             }
             (protocol::MATCHMAKE_EXTENSION, m::JOIN_MATCHMAKE_SESSION_WITH_PARAM) => {
@@ -780,7 +834,7 @@ impl SecureServer {
             }
             (protocol::MATCHMAKE_EXTENSION, m::AUTO_MATCHMAKE_WITH_PARAM_POSTPONE) => {
                 let p = AutoParam::read(&mut r).map_err(bad)?;
-                let gid = self.auto_session(pid, &p.criteria, &p.target_gids, p.session, &p.join_message, p.gid_for_participation_check).map_err(Some)?.gathering.id;
+                let gid = self.auto_session(pid, &p.criteria, &p.target_gids, p.session, &p.join_message, p.gid_for_participation_check, &p.additional_participants).map_err(Some)?.gathering.id;
                 self.bring_party(gid, pid, p.gid_for_participation_check, &p.additional_participants, &p.join_message).write(&mut w);
             }
             // FindMatchmakeSessionByParticipantParam {participants, result option, block list param}
@@ -1132,6 +1186,9 @@ mod tests {
         };
         let (a, b): (SocketAddr, SocketAddr) = ("1.1.1.1:1".parse().unwrap(), "2.2.2.2:2".parse().unwrap());
         let (p1, p2) = (player(1), player(2));
+        let met = Arc::new(Mutex::new(Vec::new()));
+        let seen = met.clone();
+        s.set_met_sink(move |pids| seen.lock().unwrap().push(pids.to_vec()));
         s.event(a, &p1, Event::Connected);
         s.event(b, &p2, Event::Connected);
         let mut w = Writer::new();
@@ -1163,6 +1220,7 @@ mod tests {
             [(b, kind::PARTICIPANT_JOINED, g, 1), (a, kind::PARTICIPANT_JOINED, g, 2), (b, kind::PARTICIPANT_JOINED, g, 2)],
             "creating sends nothing; the joiner hears of the player already there, then everyone of the join"
         );
+        assert_eq!(*met.lock().unwrap(), [[1, 2]], "told once who is in it");
 
         // Player 2 asks how to reach the host.
         let mut w = Writer::new();
@@ -1650,6 +1708,49 @@ mod tests {
             found
         }
 
+        #[test]
+        fn searches_keep_blocked_players_apart() {
+            let by_mode = Rules { by_game_mode: true, ..Default::default() };
+            for rules in [Rules::default(), by_mode, Rules { arenas: true, leave_before_search: true, ..by_mode }] {
+                let search = |s: &SecureServer, pid: u64, gid_for_participation_check: u32, party: &[u64]| {
+                    let p = AutoParam {
+                        session: session(4, 7, vec![]),
+                        criteria: vec![SearchCriteria::default()],
+                        additional_participants: party.to_vec(),
+                        gid_for_participation_check,
+                        ..Default::default()
+                    };
+                    one(call(s, pid, EXT, m::AUTO_MATCHMAKE_WITH_PARAM_POSTPONE, |w| p.write(w)).unwrap()).gathering.id
+                };
+                // Whoever of the two blocks the other, the second to search gets a room of their own.
+                for pair in [(1, 2), (2, 1)] {
+                    let s = server(rules);
+                    s.set_blocks(vec![pair]);
+                    let room = search(&s, 1, 0, &[]);
+                    assert_ne!(search(&s, 2, 0, &[]), room, "{pair:?} {rules:?}");
+                    assert_eq!(search(&s, 3, 0, &[]), room, "no block: the oldest room");
+                    // A session the player names is theirs to join.
+                    call(&s, 2, EXT, m::JOIN_MATCHMAKE_SESSION_WITH_PARAM, |w| JoinParam { gid: room, ..Default::default() }.write(w)).unwrap();
+                }
+                // Unblocked again.
+                let s = server(rules);
+                s.set_blocks(vec![(1, 2)]);
+                s.set_blocks(vec![]);
+                let room = search(&s, 1, 0, &[]);
+                assert_eq!(search(&s, 2, 0, &[]), room, "{rules:?}");
+                // A player brought along counts as the one who searches.
+                let s = server(rules);
+                s.set_blocks(vec![(1, 4)]);
+                let room = search(&s, 1, 0, &[]);
+                let locked = MatchmakeSession { open_participation: false, ..session(4, 9, vec![]) };
+                let group = one(call(&s, 3, EXT, m::CREATE_MATCHMAKE_SESSION_WITH_PARAM, |w| CreateParam { session: locked, ..Default::default() }.write(w)).unwrap()).gathering.id;
+                s.matchmaker.lock().unwrap().set_open(group, 3, true).unwrap();
+                call(&s, 4, EXT, m::JOIN_MATCHMAKE_SESSION, |w| { w.u32(group).string(""); }).unwrap();
+                s.matchmaker.lock().unwrap().set_open(group, 3, false).unwrap();
+                assert_ne!(search(&s, 3, group, &[4]), room, "{rules:?}");
+            }
+        }
+
         fn create(s: &SecureServer, pid: u64, password: &str) -> MatchmakeSession {
             let session = MatchmakeSession { user_password: password.into(), ..session(4, 7, vec![]) };
             one(call(s, pid, EXT, m::CREATE_MATCHMAKE_SESSION_WITH_PARAM, |w| CreateParam { session, ..Default::default() }.write(w)).unwrap())
@@ -1749,6 +1850,25 @@ mod tests {
         }
 
         #[test]
+        fn quickplay_sessions_are_stamped_only_for_smash() {
+            let search = |s: &SecureServer, pid| {
+                one(call(s, pid, EXT, m::AUTO_MATCHMAKE_WITH_PARAM_POSTPONE, |w| AutoParam { session: session(4, 7, vec![]), ..Default::default() }.write(w)).unwrap())
+            };
+            let s = smash();
+            let (made, joined) = (search(&s, 1), search(&s, 2));
+            assert_ne!(made.started_time, session(4, 7, vec![]).started_time);
+            assert_eq!(made.matchmake_param.body, crate::matchmaking::created_session_params());
+            assert_eq!(
+                (joined.gathering.id, joined.started_time, &joined.matchmake_param),
+                (made.gathering.id, made.started_time, &made.matchmake_param),
+                "the player who joins sees the same"
+            );
+
+            let other = search(&server(Rules { by_game_mode: true, ..Default::default() }), 1);
+            assert_eq!((other.started_time, other.matchmake_param), (session(4, 7, vec![]).started_time, session(4, 7, vec![]).matchmake_param));
+        }
+
+        #[test]
         fn quickplay_stays_apart_from_arenas() {
             let s = smash();
             let arena = create(&s, 1, "");
@@ -1832,9 +1952,10 @@ mod tests {
             assert_eq!(store(84), [vec![0; 5], vec![20], vec![0; 3 + 20]].concat());
             assert_eq!(store(95), [0, 1, 0, 0, 0, 0]);
             assert_eq!(store(66), [0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0]);
-            for method in [82, 83, 94, 97] {
+            for method in [82, 83, 94, 97, datastore::method::CHANGE_META] {
                 assert!(store(method).is_empty(), "{method}");
             }
+            assert_eq!(store(datastore::method::POST_META_BINARY).len(), 8, "a u64 data id");
             // The queue asked for, or 2.
             let group = |mode: &[u8]| call(&s, 1, EXT, m::GET_QUEUE_GROUP, |w| w.0.extend_from_slice(mode));
             assert_eq!([group(&[7, 0, 0, 0]), group(&[0; 4]), group(&[])], [7u32, 2, 2].map(|g| Ok(g.to_le_bytes().to_vec())));

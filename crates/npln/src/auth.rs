@@ -42,6 +42,13 @@ pub fn issue_prearranged_user_token(request: &[u8]) -> Option<Vec<u8>> {
     issue(request, crate::VERIFY_ID_TOKEN.get().map(|v| &**v), std::env::var("NPLN_OPEN_SIGN_IN").is_ok_and(|v| v == "1"))
 }
 
+/// The NPLN user of an account's credential message {1 id token}.
+pub fn account(credential: &[u8]) -> Option<String> {
+    let mut request = Vec::new();
+    put_bytes(&mut request, 3, credential);
+    user_id(&request, crate::VERIFY_ID_TOKEN.get().map(|v| &**v), std::env::var("NPLN_OPEN_SIGN_IN").is_ok_and(|v| v == "1"))
+}
+
 type Verify<'a> = Option<&'a (dyn Fn(&str) -> Option<String> + Send + Sync)>;
 
 fn issue(request: &[u8], verify: Verify, open: bool) -> Option<Vec<u8>> {
@@ -59,15 +66,89 @@ fn issue(request: &[u8], verify: Verify, open: bool) -> Option<Vec<u8>> {
     };
     tracing::info!("npln auth: signed in as {user_id}");
     crate::friends::signed_in(&user_id, &tenant);
-    let user_id = user_id.as_str();
+    let mut response = Vec::new();
+    put_bytes(&mut response, 1, &user_message(&tenant, &user_id));
+    put_bytes(&mut response, 2, &token_message(&tenant, &user_id));
+    Some(response)
+}
+
+/// Super Mario Party Jamboree signs in with two calls instead of one: CreateUser { 1 parent, 2 user, 3 credential }
+/// gives the user, then IssueToken { 1 user name, 2 credential } its token, which RefreshToken { 1 user name,
+/// 2 refresh token } renews. IssueAnonymousUserToken { 1 tenant, 2 credential } gives a token alone. Shapes from
+/// OpenPak's npln (AGPL-3.0; read, not copied). None: the credential is no account's.
+pub fn create_user(request: &[u8], tenant: &str) -> Option<Vec<u8>> {
+    let uid = account_in(request, 3)?;
+    tracing::info!("npln auth: created {uid}");
+    crate::friends::signed_in(&uid, tenant);
+    Some(user_message(tenant, &uid))
+}
+
+pub fn issue_token(request: &[u8], tenant: &str) -> Option<Vec<u8>> {
+    let uid = account_in(request, 2)?;
+    tracing::info!("npln auth: signed in as {uid}");
+    crate::friends::signed_in(&uid, tenant);
+    Some(crate::pb::Out::new().bytes(1, &token_message(tenant, &uid)).0)
+}
+
+pub fn refresh_token(request: &[u8], tenant: &str) -> Option<Vec<u8>> {
+    let refresh = crate::pb::string(request, 2);
+    let uid = refresh.strip_prefix(TOKEN_PREFIX)?.strip_suffix(REFRESH_SUFFIX)?;
+    Some(crate::pb::Out::new().bytes(1, &token_message(tenant, uid)).0)
+}
+
+/// UserService/QueryUserExternalIds: which NPLN users some accounts are {1 tenant, 2 {1 external ids {1 type, 2 id}}},
+/// or the reverse {3 {1 user names}} -> {1 {1 name, 2 user, 3 external id}}. An id is the account's, in hex, which is
+/// also the user's after "u-"; one that never signed in to this game is left out.
+pub fn query_user_external_ids(request: &[u8], tenant: &str) -> Vec<u8> {
+    use crate::pb::{self, Out};
+    let ids = pb::first(request, 2).map(|c| pb::all(c, 1)).unwrap_or_default().into_iter().map(|e| pb::string(e, 2).to_ascii_lowercase());
+    let users = pb::first(request, 3).map(|c| pb::all(c, 1)).unwrap_or_default();
+    let users = users.into_iter().filter_map(|u| std::str::from_utf8(u).ok()?.rsplit("/u-").next().map(str::to_owned));
+    ids.chain(users)
+        .filter(|id| crate::friends::plays(&format!("u-{id}"), tenant))
+        .fold(Out::new(), |o, id| {
+            let external = Out::new().varint(1, 1).str(2, &id);
+            let name = format!("tenants/{tenant}/userExternalIds/{id}");
+            o.msg(1, &Out::new().str(1, &name).str(2, &format!("tenants/{tenant}/users/u-{id}")).msg(3, &external))
+        })
+        .0
+}
+
+fn account_in(request: &[u8], credential: u64) -> Option<String> {
+    let uid = user_id_in(
+        request,
+        credential,
+        crate::VERIFY_ID_TOKEN.get().map(|v| &**v),
+        std::env::var("NPLN_OPEN_SIGN_IN").is_ok_and(|v| v == "1"),
+    );
+    if uid.is_none() {
+        tracing::warn!("npln auth: the id token is not a Rustendo account's; refused");
+    }
+    uid
+}
+
+const TOKEN_PREFIX: &str = "rustendo-npln-";
+const REFRESH_SUFFIX: &str = "-field2";
+const ACCESS_SUFFIX: &str = "-field3-longer";
+
+/// The user an access token was issued to, for a game that sends no `uid` header.
+pub fn bearer_user(token: &str) -> Option<&str> {
+    token.strip_prefix(TOKEN_PREFIX)?.strip_suffix(ACCESS_SUFFIX)
+}
+
+fn token_message(tenant: &str, user_id: &str) -> Vec<u8> {
     let mut token = Vec::new();
     put_string(&mut token, 1, &format!("tenants/{tenant}/users/{user_id}"));
-    put_string(&mut token, 2, &format!("rustendo-npln-{user_id}-field2"));
-    put_string(&mut token, 3, &format!("rustendo-npln-{user_id}-field3-longer"));
+    put_string(&mut token, 2, &format!("{TOKEN_PREFIX}{user_id}{REFRESH_SUFFIX}"));
+    put_string(&mut token, 3, &format!("{TOKEN_PREFIX}{user_id}{ACCESS_SUFFIX}"));
     let mut expires_in = Vec::new();
     put_varint(&mut expires_in, 1 << 3); // seconds, varint
     put_varint(&mut expires_in, TOKEN_SECONDS);
     put_bytes(&mut token, 4, &expires_in);
+    token
+}
+
+fn user_message(tenant: &str, user_id: &str) -> Vec<u8> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let mut timestamp = Vec::new();
     put_varint(&mut timestamp, 1 << 3);
@@ -77,10 +158,7 @@ fn issue(request: &[u8], verify: Verify, open: bool) -> Option<Vec<u8>> {
     put_string(&mut user, 2, USER_ALIAS);
     put_bytes(&mut user, 3, &timestamp); // created
     put_bytes(&mut user, 4, &timestamp); // updated
-    let mut response = Vec::new();
-    put_bytes(&mut response, 1, &user);
-    put_bytes(&mut response, 2, &token);
-    Some(response)
+    user
 }
 
 /// The NPLN user for a sign-in: `u-` and the account's `baas_id` (16 hex digits), from the credential's id token,
@@ -91,8 +169,15 @@ fn issue(request: &[u8], verify: Verify, open: bool) -> Option<Vec<u8>> {
 /// With `NPLN_OPEN_SIGN_IN=1` a token that is not an account's still signs in, as a user of its own: "u-" and an
 /// FNV-1a hash of the token (Rustendo-MKW-Plugin's placeholder names the player, `;player=`). Off by default.
 fn user_id(request: &[u8], verify: Verify, open: bool) -> Option<String> {
-    let token = crate::field_bytes(request, 3).and_then(|c| crate::field_bytes(c, 1)).unwrap_or_default();
-    let token = std::str::from_utf8(token).unwrap_or_default();
+    user_id_in(request, 3, verify, open)
+}
+
+/// [`user_id`] with the credential in field `credential`.
+fn user_id_in(request: &[u8], credential: u64, verify: Verify, open: bool) -> Option<String> {
+    let token = crate::field_bytes(request, credential).and_then(|c| crate::field_bytes(c, 1)).unwrap_or_default();
+    // Jamboree reads the token from a buffer as a C string: bytes that belong to no JWT can follow it.
+    let end = token.iter().position(|b| !(b.is_ascii_alphanumeric() || b"-_.;=".contains(b))).unwrap_or(token.len());
+    let token = std::str::from_utf8(&token[..end]).unwrap_or_default();
     if let Some(verify) = verify {
         let account = [Some(token.to_owned()), wrapped(token)].into_iter().flatten().find_map(|t| verify(&t));
         if let Some(sub) = account.filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())) {
@@ -235,10 +320,32 @@ mod tests {
         let claims = URL_SAFE_NO_PAD.encode(serde_json::json!({ "sub": "x", "nnex": "good.id.token" }).to_string());
         let wrapper = format!("eyJhbGciOiJSUzI1NiJ9.{claims}.{}", URL_SAFE_NO_PAD.encode([0u8; 64]));
         assert_eq!(user_id(&request(&wrapper), Some(&verify), false).as_deref(), Some("u-88a55a02da3ab07b"));
+        // what follows the token in the game's buffer is not part of it
+        let mut trailing = b"good.id.token".to_vec();
+        trailing.extend([0xbc, 0x30, 0x3a]);
+        let trailing = crate::pb::Out::new().msg(3, &crate::pb::Out::new().bytes(1, &trailing)).0;
+        assert_eq!(user_id(&trailing, Some(&verify), false).as_deref(), Some("u-88a55a02da3ab07b"));
         // a token the account service does not vouch for, or a wrapper around one, is refused
         assert_eq!(user_id(&request("other.id.token"), Some(&verify), false), None);
         let forged = URL_SAFE_NO_PAD.encode(serde_json::json!({ "nnex": "a.b.c" }).to_string());
         assert_eq!(user_id(&request(&format!("x.{forged}.y")), Some(&verify), false), None);
+    }
+
+    #[test]
+    fn a_token_names_its_user_and_renews() {
+        let token = token_message("t-x", "u-88a55a02da3ab07b");
+        assert_eq!(bearer_user(&crate::pb::string(&token, 3)), Some("u-88a55a02da3ab07b"));
+        assert_eq!(bearer_user("gs-0011"), None);
+        let request = crate::pb::Out::new().str(1, "user").str(2, &crate::pb::string(&token, 2));
+        let renewed = refresh_token(&request.0, "t-x").unwrap();
+        assert_eq!(crate::field_bytes(&renewed, 1), Some(&token[..]));
+        assert!(refresh_token(b"", "t-x").is_none());
+        // CreateUser holds the credential in field 3, IssueToken in field 2
+        let verify = |t: &str| (t == "good").then(|| "88A55A02DA3AB07B".to_owned());
+        let credential = crate::pb::Out::new().str(1, "good");
+        let issue = crate::pb::Out::new().str(1, "user").msg(2, &credential).0;
+        assert_eq!(user_id_in(&issue, 2, Some(&verify), false).as_deref(), Some("u-88a55a02da3ab07b"));
+        assert_eq!(user_id_in(&issue, 3, Some(&verify), false), None);
     }
 
     #[test]

@@ -17,8 +17,10 @@ use crate::stream::{Reader, Result, Writer};
 pub const PROTOCOL: u16 = 115;
 
 pub mod method {
-    /// Super Smash Bros. Ultimate asks for one at start-up (answered in `secure`).
+    /// Super Smash Bros. Ultimate's player record ([`call_record`](super::call_record)).
     pub const GET_META: u32 = 8;
+    pub const POST_META_BINARY: u32 = 21;
+    pub const CHANGE_META: u32 = 38;
     pub const PREPARE_UPDATE_OBJECT: u32 = 10;
     pub const COMPLETE_UPDATE_OBJECT: u32 = 11;
     pub const SEARCH_OBJECT: u32 = 12;
@@ -48,6 +50,26 @@ pub struct PostParam {
     pub flag: u32,
     pub period: u16,
     pub tags: Vec<String>,
+}
+
+/// ChangeMeta's `modifiesFlag` bits: which fields to replace. 0x40 (updated time), 0x100 (referred
+/// count) and 0x200 (status) are not kept.
+pub mod modifies {
+    pub const NAME: u32 = 0x01;
+    pub const PERMISSION: u32 = 0x02;
+    pub const DEL_PERMISSION: u32 = 0x04;
+    pub const PERIOD: u32 = 0x08;
+    pub const META_BINARY: u32 = 0x10;
+    pub const TAGS: u32 = 0x20;
+    pub const DATA_TYPE: u32 = 0x80;
+}
+
+/// Which record a call means: `data_id`, or when that is 0 the one in `owner`'s persistence `slot`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecordKey {
+    pub data_id: u64,
+    pub owner: u64,
+    pub slot: u16,
 }
 
 /// SearchObject's filters that the server applies.
@@ -110,6 +132,17 @@ pub trait Backend: Send + Sync {
     /// The new version and its upload URL.
     fn prepare_update(&self, pid: u64, data_id: u64, size: u32) -> std::result::Result<(u32, Transfer), u32>;
     fn complete_update(&self, pid: u64, data_id: u64, version: u32, success: bool) -> std::result::Result<(), u32>;
+    /// Stores a record that is all metadata (no file), replacing `pid`'s last one in `slot`: its data id.
+    fn post_record(&self, _pid: u64, _slot: u16, _p: &PostParam) -> std::result::Result<u64, u32> {
+        Err(code::NOT_IMPLEMENTED)
+    }
+    fn record(&self, _pid: u64, _key: RecordKey) -> std::result::Result<MetaInfo, u32> {
+        Err(code::NOT_IMPLEMENTED)
+    }
+    /// Replaces the fields of `pid`'s record that `flags` ([`modifies`]) names.
+    fn change_record(&self, _pid: u64, _key: RecordKey, _flags: u32, _p: &PostParam) -> std::result::Result<(), u32> {
+        Err(code::NOT_IMPLEMENTED)
+    }
     /// Every object of the store, for admin tools (default: none).
     fn admin_objects(&self) -> Vec<AdminObject> {
         Vec::new()
@@ -183,6 +216,68 @@ pub fn call(backend: &dyn Backend, pid: u64, method: u32, params: &[u8]) -> std:
     Ok(w.0)
 }
 
+/// Answers GetMeta, PostMetaBinary and ChangeMeta. Super Smash Bros. Ultimate keeps one record per
+/// player with them (persistence slot 0, about 900 bytes): read at login, posted when a match
+/// starts if there was none, changed after the results. Its game judges disconnects by it.
+/// `Err(None)` means the parameters did not parse.
+pub fn call_record(backend: &dyn Backend, pid: u64, method: u32, params: &[u8]) -> std::result::Result<Vec<u8>, Option<u32>> {
+    let mut r = Reader::new(params);
+    let mut w = Writer::new();
+    match method {
+        method::GET_META => {
+            let key = r
+                .structure(|r, _| {
+                    let data_id = r.u64()?;
+                    let (owner, slot) = read_persistence_target(r)?;
+                    Ok(RecordKey { data_id, owner, slot })
+                })
+                .map_err(|_| None)?;
+            write_meta_info(&mut w, &backend.record(pid, key)?);
+        }
+        method::POST_META_BINARY => {
+            let (p, slot) = r
+                .structure(|r, _| {
+                    let p = read_post_param(r)?;
+                    r.list(|r| r.structure(|_, _| Ok(())))?; // ratingInitParams
+                    Ok((p, r.structure(|r, _| r.u16())?))
+                })
+                .map_err(|_| None)?;
+            w.u64(backend.post_record(pid, slot, &p)?);
+        }
+        method::CHANGE_META => {
+            let (key, flags, p) = r.structure(|r, _| read_change_param(r)).map_err(|_| None)?;
+            backend.change_record(pid, key, flags, &p)?;
+        }
+        _ => return Err(Some(code::NOT_IMPLEMENTED)),
+    }
+    Ok(w.0)
+}
+
+/// owner, slot
+fn read_persistence_target(r: &mut Reader) -> Result<(u64, u16)> {
+    r.structure(|r, _| Ok((r.u64()?, r.u16()?)))
+}
+
+fn read_change_param(r: &mut Reader) -> Result<(RecordKey, u32, PostParam)> {
+    let (data_id, flags) = (r.u64()?, r.u32()?);
+    let name = r.string()?;
+    let permission = read_permission(r)?;
+    let del_permission = read_permission(r)?;
+    let period = r.u16()?;
+    let meta_binary = r.qbuffer()?.to_vec();
+    let tags = r.list(|r| r.string())?;
+    r.u64()?; // updatePassword
+    r.u32()?; // referredCnt
+    let data_type = r.u16()?;
+    r.u8()?; // status
+    // shortcut: compareParam is not checked (Smash sends comparison flag 0, nothing to compare);
+    // check it once a game sets one.
+    r.structure(|_, _| Ok(()))?;
+    let (owner, slot) = read_persistence_target(r)?;
+    let p = PostParam { name, data_type, meta_binary, permission, del_permission, period, tags, ..Default::default() };
+    Ok((RecordKey { data_id, owner, slot }, flags, p))
+}
+
 fn read_search_param(r: &mut Reader) -> Result<SearchParam> {
     r.u8()?; // searchTarget
     r.list(|r| r.u64())?; // ownerIds
@@ -224,7 +319,7 @@ fn read_post_param(r: &mut Reader) -> Result<PostParam> {
     let period = r.u16()?;
     r.u32()?; // referDataId
     let tags = r.list(|r| r.string())?;
-    // ratingInitParams, persistenceInitParam and extraData follow; nothing in them is used.
+    // ratingInitParams, persistenceInitParam and extraData follow; only `call_record` reads on.
     Ok(PostParam { size, name, data_type, meta_binary, permission, del_permission, flag, period, tags })
 }
 

@@ -16,6 +16,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 /// them. Not a `gw.` host → 404 so it is logged as unexpected rather than silently answered.
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
+        .route("/v1/time", get(network_time))
         .route("/v1/accounts/config", get(accounts_config))
         .route("/v1/accounts/vphyms", get(vphyms).post(vphyms).put(vphyms))
         // Family lending and nearby consoles: Rustendo has neither, said in the shape the console reads
@@ -34,6 +35,17 @@ async fn none(headers: HeaderMap, body: Value) -> Response {
         return StatusCode::NOT_FOUND.into_response();
     }
     Json(body).into_response()
+}
+
+/// `api.hac.<env>.ctest.srv.nintendo.net/v1/time`, where the console sets its network clock; Splatoon 3 does not sign in
+/// without it. Firmware 23 takes only this one key, as a string of milliseconds (OpenPak nx-baas
+/// `internal/services/netdiag.go`, AGPL-3.0-only; README Credits).
+async fn network_time(headers: HeaderMap) -> Response {
+    if !host(&headers).contains(".ctest.") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    ([(header::CACHE_CONTROL, "no-store")], Json(json!({ "unixtime": ms.to_string() }))).into_response()
 }
 
 fn host(h: &HeaderMap) -> String {
@@ -84,9 +96,11 @@ async fn vermillion_device_id(headers: HeaderMap) -> Response {
 }
 
 /// `PUT`/`POST /v1/devices/...` (initialize, penne_id/register, a device record): acknowledged with
-/// 204. The console carries its own state; nothing is stored here.
+/// 204. The console carries its own state; nothing is stored here. Consoles send penne_id/register to
+/// the eShop's `beach.` host.
+/// shortcut: the 204 is a guess for `beach.`, change it if a console still refuses the reply.
 async fn device_ack(headers: HeaderMap) -> Response {
-    if !is_gw(&headers) {
+    if !is_gw(&headers) && !host(&headers).starts_with("beach.") {
         return StatusCode::NOT_FOUND.into_response();
     }
     tracing::info!(target: "nalink", host = %host(&headers), "vermillion device write -> 204");

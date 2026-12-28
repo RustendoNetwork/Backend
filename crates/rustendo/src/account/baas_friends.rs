@@ -148,13 +148,18 @@ fn baas_of(app: &App, pid: u64) -> String {
     app.db.read(|d| d.accounts.get(&pid).map(|a| a.baas_id.clone())).unwrap_or_default()
 }
 
-/// Another player's user object: the account's own minus its device accounts and private extras.
+/// The user object of `pid` as `me` sees it: the account's own minus its device accounts and private extras, and
+/// with zeros for a friend code `me` must not see (`Data::hides_code`).
+/// shortcut: zeros keep the shape consoles parse; not tried on a real one, drop the field if it refuses them.
 /// Never call it inside `app.db.read`/`write`: `user_json` reads the store itself.
-fn public_user(app: &App, pid: u64) -> Value {
+pub(super) fn public_user(app: &App, me: u64, pid: u64) -> Value {
     let (baas_id, created) = app.db.read(|d| d.accounts.get(&pid).map(|a| (a.baas_id.clone(), a.created))).unwrap_or_default();
     let mut u = nalink::user_json(app, Some(pid), &baas_id, created, None);
     u["deviceAccounts"] = json!([]);
     u["extras"]["self"] = json!({});
+    if app.db.read(|d| d.hides_code(me, pid)) {
+        u["links"]["friendCode"]["id"] = json!("0000-0000-0000");
+    }
     u
 }
 
@@ -177,7 +182,7 @@ fn since(app: &App, a: u64, b: u64) -> u64 {
 fn relationship_json(app: &App, me: u64, other: u64) -> Value {
     let t = since(app, me, other);
     let prefs = app.db.read(|d| d.friend_prefs.get(&format!("{me}:{other}")).cloned()).unwrap_or_default();
-    let mut friend = public_user(app, other);
+    let mut friend = public_user(app, me, other);
     friend["presence"] = console_presence::presence_json(app, other, me);
     json!({
         "friendId": baas_of(app, other), "friend": friend, "isFavorite": prefs.favorite,
@@ -218,12 +223,12 @@ fn find_request(d: &Data, id: &str) -> Option<(u64, u64)> {
     }
 }
 
-fn request_json(app: &App, from: u64, to: u64, state: &str) -> Value {
+fn request_json(app: &App, me: u64, from: u64, to: u64, state: &str) -> Value {
     let (id, t) = request_meta(app, from, to);
     json!({
         "id": id, "state": state, "channels": ["FRIEND_CODE"],
-        "senderId": baas_of(app, from), "sender": public_user(app, from),
-        "receiverId": baas_of(app, to), "receiver": public_user(app, to),
+        "senderId": baas_of(app, from), "sender": public_user(app, me, from),
+        "receiverId": baas_of(app, to), "receiver": public_user(app, me, to),
         "createdAt": t, "updatedAt": t,
     })
 }
@@ -231,7 +236,7 @@ fn request_json(app: &App, from: u64, to: u64, state: &str) -> Value {
 /// `GET /1.0.0/users?filter.links.friendCode.id.$in=1234-5678-9012[,...]` (the add-friend search) or
 /// `filter.id.$in=<baas id>[,...]`. Banned and locked accounts are not found.
 pub(super) async fn search(State(app): S, headers: HeaderMap, uri: Uri, Query(q): Query<HashMap<String, String>>) -> Reply {
-    caller(&app, &headers, None, &uri)?;
+    let me = caller(&app, &headers, None, &uri)?.unwrap_or(0);
     let values = |key: &str| q.get(key).map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>()).unwrap_or_default();
     let (codes, ids) = (values("filter.links.friendCode.id.$in"), values("filter.id.$in"));
     if q.keys().any(|k| k.starts_with("filter.links.friendCode")) && codes.iter().any(|c| parse_code(c).is_none()) {
@@ -249,7 +254,14 @@ pub(super) async fn search(State(app): S, headers: HeaderMap, uri: Uri, Query(q)
     });
     // A 200 is not logged elsewhere: say whether the console got nobody or got a user it then dropped.
     tracing::info!(target: "nalink", ?codes, ?ids, found = ?pids, "baas: user search");
-    let items: Vec<Value> = pids.into_iter().map(|p| public_user(&app, p)).collect();
+    let items: Vec<Value> = pids.into_iter().map(|p| {
+        let mut u = public_user(&app, me, p);
+        // Searched by friend code: that one is known.
+        if let Some(code) = app.db.read(|d| d.accounts.get(&p).map(|a| a.friend_code.clone())).filter(|c| codes.contains(c)) {
+            u["links"]["friendCode"]["id"] = json!(format_code(&code)[3..]);
+        }
+        u
+    }).collect();
     Ok(Json(json!({ "items": items })).into_response())
 }
 
@@ -309,7 +321,7 @@ async fn relationship(State(app): S, headers: HeaderMap, uri: Uri, Path((id, tar
         "sentFriendRequestIds": if sent { json!([request_meta(&app, me.unwrap_or(0), other.unwrap_or(0)).0]) } else { json!([]) },
     });
     if let Some(o) = other {
-        body["targetUser"] = public_user(&app, o);
+        body["targetUser"] = public_user(&app, me.unwrap_or(0), o);
     }
     Ok(Json(body).into_response())
 }
@@ -327,7 +339,7 @@ async fn requests(State(app): S, headers: HeaderMap, uri: Uri, Path((id, mailbox
         .into_iter()
         .take(100)
         .map(|(from, to)| {
-            let mut r = request_json(&app, from, to, "PENDING");
+            let mut r = request_json(&app, me, from, to, "PENDING");
             if !outbox {
                 let read = app.db.read(|d| d.request_meta.get(&format!("{from}:{to}")).is_some_and(|(id, _)| d.read_requests.contains(id)));
                 r["extras"] = json!({ "receiver": { "read": read } });
@@ -372,14 +384,14 @@ async fn send_request(State(app): S, headers: HeaderMap, uri: Uri, body: Bytes) 
                 return Ok("AUTHORIZED");
             }
             if !d.requests.contains(&(me, other)) {
-                d.request_friend(me, other).map_err(|_| fail(StatusCode::PRECONDITION_FAILED, "precondition_failed", "Could not send the request", &uri))?;
+                d.request_friend(me, other, false).map_err(|_| fail(StatusCode::PRECONDITION_FAILED, "precondition_failed", "Could not send the request", &uri))?;
             }
             Ok("PENDING")
         })
         .map_err(internal(&uri))??;
     // An accepted crossed request is still the other player's request (they sent it first).
     let (from, to) = if outcome == "AUTHORIZED" { (other, me) } else { (me, other) };
-    Ok((StatusCode::CREATED, Json(request_json(&app, from, to, outcome))).into_response())
+    Ok((StatusCode::CREATED, Json(request_json(&app, me, from, to, outcome))).into_response())
 }
 
 /// `PATCH /2.0.0/friend_requests/{id}`: a JSON patch setting `/state`, or marking it read.
@@ -434,7 +446,7 @@ fn resolve(app: &App, me: u64, id: &str, state: Option<&str>, uri: &Uri) -> Repl
             }
         })
         .map_err(internal(uri))??;
-    let mut r = request_json(app, from, to, done);
+    let mut r = request_json(app, me, from, to, done);
     if state.is_none() {
         r["extras"] = json!({ "receiver": { "read": true } });
     }
@@ -443,29 +455,25 @@ fn resolve(app: &App, me: u64, id: &str, state: Option<&str>, uri: &Uri) -> Repl
 
 async fn blocks(State(app): S, headers: HeaderMap, uri: Uri, Path(id): Path<String>) -> Reply {
     let me = caller(&app, &headers, Some(&id), &uri)?;
-    let blocked: Vec<u64> = app.db.read(|d| d.blocks.iter().filter(|b| Some(b.0) == me).map(|b| b.1).collect());
-    Ok(list(blocked.into_iter().map(|p| block_json(&app, p)).collect()))
+    let blocked = app.db.read(|d| me.map(|p| d.blocked_by(p)).unwrap_or_default());
+    Ok(list(blocked.into_iter().map(|p| block_json(&app, me.unwrap_or(0), p)).collect()))
 }
 
-fn block_json(app: &App, target: u64) -> Value {
-    json!({ "targetUserId": baas_of(app, target), "targetUser": public_user(app, target) })
+fn block_json(app: &App, me: u64, target: u64) -> Value {
+    json!({ "targetUserId": baas_of(app, target), "targetUser": public_user(app, me, target) })
 }
 
-/// `POST /1.0.0/users/{id}/blocks`: also ends the friendship and any request between the two.
+/// `POST /1.0.0/users/{id}/blocks`: `Data::block`.
 async fn block(State(app): S, headers: HeaderMap, uri: Uri, Path(id): Path<String>, body: Bytes) -> Reply {
     let me = linked(caller(&app, &headers, Some(&id), &uri)?, &uri)?;
     let target = fields(&body).remove("targetUserId").unwrap_or_default();
     let other = app.db.read(|d| by_baas(d, &target)).filter(|&o| o != me);
     let other = other.ok_or_else(|| fail(StatusCode::NOT_FOUND, "resource_is_not_found", "Specified resource is not found", &uri))?;
     app.db
-        .write(|d| {
-            d.unfriend(me, other);
-            d.requests.remove(&(me, other));
-            d.requests.remove(&(other, me));
-            d.blocks.insert((me, other));
-        })
-        .map_err(internal(&uri))?;
-    Ok(Json(block_json(&app, other)).into_response())
+        .write(|d| d.block(me, other))
+        .map_err(internal(&uri))?
+        .map_err(|_| fail(StatusCode::PRECONDITION_FAILED, "precondition_failed", "Block list is full", &uri))?;
+    Ok(Json(block_json(&app, me, other)).into_response())
 }
 
 async fn unblock(State(app): S, headers: HeaderMap, uri: Uri, Path((id, target)): Path<(String, String)>) -> Reply {
@@ -473,7 +481,7 @@ async fn unblock(State(app): S, headers: HeaderMap, uri: Uri, Path((id, target))
     app.db
         .write(|d| {
             if let Some(other) = by_baas(d, &target) {
-                d.blocks.remove(&(me, other));
+                d.unblock(me, other);
             }
         })
         .map_err(internal(&uri))?;

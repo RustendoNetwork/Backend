@@ -1,4 +1,4 @@
-//! Protobuf without schemas: NPLN's messages are known by field number only (docs/mkw.md), so they are read as lists of
+//! Protobuf without schemas: NPLN's messages are known by field number only, so they are read as lists of
 //! fields and written field by field.
 
 /// One field's value as it is on the wire.
@@ -80,6 +80,24 @@ pub fn uint(m: &[u8], n: u64) -> Option<u64> {
     })
 }
 
+/// A repeated number field, packed or not.
+pub fn numbers(m: &[u8], n: u64) -> Vec<u64> {
+    let mut out = Vec::new();
+    for (f, v) in decode(m).unwrap_or_default() {
+        match v {
+            Val::Varint(x) if f == n => out.push(x),
+            Val::Len(b) if f == n => {
+                let mut i = 0;
+                while let Some(x) = varint(b, &mut i) {
+                    out.push(x);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// A message being written.
 #[derive(Default, Clone)]
 pub struct Out(pub Vec<u8>);
@@ -158,5 +176,6 @@ mod tests {
         assert_eq!(string(&m.0, 1), "a");
         assert_eq!(uint(&m.0, 2), Some(300));
         assert!(decode(&[0x0a, 5, 1]).is_none());
+        assert_eq!(numbers(&Out::new().varint(4, 7).bytes(4, &[1, 0xac, 2]).0, 4), vec![7, 1, 300]);
     }
 }

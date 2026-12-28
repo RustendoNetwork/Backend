@@ -18,8 +18,11 @@ mod internal;
 mod leaderboard;
 mod mapvalue;
 mod matchmaking;
+mod met;
 mod pb;
 mod services;
+mod splatoon3;
+mod turn;
 mod ugc;
 
 pub use internal::router as internal_router;
@@ -48,7 +51,10 @@ const NOT_FOUND: &str = "5";
 const INVALID_ARGUMENT: &str = "3";
 const FAILED_PRECONDITION: &str = "9";
 const PERMISSION_DENIED: &str = "7";
+const RESOURCE_EXHAUSTED: &str = "8";
 const UNAVAILABLE: &str = "14";
+const ALREADY_EXISTS: &str = "6";
+const UNAUTHENTICATED: &str = "16";
 const MAX_BODY: usize = 16 << 20;
 
 /// Checks a network service account id token the account service signed; Some(account id) when it is one (the
@@ -69,10 +75,12 @@ where
     std::fs::create_dir_all(&*dir).with_context(|| format!("creating {}", dir.display()))?;
     let app = Router::new().fallback(move |req: Request| capture(dir.clone(), req));
     // STUN: the latency measurement servers, and the ICE servers AllocateIceServerSet names (Pia).
-    for port in services::LATENCY_PORTS.into_iter().chain([matchmaking::STUN_PORT, matchmaking::RELAY_PORT]) {
+    for port in services::LATENCY_PORTS.into_iter().chain([matchmaking::STUN_PORT]) {
         let udp = tokio::net::UdpSocket::bind(("0.0.0.0", port)).await.with_context(|| format!("binding UDP {port}"))?;
         tokio::spawn(latency_udp(udp));
     }
+    let relay = tokio::net::UdpSocket::bind(("0.0.0.0", matchmaking::RELAY_PORT)).await.context("binding UDP 3479")?;
+    tokio::spawn(turn::serve(relay));
     for port in NAT_CHECK_PORTS {
         // nncs (`rustendo all`) holds 10025/10125 on a shared host and answers the same probes: leave those to it.
         match tokio::net::UdpSocket::bind(("0.0.0.0", port)).await {
@@ -85,6 +93,7 @@ where
     }
     let udp = tokio::net::UdpSocket::bind(("0.0.0.0", MONITORING_PORT)).await.context("binding UDP 34343")?;
     tokio::spawn(monitoring(udp));
+    tokio::spawn(matchmaking::follow_blocks());
     matchmaking::start_matcher();
     axum::serve(listener, app).await?;
     Ok(())
@@ -178,11 +187,12 @@ struct Caller {
 
 impl Caller {
     fn of(h: &HeaderMap) -> Self {
-        let uid = header(h, "uid").unwrap_or_default();
+        let bearer = gamesync::bearer(header(h, "authorization").unwrap_or_default());
+        let uid = header(h, "uid").or_else(|| auth::bearer_user(bearer)).unwrap_or_default();
         Caller {
             tenant: header(h, "npln-tenant-id").unwrap_or("unknown").to_owned(),
             uid: if uid.starts_with("u-") || uid.is_empty() { uid.to_owned() } else { format!("u-{uid}") },
-            bearer: gamesync::bearer(header(h, "authorization").unwrap_or_default()).to_owned(),
+            bearer: bearer.to_owned(),
         }
     }
 }
@@ -194,8 +204,11 @@ const PRESENCES: &str = "/nn.npln.friends.v1.PresenceService/SubscribePresences"
 
 async fn capture(dir: Arc<PathBuf>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
+    if !parts.uri.path().starts_with(ugc::HTTP_PREFIX) && splatoon3::ours(&parts) {
+        return splatoon3::serve(parts, body).await;
+    }
     if parts.uri.path() == KEEP_ALIVE {
-        return keep_alive(parts.uri.path(), Caller::of(&parts.headers).uid, body);
+        return keep_alive(parts.uri.path(), Caller::of(&parts.headers).uid, body, false);
     }
     if parts.uri.path() == KEEP_USER_SESSION {
         return keep_user_session(Caller::of(&parts.headers), body);
@@ -232,7 +245,8 @@ async fn capture(dir: Arc<PathBuf>, req: Request) -> Response {
         let presences = path == PRESENCES;
         return follow(move || if presences { friends::presences(&uid) } else { friends::friend_users(&uid) });
     }
-    if let Some(restriction) = upload_restriction(&path, messages.first().copied().unwrap_or_default()) {
+    let restriction = upload_restriction(&path, messages.first().copied().unwrap_or_default());
+    if let Some(restriction) = restriction.filter(|_| caller.tenant != JAMBOREE) {
         if let Err((code, message)) = may_upload(&caller.uid, restriction).await {
             tracing::info!("npln   -> status {code}: {message} ({} has {restriction})", caller.uid);
             return grpc_status(code, message);
@@ -279,20 +293,12 @@ fn upload_restriction(path: &str, request: &[u8]) -> Option<&'static str> {
 /// Refuses an upload when an admin banned the player's account from it. Asks the account service every time
 /// (`NEX_ACCOUNT_URL`, `RUSTENDO_INTERNAL_KEY`), as acnh-api does: a sign-in outlives a ban. No key: allows all.
 async fn may_upload(uid: &str, restriction: &str) -> Result<(), (&'static str, &'static str)> {
-    let Ok(key) = std::env::var("RUSTENDO_INTERNAL_KEY") else { return Ok(()) };
-    // Only `u-<baas_id>` is an account (NPLN_OPEN_SIGN_IN users are not); also keeps the request line whole.
-    let Some(baas_id) = uid.strip_prefix("u-").filter(|b| b.len() == 16 && b.bytes().all(|c| c.is_ascii_hexdigit())) else {
-        return Ok(());
-    };
-    let url = env("NEX_ACCOUNT_URL", "http://127.0.0.1:8080");
-    let host = url.trim_start_matches("http://").trim_end_matches('/');
+    let Some(answer) = ask_account(uid, "").await else { return Ok(()) };
     let unavailable = (UNAVAILABLE, "account service unavailable");
-    let (status, body) = rustendo_common::internal::request_raw(host, &key, "GET", &format!("/internal/accounts/baas/{baas_id}"), "")
-        .await
-        .map_err(|e| {
-            tracing::warn!("npln: account status of {uid}: {e:#}");
-            unavailable
-        })?;
+    let (status, body) = answer.map_err(|e| {
+        tracing::warn!("npln: account status of {uid}: {e:#}");
+        unavailable
+    })?;
     match status {
         404 => Ok(()),
         200..300 => {
@@ -304,6 +310,22 @@ async fn may_upload(uid: &str, restriction: &str) -> Result<(), (&'static str, &
         }
         _ => Err(unavailable),
     }
+}
+
+/// GET `/internal/accounts/baas/<baas_id><rest>` of the account service. None: there is no key, or the player is no
+/// account's.
+async fn ask_account(uid: &str, rest: &str) -> Option<anyhow::Result<(u16, Vec<u8>)>> {
+    // Only `u-<baas_id>` is an account (NPLN_OPEN_SIGN_IN users are not); also keeps the request line whole.
+    let baas_id = uid.strip_prefix("u-").filter(|b| b.len() == 16 && b.bytes().all(|c| c.is_ascii_hexdigit()))?;
+    ask_internal(&format!("/internal/accounts/baas/{baas_id}{rest}")).await
+}
+
+/// GET `path` of the account service. None: there is no key.
+async fn ask_internal(path: &str) -> Option<anyhow::Result<(u16, Vec<u8>)>> {
+    let key = std::env::var("RUSTENDO_INTERNAL_KEY").ok()?;
+    let url = env("NEX_ACCOUNT_URL", "http://127.0.0.1:8080");
+    let host = url.trim_start_matches("http://").trim_end_matches('/');
+    Some(rustendo_common::internal::request_raw(host, &key, "GET", path, "").await)
 }
 
 /// What an implemented method answers.
@@ -319,14 +341,27 @@ enum Reply {
     Error(&'static str, &'static str),
 }
 
+const NO_SESSION: Reply = Reply::Error(FAILED_PRECONDITION, "no game session for this token");
+const NOT_LINKED: Reply = Reply::Error(PERMISSION_DENIED, "not a Rustendo account");
+
+/// Super Mario Party Jamboree's tenant (title 0100965017338000).
+pub(crate) const JAMBOREE: &str = "t-adf89f68-lp1";
+
 /// The reply for an implemented NPLN method, or None to answer UNIMPLEMENTED. `messages` are the request's gRPC
-/// messages (one, for a unary or server-streaming call). Schemas: docs/mkw.md.
+/// messages (one, for a unary or server-streaming call). Schemas: at the top of each service's file.
 fn dispatch(path: &str, messages: &[&[u8]], caller: &Caller) -> Option<Reply> {
     let (tenant, uid) = (caller.tenant.as_str(), caller.uid.as_str());
     let request = messages.first().copied().unwrap_or_default();
     let unary = |m: Option<Vec<u8>>| m.map(Reply::Unary);
     match path.strip_prefix("/nn.npln.")? {
         "auth.v1.Auth/IssuePrearrangedUserToken" => unary(auth::issue_prearranged_user_token(request)),
+        "auth.v1.Auth/CreateUser" => Some(auth::create_user(request, tenant).map_or(NOT_LINKED, Reply::Unary)),
+        "auth.v1.Auth/IssueToken" | "auth.v1.Auth/IssueAnonymousUserToken" => {
+            Some(auth::issue_token(request, tenant).map_or(NOT_LINKED, Reply::Unary))
+        }
+        "auth.v1.Auth/RefreshToken" => Some(auth::refresh_token(request, tenant).map_or(NOT_LINKED, Reply::Unary)),
+        "auth.v1.UserService/QueryUserExternalIds" => unary(Some(auth::query_user_external_ids(request, tenant))),
+        "auth.v1.Auth/ValidateToken" => unary(Some(Vec::new())),
         "matchmaking.v1.GameSessionService/ListLatencyMeasurementServers" => {
             unary(Some(services::list_latency_measurement_servers()))
         }
@@ -349,27 +384,38 @@ fn dispatch(path: &str, messages: &[&[u8]], caller: &Caller) -> Option<Reply> {
         // Stored documents (ugc) answer as documents; with none stored, one empty message and the end, as Reservoir
         // answers it; NPLN_DOCS_MISSING=1 answers each document missing.
         "ugcstore.v1.Ugcstore/BulkGetDocuments" => Some(Reply::Messages(
-            if let Some(found) = ugc::bulk_get_documents(request) {
+            if let Some(found) = ugc::bulk_get_documents(request, tenant) {
                 found
-            } else if std::env::var("NPLN_DOCS_MISSING").is_ok_and(|v| v == "1") {
+            } else if tenant == JAMBOREE || std::env::var("NPLN_DOCS_MISSING").is_ok_and(|v| v == "1") {
                 services::bulk_get_documents(request)
             } else {
                 vec![Vec::new()]
             },
         )),
         "ugcstore.v1.Ugcstore/GetDocument" => {
-            Some(ugc::get_document(request).map_or(Reply::Error(NOT_FOUND, "document not found"), Reply::Unary))
+            Some(ugc::get_document(request, tenant).map_or(Reply::Error(NOT_FOUND, "document not found"), Reply::Unary))
         }
-        "ugcstore.v1.Ugcstore/CommitDocuments" => unary(Some(ugc::commit_documents(request, uid))),
+        "ugcstore.v1.Ugcstore/CommitDocuments" => unary(Some(ugc::commit_documents(request, tenant, uid))),
         "ugcstore.v1.Ugcstore/IssueUploadUri" => unary(Some(ugc::issue_upload_uri(uid))),
         "ugcstore.v1.Ugcstore/IssueAttachmentUri" => {
-            Some(ugc::issue_attachment_uri(request, uid).map_or(Reply::Error(NOT_FOUND, "no such attachment"), Reply::Unary))
+            Some(ugc::issue_attachment_uri(request, tenant, uid).map_or(Reply::Error(NOT_FOUND, "no such attachment"), Reply::Unary))
         }
         "maintenance.v1.MaintenanceScheduleService/SubscribeMaintenanceSchedules" => {
             Some(Reply::Stream(services::maintenance_schedules()))
         }
         "matchmaking.v1.Matchmaker/CreateMatchmakingTicket" => unary(Some(matchmaking::create_ticket(request, tenant, uid))),
         "matchmaking.v1.Matchmaker/CancelMatchmakingTicket" => unary(Some(matchmaking::cancel_ticket(request))),
+        "matchmaking.v1.GameSessionService/JoinGameSession" if tenant == JAMBOREE => {
+            Some(matchmaking::join_room(request, uid).map_or_else(|(code, why)| Reply::Error(code, why), Reply::Unary))
+        }
+        "matchmaking.v1.GameSessionService/QueryGameSessions" => unary(Some(matchmaking::query_game_sessions(request, tenant))),
+        "matchmaking.v1.GameSessionService/SyncGameSession" => Some(
+            matchmaking::sync_game_session(request, uid).map_or(Reply::Error(PERMISSION_DENIED, "not this room's host"), Reply::Unary),
+        ),
+        "matchmaking.v1.GameSessionService/ListUserSessions" => unary(Some(matchmaking::list_user_sessions(request))),
+        "matchmaking.v1.GameSessionService/GetUserSession" => {
+            Some(matchmaking::get_user_session(request).map_or(Reply::Error(NOT_FOUND, "no such user session"), Reply::Unary))
+        }
         "matchmaking.v1.GameSessionService/JoinGameSession" => unary(Some(matchmaking::join_game_session(request, uid))),
         "matchmaking.v1.GameSessionService/GetGameSession" => unary(Some(matchmaking::get_game_session(request, uid))),
         "matchmaking.v1.GameSessionService/BatchGetGameSessions" => {
@@ -387,7 +433,7 @@ fn dispatch(path: &str, messages: &[&[u8]], caller: &Caller) -> Option<Reply> {
             Some(r) => Reply::Unary(r),
             None => Reply::Error(NOT_FOUND, "no game session to name"),
         }),
-        "matchmaking.v1.GameSessionService/GetGameSessionShortAlias" => Some(match matchmaking::get_short_alias(request) {
+        "matchmaking.v1.GameSessionService/GetGameSessionShortAlias" => Some(match matchmaking::get_short_alias(request, false) {
             Some(r) => Reply::Unary(r),
             None => Reply::Error(NOT_FOUND, "no room with that ID"),
         }),
@@ -395,16 +441,31 @@ fn dispatch(path: &str, messages: &[&[u8]], caller: &Caller) -> Option<Reply> {
             unary(Some(matchmaking::allocate_ice_server_set(tenant, uid)))
         }
         "gamesync.v1.Gamesync/IssueToken" | "gamesync.v1.Gamesync/RefreshToken" => {
+            // Splatoon 3's may arrive with nothing but the credential to tell whose it is
+            if let Some(answer) = splatoon3::rooms::issue_token(request) {
+                return Some(answer.map_or(Reply::Error(FAILED_PRECONDITION, "no longer in this game session"), Reply::Unary));
+            }
             unary(Some(gamesync::issue_token(request)))
         }
         "gamesync.v1.Gamesync/GetDocument" => Some(match gamesync::get_document(&caller.bearer, request) {
             Some(d) => Reply::Unary(d),
             None => Reply::Error(NOT_FOUND, "document not found"),
         }),
-        "gamesync.v1.Gamesync/WriteDocuments" => Some(match gamesync::write_documents(&caller.bearer, request) {
-            Some(r) => Reply::Unary(r),
-            None => Reply::Error(FAILED_PRECONDITION, "no game session for this token"),
-        }),
+        // shortcut: a transaction is its writes, nothing checks what it read meanwhile; add when a game relies on it
+        "gamesync.v1.Gamesync/WriteDocuments" | "gamesync.v1.Gamesync/CommitTransaction" => {
+            Some(gamesync::write_documents(&caller.bearer, request).map_or(NO_SESSION, Reply::Unary))
+        }
+        "gamesync.v1.Gamesync/BeginTransaction" => unary(Some(pb::Out::new().bytes(1, &matchmaking::random_bytes(16)).0)),
+        "gamesync.v1.Gamesync/RollbackTransaction" => unary(Some(Vec::new())),
+        "gamesync.v1.Gamesync/LazyWriteDocuments" => {
+            Some(gamesync::lazy_write_documents(&caller.bearer, request).map_or(NO_SESSION, Reply::Unary))
+        }
+        "gamesync.v1.Gamesync/ReadDocuments" => {
+            Some(gamesync::read_documents(&caller.bearer, request).map_or(NO_SESSION, Reply::Unary))
+        }
+        "gamesync.v1.Gamesync/ListDocuments" => {
+            Some(gamesync::list_documents(&caller.bearer, request).map_or(NO_SESSION, Reply::Unary))
+        }
         _ => None,
     }
 }
@@ -474,7 +535,8 @@ const KEEP_ALIVE_BEAT: std::time::Duration = std::time::Duration::from_secs(5);
 /// game cancelling it. Message shapes from Reservoir's notes (gitlab.com/seighttt/droplet, server branch; read, not
 /// copied): a request is a oneof, 1 a presence change, 2 a heartbeat; the reply's case 1 is {1: Duration, 2: Duration}.
 /// Heartbeats get no reply (answering them ping-pongs).
-fn keep_alive(path: &str, uid: String, mut body: Body) -> Response {
+/// Splatoon 3 reads another reply, and wants the first at once.
+fn keep_alive(path: &str, uid: String, mut body: Body, splatoon: bool) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<http_body::Frame<Bytes>>(16);
     let path = path.to_owned();
     tokio::spawn(async move {
@@ -488,10 +550,13 @@ fn keep_alive(path: &str, uid: String, mut body: Body) -> Response {
             }
         }
         let _offline = Offline(uid.clone());
-        let ack = || http_body::Frame::data(Bytes::from(grpc_frame(&services::keep_alive_ack())));
+        let ack = || {
+            let reply = if splatoon { splatoon3::social::keep_alive_ack() } else { services::keep_alive_ack() };
+            http_body::Frame::data(Bytes::from(grpc_frame(&reply)))
+        };
         let mut pending = Vec::new();
         // The first keep-alive after a beat, not at once: Reservoir's first goes out after its beat too.
-        let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + KEEP_ALIVE_BEAT, KEEP_ALIVE_BEAT);
+        let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + if splatoon { std::time::Duration::ZERO } else { KEEP_ALIVE_BEAT }, KEEP_ALIVE_BEAT);
         let (mut changes, mut beats) = (0u64, 0u64);
         loop {
             tokio::select! {
@@ -505,7 +570,7 @@ fn keep_alive(path: &str, uid: String, mut body: Body) -> Response {
                             if !services::is_presence_change(m) {
                                 continue;
                             }
-                            friends::presence_change(&uid, m);
+                            friends::presence_change(&uid, m, splatoon);
                             changes += 1;
                             if changes <= 3 {
                                 tracing::info!("npln   KeepAlive presence change {changes}: {}", protobuf_fields(m));
@@ -603,6 +668,10 @@ fn track_ticket(request: &[u8]) -> Response {
             }
             if done {
                 let _ = tx.send(ok_trailers());
+                return;
+            }
+            if tx.is_closed() {
+                matchmaking::abandon_ticket(&name);
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;

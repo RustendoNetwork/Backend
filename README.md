@@ -22,6 +22,25 @@ What differs from the Rustendo network's own deployment:
   Link Nintendo Account), signing in with the Rustendo username and password. See
   [Linking a console](#linking-a-console-custom-firmware).
 
+## Where the code comes from
+
+Rustendo is written fresh in Rust and contains no code from Nintendo. Three parts follow other projects' code (see
+[Credits](#credits)): the Super Smash Bros. Ultimate support is adapted from SmashNet, with permission,
+console account linking, friends and presence follow OpenPak, and so do the Super Mario Party Jamboree and Splatoon 3
+support.
+
+- Nextendo's public documentation was read to learn *which* services a replacement needs. Its
+  Splatoon 3 server was also consulted for facts it measured against Nintendo's service (field
+  names, starting values, point rules, Splatfest times and keys). The comments in
+  `crates/npln/src/splatoon3/` name them where they are used; the code there is our own.
+- Nextendo's repositories use the PolyForm Shield license, which does not fit this project's
+  AGPL-3.0: do not copy or translate code from them without asking the maintainers first.
+- Wire formats come from public protocol documentation and observed behaviour.
+- Contributors: do not paste or translate code from other implementations without the maintainers'
+  agreement, a compatible license and a credit. Describe the
+  behaviour in your own words and write the code fresh. Mark anything not yet checked against
+  a real console with a `shortcut:` comment.
+
 ## Quick start
 
 ```bash
@@ -52,7 +71,7 @@ One binary, one subcommand per service. `rustendo all` runs `sni-router`, `nncs`
 | `nncs`       | NAT check for peer-to-peer titles | UDP `10025`, `10125` |
 | `nex-auth` / `nex-secure` | NEX auth and secure servers for one title (`NEX_GAME=acnh` for Animal Crossing: New Horizons, `mk8dx` for Mario Kart 8 Deluxe, `ssbu` for Super Smash Bros. Ultimate; see [below](#mario-kart-8-deluxe) and [docs/ssbu.md](docs/ssbu.md)) | `[::]:60000` / `[::]:60001` |
 | `datastore-api` | The games' own APIs and NEX DataStore file transfers (crates/datastore; `acnh-api` still works as its old name); ACNH: see [docs/acnh.md](docs/acnh.md) | `[::]:8004` |
-| `npln`       | NPLN for Switch 2 games; see [docs/npln.md](docs/npln.md) | `[::]:8006` |
+| `npln`       | NPLN, the gRPC online service of newer games: Splatoon 3 ([docs/splatoon3.md](docs/splatoon3.md)), Super Mario Party Jamboree ([docs/smpj.md](docs/smpj.md)); notes in [docs/npln.md](docs/npln.md) | `[::]:8006` |
 
 Tools: `rustendo acnh-extract <romfs> [out]` (game names and pictures from your own dump),
 `acnh-import-designs <folder>`, `acnh-import-dream <folder>`.
@@ -78,12 +97,21 @@ Apps (`Authorization: Bearer <access token>`):
 | GET  | `/api/tls-pins` | no token: the base64 SHA-256 of the game servers' public key (`ACCOUNT_CERT_FILE`), for clients that pin it |
 | GET  | `/api/online-status` | with the id_token: `{allow, reason}` |
 | POST | `/api/presence` | `{status, app_id}` every minute while playing |
-| GET/POST | `/api/friends` | list; `{friend_code}` or `{pid}` sends a request |
+| GET/POST | `/api/friends` | list (with `receive_requests`); `{friend_code}`, or `{pid}` of a player on one of your lists, sends a request |
 | POST | `/api/friends/{accept,remove,decline}` | `{friend_code}` or `{pid}` |
+| POST | `/api/friends/block`, `/api/friends/unblock` | `{friend_code}` or `{pid}`: a block also ends the friendship and any request; they are not told. Up to 300 |
+| GET  | `/api/friends/blocked` | `{blocked: [{pid, username, npln_account_id, avatar, badge}]}` |
+| POST | `/api/friends/settings` | `{receive_requests: bool}`: the console's "receive friend requests" |
+| GET  | `/api/recent-players` | players met online, latest first (100): `{players: [{pid, username, avatar, badge, title_id, met}]}`. Ask one with `{pid}`: neither side sees the other's friend code until they are friends |
 | GET/PUT/DELETE | `/api/saves`, `/api/saves/{application_id}` | cloud saves (same store as `scsi`) |
 | GET  | `/api/bcat/{title}`, `/api/bcat/{title}/{dir}/{file}` | BCAT delivery cache from `BCAT_DIR` |
 
 `/api/oauth/authorize`, `/api/oauth/token` and `/api/oauth/revoke` are aliases.
+
+Game servers (`X-Internal-Key: $RUSTENDO_INTERNAL_KEY`) also use `GET /internal/blocks` ->
+`{blocks: [[pid who blocks, pid who is blocked]]}` and `GET /internal/blocks/baas` (the same by
+`baas_id`), which nex-secure and npln ask every 10 s so automatic matchmaking keeps such pairs
+apart, and `POST /internal/met` `{title_id, players: [pid or "baas id"]}` for "players you met".
 
 ## Configuration
 
@@ -178,10 +206,16 @@ See [docs/ssbu.md](docs/ssbu.md).
   - `nalink.rs`: the device account password format, taking in device accounts from another network,
     unlinking, silent authorize, image upload, the profile sync reply and the membership replies.
   - `baas_friends.rs`: the friend-code query, blocks and friend settings.
-  - `npln.rs`, `vermillion.rs`: account links answering any method, and the family and nearby-console replies.
+  - `npln.rs`, `vermillion.rs`: account links answering any method, the family and nearby-console replies, and the
+    console's network time.
+  - Super Mario Party Jamboree in `crates/npln`: how its rooms, room sync and sign-in behave, from OpenPak's npln.
 
   Also from OpenPak's [switch-nex](https://github.com/openpak/switch-nex) (AGPL-3.0-only): the shapes of
   Super Smash Bros. Ultimate's DataStore answers and its queue answer, in `crates/nex/src/secure.rs`.
+
+  And from OpenPak's npln server (`openpak/npln`, AGPL-3.0-only): the Splatoon 3 support in
+  `crates/npln/src/splatoon3/` (sign-in tokens, schedules, saves and documents, game records, friends and lobby
+  messages, lockers and plaza posts, codes, matchmaking, Gamesync and the referee) is adapted from it, written again in Rust.
 
 ## License
 

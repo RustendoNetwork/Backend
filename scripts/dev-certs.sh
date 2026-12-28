@@ -69,6 +69,7 @@ DNS.44=*.vp.n.srv.nintendo.net
 DNS.45=*.lp1.five.nintendo.net
 DNS.46=*.lp1.op2.nintendo.net
 DNS.47=*.hac.lp1.dragons.nintendo.net
+DNS.48=api.hac.lp1.ctest.srv.nintendo.net
 IP.1=127.0.0.1
 EOF
 openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=Rustendo"

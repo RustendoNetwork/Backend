@@ -10,7 +10,9 @@ anyhow = "1"
 axum = { version = "0.8", features = ["http2"] }
 base64 = "0.22"
 http-body = "1"
+md-5 = "0.10"
 rand_core = { version = "0.6", features = ["getrandom"] }
+ring = "0.17"
 rustendo-common = { path = "../common" }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }

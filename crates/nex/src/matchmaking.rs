@@ -5,7 +5,7 @@
 //! Switch capture yet; fix them here once one is available.
 
 use crate::stream::{Error, Reader, Result, Writer};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// Protocol ids and the methods implemented so far.
 /// shortcut: method numbers from public protocol notes; unchecked against a capture.
@@ -389,6 +389,8 @@ fn write_pids(w: &mut Writer, pids: &[u64]) {
 }
 
 /// MatchmakeBlockListParam: only an option flag.
+/// shortcut: its values are not documented (ACNH sends 3 when it looks for a friend's session), so
+/// it is not acted on: every automatic search keeps blocked players apart, whatever it says.
 fn read_block_list(r: &mut Reader) -> Result<u32> {
     r.structure(|r, _| r.u32())
 }
@@ -436,7 +438,8 @@ impl CreateParam {
 }
 
 /// JoinMatchmakeSessionWithParam's parameter.
-/// shortcut: party members, participation check, behavior and block list are not acted on.
+/// shortcut: participation check and behavior are not acted on. Nor is the block list: a player who
+/// names the session (a code, a friend, a pick from a list) chose it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JoinParam {
     pub gid: u32,
@@ -484,7 +487,7 @@ impl JoinParam {
 }
 
 /// AutoMatchmakeWithParam_Postpone's parameter.
-/// shortcut: party members, participation check and block list are not acted on.
+/// shortcut: `block_list_flags` is not acted on, see [`read_block_list`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AutoParam {
     pub session: MatchmakeSession,
@@ -693,6 +696,12 @@ pub struct Entry {
     pub from_search: bool,
     /// Creation order: searches list (and auto-matchmaking joins) the oldest first.
     seq: u64,
+}
+
+impl Entry {
+    fn has_any(&self, pids: &HashSet<u64>) -> bool {
+        self.participants.iter().any(|p| pids.contains(p))
+    }
 }
 
 /// All live sessions on one secure server.
@@ -1041,7 +1050,8 @@ impl Matchmaker {
     /// Joins the oldest session matching any of `criteria` (tried in order), or under
     /// [`Rules::by_game_mode`] the oldest of `template`'s game mode; creates one from `template`
     /// when none fits. Non-empty `targets` limits the search to those gids. Password-protected
-    /// sessions are never auto-joined.
+    /// sessions are never auto-joined, nor is one with a player in `avoid` (blocked either way).
+    #[allow(clippy::too_many_arguments)]
     pub fn auto_matchmake(
         &mut self,
         pid: u64,
@@ -1050,13 +1060,14 @@ impl Matchmaker {
         template: MatchmakeSession,
         session_key: Vec<u8>,
         seen: Seen,
+        avoid: &HashSet<u64>,
     ) -> std::result::Result<&MatchmakeSession, u32> {
         let rules = self.rules;
         let found = if rules.by_game_mode {
             let fits: Vec<(u32, bool)> = self
                 .oldest_first()
                 .into_iter()
-                .filter(|(gid, e)| self.why_not(pid, **gid, e, criteria, targets, template.game_mode, seen).is_none())
+                .filter(|(gid, e)| self.why_not(pid, **gid, e, criteria, targets, template.game_mode, seen, avoid).is_none())
                 .map(|(gid, e)| (*gid, seen(e.session.gathering.owner_pid).is_some()))
                 .collect();
             fits.iter().find(|(_, owner_online)| *owner_online).or(fits.first()).map(|(gid, _)| *gid)
@@ -1068,6 +1079,7 @@ impl Matchmaker {
                         let s = &e.session;
                         (targets.is_empty() || targets.contains(gid))
                             && !e.participants.contains(&pid)
+                            && !e.has_any(avoid)
                             && !s.user_password_enabled
                             && !s.system_password_enabled
                             && c.mismatch(s, rules).is_none()
@@ -1075,7 +1087,7 @@ impl Matchmaker {
                     .map(|(gid, _)| *gid)
             })
         };
-        self.log_search(pid, criteria, targets, template.game_mode, seen, found);
+        self.log_search(pid, criteria, targets, template.game_mode, seen, avoid, found);
         match found {
             Some(gid) => self.join_as(gid, pid, "", "", rules.join_locked),
             None => {
@@ -1089,13 +1101,16 @@ impl Matchmaker {
 
     /// Why `pid`'s search under [`Rules::by_game_mode`] passes over session `gid`; None when it fits.
     #[allow(clippy::too_many_arguments)]
-    fn why_not(&self, pid: u64, gid: u32, e: &Entry, criteria: &[SearchCriteria], targets: &[u32], mode: u32, seen: Seen) -> Option<String> {
+    fn why_not(&self, pid: u64, gid: u32, e: &Entry, criteria: &[SearchCriteria], targets: &[u32], mode: u32, seen: Seen, avoid: &HashSet<u64>) -> Option<String> {
         let s = &e.session;
         if !targets.is_empty() && !targets.contains(&gid) {
             return Some("not a target".into());
         }
         if e.participants.contains(&pid) {
             return Some("already in".into());
+        }
+        if e.has_any(avoid) {
+            return Some("blocked player".into());
         }
         if self.rules.arenas && !e.from_search {
             return Some("an arena".into());
@@ -1121,7 +1136,8 @@ impl Matchmaker {
     }
 
     /// One line per auto-matchmake: what was asked and, when no room was taken, why each live one was skipped.
-    fn log_search(&mut self, pid: u64, criteria: &[SearchCriteria], targets: &[u32], mode: u32, seen: Seen, found: Option<u32>) {
+    #[allow(clippy::too_many_arguments)]
+    fn log_search(&mut self, pid: u64, criteria: &[SearchCriteria], targets: &[u32], mode: u32, seen: Seen, avoid: &HashSet<u64>, found: Option<u32>) {
         let asked: Vec<String> = criteria
             .iter()
             .map(|c| {
@@ -1142,11 +1158,13 @@ impl Matchmaker {
                     .map(|(gid, e)| {
                         let s = &e.session;
                         let why = if self.rules.by_game_mode {
-                            self.why_not(pid, *gid, e, criteria, targets, mode, seen).unwrap_or_default()
+                            self.why_not(pid, *gid, e, criteria, targets, mode, seen, avoid).unwrap_or_default()
                         } else if !targets.is_empty() && !targets.contains(gid) {
                             "not a target".to_string()
                         } else if e.participants.contains(&pid) {
                             "already in".to_string()
+                        } else if e.has_any(avoid) {
+                            "blocked player".to_string()
                         } else if s.user_password_enabled || s.system_password_enabled {
                             "password".to_string()
                         } else {
@@ -1257,10 +1275,10 @@ pub(crate) mod tests {
     fn auto_matchmake_joins_or_creates() {
         let mut m = Matchmaker::default();
         let any = SearchCriteria { game_mode: "1".into(), ..Default::default() };
-        let a = m.auto_matchmake(10, std::slice::from_ref(&any), &[], session(2, 1, vec![]), vec![], &|_| None).unwrap().gathering.id;
-        let b = m.auto_matchmake(11, std::slice::from_ref(&any), &[], session(2, 1, vec![]), vec![], &|_| None).unwrap().gathering.id;
+        let a = m.auto_matchmake(10, std::slice::from_ref(&any), &[], session(2, 1, vec![]), vec![], &|_| None, &HashSet::new()).unwrap().gathering.id;
+        let b = m.auto_matchmake(11, std::slice::from_ref(&any), &[], session(2, 1, vec![]), vec![], &|_| None, &HashSet::new()).unwrap().gathering.id;
         assert_eq!(a, b, "second player joins the first one's session");
-        let c = m.auto_matchmake(12, std::slice::from_ref(&any), &[], session(2, 1, vec![]), vec![], &|_| None).unwrap();
+        let c = m.auto_matchmake(12, std::slice::from_ref(&any), &[], session(2, 1, vec![]), vec![], &|_| None, &HashSet::new()).unwrap();
         assert_ne!(c.gathering.id, a, "full session: a new one is made");
         assert_eq!(c.gathering.owner_pid, 12);
     }
@@ -1273,26 +1291,26 @@ pub(crate) mod tests {
         let ask = |vr: &str| SearchCriteria { game_mode: "1".into(), attributes: vec!["0".into(), vr.into()], ..Default::default() };
         let strict = |p: u64| Some(if p == 13 || p == 10 { (2, 2) } else { (1, 1) });
         let everyone = |_| Some((1, 1));
-        let first = m.auto_matchmake(10, &[ask("1000")], &[], session(12, 1, vec![0, 1000]), vec![], &everyone).unwrap().gathering.id;
-        let got = m.auto_matchmake(11, &[ask("4800")], &[], session(12, 1, vec![0, 4800]), vec![], &everyone).unwrap().gathering.id;
+        let first = m.auto_matchmake(10, &[ask("1000")], &[], session(12, 1, vec![0, 1000]), vec![], &everyone, &HashSet::new()).unwrap().gathering.id;
+        let got = m.auto_matchmake(11, &[ask("4800")], &[], session(12, 1, vec![0, 4800]), vec![], &everyone, &HashSet::new()).unwrap().gathering.id;
         assert_eq!(got, first, "any VR joins");
-        let regional = m.auto_matchmake(12, &[ask("0")], &[], session(12, 3, vec![0, 0]), vec![], &everyone).unwrap().gathering.id;
+        let regional = m.auto_matchmake(12, &[ask("0")], &[], session(12, 3, vec![0, 0]), vec![], &everyone, &HashSet::new()).unwrap().gathering.id;
         assert_ne!(regional, first, "another game mode keeps apart");
-        let got = m.auto_matchmake(13, &[ask("1000")], &[], session(12, 1, vec![0, 1000]), vec![], &strict).unwrap().gathering.id;
+        let got = m.auto_matchmake(13, &[ask("1000")], &[], session(12, 1, vec![0, 1000]), vec![], &strict, &HashSet::new()).unwrap().gathering.id;
         assert_ne!(got, first, "a strict NAT skips a room with a strict member");
         m.leave(got, 13);
         m.set_open(first, 10, false).unwrap();
-        let got = m.auto_matchmake(14, &[ask("1000")], &[], session(12, 1, vec![0, 1000]), vec![], &everyone).unwrap().gathering.id;
+        let got = m.auto_matchmake(14, &[ask("1000")], &[], session(12, 1, vec![0, 1000]), vec![], &everyone, &HashSet::new()).unwrap().gathering.id;
         assert_eq!(got, first, "a room in a race takes a search that allows it");
         let locked = SearchCriteria { exclude_locked: true, ..ask("1000") };
-        let got = m.auto_matchmake(15, &[locked], &[], session(12, 1, vec![0, 1000]), vec![], &everyone).unwrap().gathering.id;
+        let got = m.auto_matchmake(15, &[locked], &[], session(12, 1, vec![0, 1000]), vec![], &everyone, &HashSet::new()).unwrap().gathering.id;
         assert_ne!(got, first, "exclude_locked keeps closed rooms out");
         // An online owner's room comes before an older one whose owner dropped.
         let mut m = Matchmaker { rules: mk8, ..Default::default() };
         let dropped = m.create(20, session(12, 1, vec![]), vec![]).unwrap().gathering.id;
         let live = m.create(21, session(12, 1, vec![]), vec![]).unwrap().gathering.id;
         let online = |p: u64| (p != 20).then_some((1, 1));
-        assert_eq!(m.auto_matchmake(22, &[ask("1000")], &[], session(12, 1, vec![]), vec![], &online).unwrap().gathering.id, live);
+        assert_eq!(m.auto_matchmake(22, &[ask("1000")], &[], session(12, 1, vec![]), vec![], &online, &HashSet::new()).unwrap().gathering.id, live);
         assert!(m.get(dropped).is_some());
     }
 
@@ -1333,9 +1351,9 @@ pub(crate) mod tests {
         let any = SearchCriteria { game_mode: "1".into(), ..Default::default() };
         let open = m.create(5, session(4, 1, vec![]), vec![]).unwrap().gathering.id;
         let other = m.create(6, session(4, 1, vec![]), vec![]).unwrap().gathering.id;
-        let got = m.auto_matchmake(7, std::slice::from_ref(&any), &[other], session(4, 1, vec![]), vec![], &|_| None).unwrap().gathering.id;
+        let got = m.auto_matchmake(7, std::slice::from_ref(&any), &[other], session(4, 1, vec![]), vec![], &|_| None, &HashSet::new()).unwrap().gathering.id;
         assert_eq!(got, other, "target gids restrict the search");
-        let got = m.auto_matchmake(8, std::slice::from_ref(&any), &[], session(4, 1, vec![]), vec![], &|_| None).unwrap().gathering.id;
+        let got = m.auto_matchmake(8, std::slice::from_ref(&any), &[], session(4, 1, vec![]), vec![], &|_| None, &HashSet::new()).unwrap().gathering.id;
         assert_eq!(got, open, "password sessions skipped; oldest open one joined");
     }
 

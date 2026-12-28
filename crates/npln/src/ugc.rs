@@ -1,7 +1,7 @@
 //! nn.npln.ugcstore.v1.Ugcstore: documents players write (Mario Kart World: a time-trial ghost is a document
 //! `users/<user>/publicItems/…` with the ghost file as its attachment), and the HTTPS side of attachments: the game's
 //! own HTTP client uploads the bytes to a link IssueUploadUri gives and downloads them from a link IssueAttachmentUri
-//! gives. Shapes from the game's code (MKW 1.8.0, docs/mkw.md "Time trials"):
+//! gives. Shapes from the game's code (MKW 1.8.0):
 //!
 //! ```text
 //! IssueUploadUri       { 1 parent "tenants/current" }                -> { 1 upload link }
@@ -46,12 +46,12 @@ fn host() -> String {
 }
 
 #[cfg(not(test))]
-fn dir() -> PathBuf {
+pub(crate) fn dir() -> PathBuf {
     PathBuf::from(crate::env("NPLN_UGC_DIR", "data/npln/ugc"))
 }
 
 #[cfg(test)]
-fn dir() -> PathBuf {
+pub(crate) fn dir() -> PathBuf {
     std::env::temp_dir().join(format!("rustendo-npln-ugc-{}", std::process::id()))
 }
 
@@ -156,20 +156,57 @@ fn save(s: &Store) {
 }
 
 /// One key per document, whatever form its name comes in: `tenants/<t>/documents/<path>`, `tenants/<t>/<path>` or
-/// `<path>`.
-fn key(name: &str) -> String {
+/// `<path>`. Super Mario Party Jamboree's keys start with its tenant, so the two games' documents stay apart.
+fn key(tenant: &str, name: &str) -> String {
     let name = name.trim_matches('/');
-    if let Some((_, rest)) = name.split_once("/documents/") {
-        return rest.to_owned();
-    }
-    match name.strip_prefix("tenants/") {
-        Some(rest) => rest.split_once('/').map_or(rest, |(_, p)| p).to_owned(),
-        None => name.to_owned(),
-    }
+    let path = match (name.split_once("/documents/"), name.strip_prefix("tenants/")) {
+        (Some((_, rest)), _) => rest,
+        (None, Some(rest)) => rest.split_once('/').map_or(rest, |(_, p)| p),
+        (None, None) => name,
+    };
+    if tenant == crate::JAMBOREE { format!("{tenant}/{path}") } else { path.to_owned() }
 }
 
 fn blob_path(upload: &str) -> PathBuf {
     dir().join("blobs").join(upload)
+}
+
+/// Splatoon 3's attachments (splatoon3/store.rs) use the same blobs and links as the ghosts here.
+pub(crate) fn store_blob(bytes: &[u8]) -> std::io::Result<String> {
+    let t = token();
+    std::fs::create_dir_all(dir().join("blobs"))?;
+    std::fs::write(blob_path(&t), bytes)?;
+    Ok(t)
+}
+
+pub(crate) fn read_blob(blob: &str) -> Option<Vec<u8>> {
+    std::fs::read(blob_path(blob)).ok()
+}
+
+pub(crate) fn remove_blobs(blobs: &[String]) {
+    for b in blobs {
+        let _ = std::fs::remove_file(blob_path(b));
+    }
+}
+
+/// The blob a finished upload of this player left, taken once.
+pub(crate) fn uploaded(link: &str, uid: &str) -> Option<String> {
+    let t = link.rsplit('/').next()?;
+    with(|s| {
+        s.uploads.get(t).filter(|u| u.done && u.owner == uid)?;
+        s.uploads.remove(t);
+        Some(t.to_owned())
+    })
+}
+
+/// A download link for a blob.
+pub(crate) fn link_blob(blob: &str) -> String {
+    let (t, now) = (token(), pb::now());
+    with(|s| {
+        s.downloads.retain(|_, (_, until)| *until > now);
+        s.downloads.insert(t.clone(), (blob.to_owned(), now + DOWNLOAD_SECONDS));
+    });
+    format!("https://{}{HTTP_PREFIX}d/{t}", host())
 }
 
 /// The UTF-8 strings among a message's length-delimited fields, this level and the next.
@@ -207,12 +244,12 @@ pub fn issue_upload_uri(uid: &str) -> Vec<u8> {
 }
 
 /// CommitDocuments: applies each write; one WriteResult per write.
-pub fn commit_documents(request: &[u8], uid: &str) -> Vec<u8> {
+pub fn commit_documents(request: &[u8], tenant: &str, uid: &str) -> Vec<u8> {
     let now = pb::now();
     let mut reply = Out::new();
     with(|s| {
         for w in pb::all(request, 2) {
-            apply(s, w, uid, now);
+            apply(s, w, tenant, uid, now);
             reply = std::mem::take(&mut reply).msg(1, &Out::new().msg(1, &pb::seconds(now)));
         }
         save(s);
@@ -220,13 +257,13 @@ pub fn commit_documents(request: &[u8], uid: &str) -> Vec<u8> {
     reply.msg(2, &pb::seconds(now)).0
 }
 
-fn apply(s: &mut Store, write: &[u8], uid: &str, now: u64) {
+fn apply(s: &mut Store, write: &[u8], tenant: &str, uid: &str, now: u64) {
     let Some((case, Val::Len(op))) = pb::decode(write).unwrap_or_default().into_iter().next() else {
         tracing::warn!("npln ugc: a write that is not one: {}", crate::protobuf_fields(write));
         return;
     };
     let upsert = |s: &mut Store, name: &str, fields: Option<&[u8]>, entries: &mapvalue::Map| {
-        let doc = s.docs.entry(key(name)).or_insert_with(|| Doc { name: name.to_owned(), created: now, ..Doc::default() });
+        let doc = s.docs.entry(key(tenant, name)).or_insert_with(|| Doc { name: name.to_owned(), created: now, ..Doc::default() });
         doc.updated = now;
         match fields {
             Some(f) if doc.fields.is_empty() => doc.fields = f.to_vec(),
@@ -247,9 +284,21 @@ fn apply(s: &mut Store, write: &[u8], uid: &str, now: u64) {
         2 => {
             let name = pb::string(op, 1);
             tracing::info!("npln ugc: {uid} deletes {name}");
-            remove(s, &name);
+            remove(s, tenant, &name);
         }
-        5 => attach(s, op, uid, now),
+        3 => set_attachment(s, op, tenant, uid, now),
+        // Jamboree clears its profile's attachment before it ever had one: nothing to remove is fine.
+        4 => {
+            let name = pb::string(op, 1);
+            tracing::info!("npln ugc: {uid} clears the attachment of {name}");
+            if let Some(d) = s.docs.get_mut(&key(tenant, &name)) {
+                for t in std::mem::take(&mut d.attachments).into_values() {
+                    let _ = std::fs::remove_file(blob_path(&t));
+                }
+                d.updated = now;
+            }
+        }
+        5 => attach(s, op, tenant, uid, now),
         6 => {
             let name = strings(op).into_iter().find(|n| n.contains('/')).unwrap_or_default();
             let entries: mapvalue::Map = pb::decode(op)
@@ -274,8 +323,8 @@ fn apply(s: &mut Store, write: &[u8], uid: &str, now: u64) {
 }
 
 /// Removes a document and its attachments' bytes; false when there is no such document.
-fn remove(s: &mut Store, name: &str) -> bool {
-    let Some(d) = s.docs.remove(&key(name)) else { return false };
+fn remove(s: &mut Store, tenant: &str, name: &str) -> bool {
+    let Some(d) = s.docs.remove(&key(tenant, name)) else { return false };
     for t in d.attachments.values() {
         let _ = std::fs::remove_file(blob_path(t));
     }
@@ -286,7 +335,7 @@ fn remove(s: &mut Store, name: &str) -> bool {
 /// `[{path, user, fields, created, updated, size}]`, size the attachment bytes stored (null: none uploaded).
 pub(crate) fn admin_ghosts() -> Json {
     with(|s| {
-        let mut ghosts: Vec<(&String, &Doc)> = s.docs.iter().filter(|(k, _)| k.contains("/publicItems/")).collect();
+        let mut ghosts: Vec<(&String, &Doc)> = s.docs.iter().filter(|(k, _)| k.starts_with("users/") && k.contains("/publicItems/")).collect();
         ghosts.sort_by(|a, b| b.1.updated.cmp(&a.1.updated).then(a.0.cmp(b.0)));
         let ghosts = ghosts.into_iter().map(|(k, d)| {
             let sizes: Vec<u64> = d.attachments.values().filter_map(|t| std::fs::metadata(blob_path(t)).ok()).map(|m| m.len()).collect();
@@ -306,7 +355,7 @@ pub(crate) fn admin_ghosts() -> Json {
 /// Deletes a ghost (any document) and its bytes for an admin; false when there is no such document.
 pub(crate) fn admin_delete(name: &str) -> bool {
     with(|s| {
-        let gone = remove(s, name);
+        let gone = remove(s, "", name);
         if gone {
             save(s);
         }
@@ -316,7 +365,7 @@ pub(crate) fn admin_delete(name: &str) -> bool {
 
 /// Write 5: the document's attachment is the bytes of an upload: the one whose link a field names, else the
 /// caller's latest upload link (the game asks for the link, uploads, then commits).
-fn attach(s: &mut Store, op: &[u8], uid: &str, now: u64) {
+fn attach(s: &mut Store, op: &[u8], tenant: &str, uid: &str, now: u64) {
     let name = pb::string(op, 1);
     let attachment = Some(pb::string(op, 3)).filter(|a| !a.is_empty()).unwrap_or_else(|| "data".into());
     let named = strings(op).into_iter().find_map(|v| {
@@ -329,9 +378,26 @@ fn attach(s: &mut Store, op: &[u8], uid: &str, now: u64) {
         return;
     };
     tracing::info!("npln ugc: {uid} attaches {attachment} to {name}");
-    let doc = s.docs.entry(key(&name)).or_insert_with(|| Doc { name: name.clone(), created: now, ..Doc::default() });
+    let doc = s.docs.entry(key(tenant, &name)).or_insert_with(|| Doc { name: name.clone(), created: now, ..Doc::default() });
     doc.updated = now;
     doc.attachments.insert(attachment, upload);
+}
+
+/// Write 3: the attachment's bytes inside the write itself {1 document name, 2 bytes, 3 exists, 4 MIME type}.
+fn set_attachment(s: &mut Store, op: &[u8], tenant: &str, uid: &str, now: u64) {
+    let (name, body) = (pb::string(op, 1), pb::first(op, 2).unwrap_or_default());
+    let t = token();
+    let stored = std::fs::create_dir_all(dir().join("blobs")).and_then(|_| std::fs::write(blob_path(&t), body));
+    if let Err(e) = stored {
+        tracing::warn!("npln ugc: attachment of {name} not stored: {e}");
+        return;
+    }
+    tracing::info!("npln ugc: {uid} attaches {} B to {name}", body.len());
+    let doc = s.docs.entry(key(tenant, &name)).or_insert_with(|| Doc { name: name.clone(), created: now, ..Doc::default() });
+    doc.updated = now;
+    if let Some(old) = doc.attachments.insert("data".into(), t) {
+        let _ = std::fs::remove_file(blob_path(&old));
+    }
 }
 
 fn document(d: &Doc, name: &str) -> Out {
@@ -343,24 +409,24 @@ fn document(d: &Doc, name: &str) -> Out {
 }
 
 /// GetDocument: the document, or None (NOT_FOUND).
-pub fn get_document(request: &[u8]) -> Option<Vec<u8>> {
+pub fn get_document(request: &[u8], tenant: &str) -> Option<Vec<u8>> {
     let name = pb::string(request, 1);
-    with(|s| s.docs.get(&key(&name)).map(|d| document(d, &name).0))
+    with(|s| s.docs.get(&key(tenant, &name)).map(|d| document(d, &name).0))
 }
 
 /// BulkGetDocuments: one result per name, `1 Document` for a stored one and `missing` (2 name, 4 read time) for the
 /// rest; None when none is stored, which keeps the empty answer the profile read takes.
-pub fn bulk_get_documents(request: &[u8]) -> Option<Vec<Vec<u8>>> {
+pub fn bulk_get_documents(request: &[u8], tenant: &str) -> Option<Vec<Vec<u8>>> {
     let names: Vec<String> = pb::all(request, 2).into_iter().map(|n| String::from_utf8_lossy(n).into_owned()).collect();
     with(|s| {
-        if !names.iter().any(|n| s.docs.contains_key(&key(n))) {
+        if !names.iter().any(|n| s.docs.contains_key(&key(tenant, n))) {
             return None;
         }
         let now = pb::seconds(pb::now());
         Some(
             names
                 .iter()
-                .map(|n| match s.docs.get(&key(n)) {
+                .map(|n| match s.docs.get(&key(tenant, n)) {
                     Some(d) => Out::new().msg(1, &document(d, n)).0,
                     None => Out::new().str(2, n).msg(4, &now).0,
                 })
@@ -371,12 +437,12 @@ pub fn bulk_get_documents(request: &[u8]) -> Option<Vec<Vec<u8>>> {
 
 /// IssueAttachmentUri: a download link for a document's attachment, named by any of the request's strings
 /// (`<document>` or `<document>/attachments/<name>`); None (NOT_FOUND) when there is no such attachment with bytes.
-pub fn issue_attachment_uri(request: &[u8], uid: &str) -> Option<Vec<u8>> {
+pub fn issue_attachment_uri(request: &[u8], tenant: &str, uid: &str) -> Option<Vec<u8>> {
     let asked = strings(request);
     let link = with(|s| {
         let (doc, named) = asked.iter().find_map(|a| {
             let (doc, att) = a.split_once("/attachments/").map_or((a.as_str(), None), |(d, n)| (d, Some(n)));
-            s.docs.get(&key(doc)).map(|d| (d, att))
+            s.docs.get(&key(tenant, doc)).map(|d| (d, att))
         })?;
         let upload = named
             .and_then(|n| doc.attachments.get(n))
@@ -386,16 +452,12 @@ pub fn issue_attachment_uri(request: &[u8], uid: &str) -> Option<Vec<u8>> {
         if !blob_path(&upload).is_file() {
             return None;
         }
-        let t = token();
-        let now = pb::now();
-        s.downloads.retain(|_, (_, until)| *until > now);
-        s.downloads.insert(t.clone(), (upload, now + DOWNLOAD_SECONDS));
-        Some(t)
+        Some(upload)
     });
     match link {
-        Some(t) => {
+        Some(blob) => {
             tracing::info!("npln ugc: download link for {uid}");
-            Some(Out::new().str(1, &format!("https://{}{HTTP_PREFIX}d/{t}", host())).0)
+            Some(Out::new().str(1, &link_blob(&blob)).0)
         }
         None => {
             tracing::info!("npln ugc: {uid} asks for an attachment not here: {asked:?}");
@@ -577,21 +639,37 @@ mod tests {
         let fields = mapvalue::encode_map(&[("msec".to_owned(), mapvalue::Value::Int(90_000))].into_iter().collect());
         let set = Out::new().msg(1, &Out::new().msg(1, &Out::new().str(1, name).msg(2, &fields)));
         let att = Out::new().msg(5, &Out::new().str(1, name).str(3, "ghost"));
-        let reply = commit_documents(&Out::new().str(1, "tenants/current").msg(2, &set).msg(2, &att).0, "u-a");
+        let reply = commit_documents(&Out::new().str(1, "tenants/current").msg(2, &set).msg(2, &att).0, "t-x", "u-a");
         assert_eq!(pb::all(&reply, 1).len(), 2, "one result per write");
 
         // another player reads it by the path the score names
-        let doc = get_document(&Out::new().str(1, "users/u-a/publicItems/ghost1").0).expect("the document");
+        let doc = get_document(&Out::new().str(1, "users/u-a/publicItems/ghost1").0, "t-x").expect("the document");
         assert_eq!(mapvalue::map(pb::first(&doc, 2).unwrap())["msec"], mapvalue::Value::Int(90_000));
-        let link = pb::string(&issue_attachment_uri(&Out::new().str(1, name).str(4, "ghost").0, "u-b").unwrap(), 1);
+        let link = pb::string(&issue_attachment_uri(&Out::new().str(1, name).str(4, "ghost").0, "t-x", "u-b").unwrap(), 1);
         assert_eq!(get(link.rsplit('/').next().unwrap()), Some(ghost));
         assert_eq!(get("nope"), None);
-        assert!(issue_attachment_uri(&Out::new().str(1, "users/u-x/publicItems/none").0, "u-b").is_none());
+        assert!(issue_attachment_uri(&Out::new().str(1, "users/u-x/publicItems/none").0, "t-x", "u-b").is_none());
 
         // the profile read stays as it was while it names nothing stored
-        assert!(bulk_get_documents(&Out::new().str(1, "tenants/current").str(2, "tenants/current/documents/x").0).is_none());
-        let both = bulk_get_documents(&Out::new().str(2, name).str(2, "tenants/current/documents/x").0).unwrap();
+        assert!(bulk_get_documents(&Out::new().str(1, "tenants/current").str(2, "tenants/current/documents/x").0, "t-x").is_none());
+        let both = bulk_get_documents(&Out::new().str(2, name).str(2, "tenants/current/documents/x").0, "t-x").unwrap();
         assert!(pb::first(&both[0], 1).is_some() && pb::string(&both[1], 2).ends_with("/x"));
+    }
+
+    #[test]
+    fn an_attachment_inside_a_commit() {
+        let _g = test_lock();
+        reset();
+        let name = "tenants/current/documents/users/u-a/profile/p";
+        let commit = |case: u64, op: Out| commit_documents(&Out::new().msg(2, &Out::new().msg(case, &op)).0, "t-x", "u-a");
+        commit(4, Out::new().str(1, name)); // nothing there yet
+        assert!(get_document(&Out::new().str(1, name).0, "t-x").is_none());
+        commit(3, Out::new().str(1, name).bytes(2, b"picture").str(4, "image/jpeg"));
+        let link = pb::string(&issue_attachment_uri(&Out::new().str(1, name).0, "t-x", "u-b").unwrap(), 1);
+        assert_eq!(get(link.rsplit('/').next().unwrap()), Some(b"picture".to_vec()));
+        commit(4, Out::new().str(1, name));
+        assert!(issue_attachment_uri(&Out::new().str(1, name).0, "t-x", "u-b").is_none());
+        assert!(get_document(&Out::new().str(1, name).0, "t-x").is_some(), "the document stays");
     }
 
     #[test]
@@ -606,8 +684,10 @@ mod tests {
 
     #[test]
     fn names_have_one_key() {
-        assert_eq!(key("tenants/current/documents/users/u-a/publicItems/g"), "users/u-a/publicItems/g");
-        assert_eq!(key("tenants/current/users/u-a/publicItems/g"), "users/u-a/publicItems/g");
-        assert_eq!(key("users/u-a/publicItems/g"), "users/u-a/publicItems/g");
+        let data = "tenants/current/documents/users/u-a/privateItems/Data";
+        assert_eq!(key(crate::JAMBOREE, data), "t-adf89f68-lp1/users/u-a/privateItems/Data", "another game's documents");
+        assert_eq!(key("t-x", "tenants/current/documents/users/u-a/publicItems/g"), "users/u-a/publicItems/g");
+        assert_eq!(key("t-x", "tenants/current/users/u-a/publicItems/g"), "users/u-a/publicItems/g");
+        assert_eq!(key("t-x", "users/u-a/publicItems/g"), "users/u-a/publicItems/g");
     }
 }

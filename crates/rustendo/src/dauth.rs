@@ -187,7 +187,9 @@ async fn edge_tokens(headers: HeaderMap, Json(body): Json<Value>) -> Json<Value>
 const MIN_VERSIONS: &[(&str, u32)] = &[
     ("01006f8002326000", 2228224), // Animal Crossing: New Horizons 3.0.3
     ("0100152000022000", 1507328),  // Mario Kart 8 Deluxe 4.0.1
-    ("01006A800016E000", 983040),  // Super Smash Bros. Ultimate 13.0.5
+    ("01006A800016E000", 2031616),  // Super Smash Bros. Ultimate 13.0.5
+    ("0100C2500FC20000", 2883584), // Splatoon 3 12.0.1
+    ("0100965017338000", 524288), // Super Mario Party Jamboree 2.4.0
 ];
 
 /// `Some((got, min))` when the title is listed and the version is below its minimum.
@@ -314,9 +316,13 @@ mod tests {
         assert_eq!(outdated("01006f8002326000", "00220000"), None); // 3.0.3 exactly
         assert_eq!(outdated("01006f8002326000", "00230000"), None);
         // Smash, listed in capitals: either case matches.
-        assert_eq!(outdated("01006A800016E000", "000e0000"), Some((0xe0000, 983040))); // too old
-        assert_eq!(outdated("01006a800016e000", "000e0000"), Some((0xe0000, 983040)));
-        assert_eq!(outdated("01006a800016e000", "000f0000"), None); // 13.0.5
+        assert_eq!(outdated("01006A800016E000", "001e0000"), Some((0x1e0000, 2031616))); // too old
+        assert_eq!(outdated("01006a800016e000", "001e0000"), Some((0x1e0000, 2031616)));
+        assert_eq!(outdated("01006a800016e000", "001f0000"), None); // 13.0.5
+        assert_eq!(outdated("0100c2500fc20000", "002a0000"), Some((0x2a0000, 2883584))); // Splatoon 3 11.3.0
+        assert_eq!(outdated("0100c2500fc20000", "002c0000"), None); // 12.0.1
+        assert_eq!(outdated("0100965017338000", "00070000"), Some((0x70000, 524288))); // Jamboree, too old
+        assert_eq!(outdated("0100965017338000", "00080000"), None); // 2.4.0
         assert_eq!(outdated("01006f8002326000", "2228224"), None); // unparsable: fail open
         assert_eq!(outdated("0100000000010000", "00000000"), None); // unlisted title
     }

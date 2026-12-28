@@ -135,3 +135,49 @@ mod token_tests {
         assert!(!map.contains_key("plain-token"), "no usable token left at rest");
     }
 }
+
+/// The digits of an ACNH Design ID (3.0.3 main+0x3f80b86): base 30, no vowels and no Z.
+const DESIGN_DIGITS: &[u8; 30] = b"0123456789BCDFGHJKLMNPQRSTVWXY";
+
+/// An ACNH design id as the game shows and searches it: `MO-0000-XWQ9-YVBJ`. Only designs are base 30;
+/// Creator IDs and dream addresses are decimal.
+pub fn design_code(mut id: u64) -> String {
+    let mut code = [b'0'; 12];
+    for c in code.iter_mut().rev() {
+        *c = DESIGN_DIGITS[(id % 30) as usize];
+        id /= 30;
+    }
+    let part = |i: usize| String::from_utf8_lossy(&code[i..i + 4]).into_owned();
+    format!("MO-{}-{}-{}", part(0), part(4), part(8))
+}
+
+/// The design id of a code, with or without `MO` and dashes. Twelve decimal digits not starting with 0 are the id
+/// itself, as Rustendo showed it before (old reports hold those): an id below 10^12 always has a code starting with 0.
+pub fn parse_design_code(code: &str) -> Option<u64> {
+    let code = code.trim().to_ascii_uppercase();
+    let digits: Vec<u8> = code.strip_prefix("MO").unwrap_or(&code).bytes().filter(|b| !matches!(b, b'-' | b' ')).collect();
+    if digits.len() != 12 {
+        return None;
+    }
+    let base = if digits[0] != b'0' && digits.iter().all(u8::is_ascii_digit) { 10 } else { 30 };
+    digits.iter().try_fold(0, |id, b| Some(id * base + DESIGN_DIGITS.iter().position(|d| d == b)? as u64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn design_codes_as_the_game_shows_them() {
+        // Seen in the game, for a design of this id.
+        assert_eq!(design_code(632_585_696_716), "MO-0000-XWQ9-YVBJ");
+        for id in [1, 100_000_000_000, 629_352_663_270, 999_999_999_999] {
+            assert_eq!(parse_design_code(&design_code(id)), Some(id));
+        }
+        assert_eq!(parse_design_code(" mo 0000 xwq9 yvbj"), Some(632_585_696_716));
+        assert_eq!(parse_design_code("MO-6293-5266-3270"), Some(629_352_663_270), "shown before");
+        for bad in ["", "MO-6293", "MO-0000-AEIO-0000", "MO-0000-XWQ9-YVBJ0"] {
+            assert_eq!(parse_design_code(bad), None, "{bad}");
+        }
+    }
+}
