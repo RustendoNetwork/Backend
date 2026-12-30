@@ -17,6 +17,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/v1/time", get(network_time))
+        .route("/v1/ip", get(global_ip))
         .route("/v1/accounts/config", get(accounts_config))
         .route("/v1/accounts/vphyms", get(vphyms).post(vphyms).put(vphyms))
         // Family lending and nearby consoles: Rustendo has neither, said in the shape the console reads
@@ -46,6 +47,16 @@ async fn network_time(headers: HeaderMap) -> Response {
     }
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
     ([(header::CACHE_CONTROL, "no-store")], Json(json!({ "unixtime": ms.to_string() }))).into_response()
+}
+
+/// `api.hac.<env>.ctest.srv.nintendo.net/v1/ip`: qlaunch expects a JSON object with the single
+/// key `global_ip` (IPv4 string <= 15 chars). Extra keys abort parsing.
+async fn global_ip(headers: HeaderMap) -> Response {
+    if !host(&headers).contains(".ctest.") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let ip = crate::util::env("RUSTENDO_PUBLIC_IP", "127.0.0.1");
+    ([(header::CACHE_CONTROL, "no-store")], Json(json!({ "global_ip": ip }))).into_response()
 }
 
 fn host(h: &HeaderMap) -> String {
