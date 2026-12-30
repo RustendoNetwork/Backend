@@ -37,7 +37,8 @@ api.hac.lp1.ctest.srv.nintendo.net=127.0.0.1:8002,\
 *.eshop.nintendo.net=127.0.0.1:8002,\
 api-lp1.frs.srv.nintendo.net=127.0.0.1:8002,\
 *.five.nintendo.net=127.0.0.1:8002,\
-capi.lp1.op2.nintendo.net=127.0.0.1:8002";
+capi.lp1.op2.nintendo.net=127.0.0.1:8002,\
+bvc-hac-lp1.cdn.nintendo.net=127.0.0.1:8002";
 
 const MAX_CONNECTIONS: usize = 8192;
 const MAX_CONNECTIONS_PER_CLIENT: usize = 64;
