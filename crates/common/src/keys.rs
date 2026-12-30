@@ -154,6 +154,24 @@ impl Keys {
         let c = jsonwebtoken::decode::<Claims>(token, &self.dec, &v).ok()?.claims;
         (c.typ == typ).then_some(c)
     }
+
+    /// Accepts either legacy `typ: "baas_access"` tokens or OpenPak-shaped grant-2 user access
+    /// tokens (`typ: "token"`, `iss == baas_issuer`, `bs:grt == 2`).
+    pub fn verify_baas_access(&self, token: &str, baas_issuer: &str) -> Option<Claims> {
+        if let Some(c) = self.verify(token, "baas_access") {
+            return Some(c);
+        }
+        let mut v = Validation::new(Algorithm::RS256);
+        v.validate_aud = false;
+        let raw = jsonwebtoken::decode::<serde_json::Value>(token, &self.dec, &v).ok()?.claims;
+        if raw["typ"].as_str() == Some("token")
+            && raw["iss"].as_str() == Some(baas_issuer)
+            && raw["bs:grt"].as_u64() == Some(2)
+        {
+            return serde_json::from_value(raw).ok();
+        }
+        None
+    }
 }
 
 #[cfg(test)]

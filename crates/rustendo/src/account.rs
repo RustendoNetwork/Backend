@@ -746,7 +746,7 @@ fn router(app: Arc<App>) -> anyhow::Result<Router> {
         // console account system
         .route("/1.0.0/application/token", post(baas_application_token))
         .route("/1.0.0/login", post(baas_login))
-        .route("/1.0.0/internal_certificates", get(jwks))
+        .route("/1.0.0/internal_certificates", get(internal_jwks))
         .route("/.well-known/jwks.json", get(jwks))
         // the console's own account link (custom firmware), and the bootstrap it waits on
         .merge(nalink::routes())
@@ -1552,16 +1552,45 @@ async fn baas_login(State(app): S, ConnectInfo(PeerAddr(peer)): ConnectInfo<Peer
             baas_friends::fail(StatusCode::BAD_REQUEST, "invalid_device_account", "Invalid Device Account", &uri)
         });
     };
-    let mut reply = nalink::login_reply(&app, pid, &user_id, id, created, &client.aud, &uri)?;
-    // A game signing in asks here whether the player may go online (BAAS-Server wiki, `summary`).
-    if pid.is_some() && !field(&f, "appAuthNToken").is_empty() {
-        reply["summary"] = json!({ "nintendo": { "hasMembership": true } });
+    let app_auth = field(&f, "appAuthNToken");
+    let app_claims = app_auth.split('.').nth(1)
+        .and_then(|p| URL_SAFE_NO_PAD.decode(p).ok())
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let app_meta = app_claims.as_ref().and_then(|v| {
+        let ai = v["nintendo"]["ai"].as_str()?;
+        let av = v["nintendo"]["av"].as_str().unwrap_or("0033");
+        Some((ai, av))
+    });
+    let mut reply = nalink::login_reply_for_app(&app, pid, &user_id, id, created, &client.aud, &uri, app_meta)?;
+    // Keep the accepted OpenPak user shape for every linked /login (with or without appAuthNToken).
+    if pid.is_some() {
+        let user = &mut reply["user"];
+        if let Some(fields) = user.as_object_mut() {
+            fields.remove("presence");
+        }
+        user["nicknameUpdatedAt"] = user["updatedAt"].clone();
+        for group in ["self", "favoriteFriends", "friends", "foaf", "everyone"] {
+            user["extras"][group]["playLog"] = json!("");
+        }
+        user["extras"]["friends"]["isChatActivated"] = json!(true);
+        user["extras"]["friends"]["isChatInvitable"] = json!(true);
+        // A game signing in asks here whether the player may go online (BAAS-Server wiki, `summary`).
+        if !app_auth.is_empty() {
+            reply["summary"] = json!({ "nintendo": { "hasMembership": true } });
+        }
     }
+    tracing::info!(target: "nalink", has_app_token = !app_auth.is_empty(), app_meta = ?app_meta,
+        pid = ?pid, has_nx_account = reply["user"]["extras"]["self"]["nxAccount"].is_string(),
+        "baas: login");
     Ok(reply)
 }
 
 async fn jwks(State(app): S) -> Json<Value> {
     Json(app.keys.jwks.clone())
+}
+
+async fn internal_jwks(State(app): S) -> Json<Value> {
+    Json(app.keys.jwks_for(nalink::BAAS_ACC_KID))
 }
 
 // ---------- internal (game servers) ----------
@@ -1942,8 +1971,26 @@ mod tests {
         assert_eq!(call(&r, bearer_req("POST", &format!("/1.0.0/users/{user_id}/link"), &anon, link.clone())).await.0, StatusCode::UNAUTHORIZED, "needs a user token");
         let (s, _, body) = call(&r, bearer_req("POST", &format!("/1.0.0/users/{user_id}/link"), unlinked["accessToken"].as_str().unwrap(), link)).await;
         assert_eq!(s, StatusCode::OK, "{body}");
-        let (_, _, body) = call(&r, bearer_req("POST", "/1.0.0/login", &anon, login)).await;
+        let (_, _, body) = call(&r, bearer_req("POST", "/1.0.0/login", &anon, login.clone())).await;
         assert_eq!(app.keys.verify(json_of(&body)["idToken"].as_str().unwrap(), "id_token").unwrap().pid, Some(pid));
+        let app_token = app.keys.sign_value(&json!({
+            "typ": "application_auth_token", "nintendo": {"ai": "0100000000001014", "av": "00000000"}
+        }), None, None).unwrap();
+        let title_login = format!("{login}&appAuthNToken={app_token}");
+        let (_, _, body) = call(&r, bearer_req("POST", "/1.0.0/login", &anon, title_login.clone())).await;
+        let linked = json_of(&body);
+        assert_eq!(app.keys.verify(linked["idToken"].as_str().unwrap(), "id_token").unwrap().pid, Some(pid));
+        assert_eq!(linked["summary"]["nintendo"]["hasMembership"], true);
+        assert_eq!(linked["user"]["extras"]["self"], json!({"playLog": ""}));
+        let path = format!("/1.0.0/users/{}", linked["user"]["id"].as_str().unwrap());
+        let patch = json!([{"op":"replace", "path":"/extras/self/nxAccount", "value":"test-profile"}]);
+        let mut req = bearer_req("PATCH", &path, linked["accessToken"].as_str().unwrap(), patch.to_string());
+        req.headers_mut().insert(header::CONTENT_TYPE, "application/json-patch+json".parse().unwrap());
+        assert_eq!(call(&r, req).await.0, StatusCode::OK);
+        let (_, _, body) = call(&r, bearer_req("POST", "/1.0.0/login", &anon, title_login)).await;
+        let uploaded = json_of(&body);
+        assert_eq!(uploaded["user"]["extras"]["self"]["nxAccount"], "test-profile");
+        assert_eq!(uploaded["user"]["extras"]["self"]["isMediaUploaded"], true);
 
         // Country: UK until changed on the home page; bad codes are refused.
         assert_eq!(app.db.read(|d| d.accounts[&pid].country.clone()), "GB");

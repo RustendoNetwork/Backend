@@ -23,7 +23,6 @@
 
 use super::*;
 use super::baas_friends::{Reply, fail, internal};
-use base64::Engine as _;
 use sha2::Digest as _;
 use axum::{
     body::Bytes,
@@ -45,6 +44,8 @@ const NA_ISSUER: &str = "https://accounts.nintendo.com";
 const BAAS_ISSUER: &str = "https://e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com";
 const BAAS_AUD: &str = "ed9e2f05d286f7b8";
 const BAAS_JKU: &str = "https://m-lp1.baas.nintendo.com/1.0.0/certificates";
+const BAAS_INTERNAL_JKU: &str = "https://m-lp1.baas.nintendo.com/1.0.0/internal_certificates";
+pub(super) const BAAS_ACC_KID: &str = "rustendo-baas-acc-1";
 /// The NA id_token's kid: distinct from our BaaS tokens' kid (same key) because the console binds
 /// kid<->issuer and rejects (2124-3121) a kid it has already seen under the BaaS issuer.
 const NA_KID: &str = "rustendo-na-key-1";
@@ -582,10 +583,8 @@ pub(super) fn user_json(app: &App, pid: Option<u64>, user_id: &str, created: u64
         devices.retain(|d| d["id"] != id);
         devices.push(json!({ "id": id, "password": password }));
     }
-    // "Register a profile" is an import: the console restores the profile from extras.self.nxAccount.
-    // A bare self (no blob) fails and the console reports the account was never used on a Switch. Mint
-    // a structurally valid blob (magic 01606150 + base64 of 168 bytes, first 16 a non-zero id).
-    // The console's own blob is given back once it has sent one.
+    // OpenPak nx-baas docs/protocol.md: a foreign nxAccount can make a profile local-only.
+    // shortcut: until the console PATCHes its own profile, omit both fields on login and sync.
     let (mut permissions, nx_account, friends_at, blocks_at) = pid
         .and_then(|pid| {
             app.db.read(|d| {
@@ -597,10 +596,6 @@ pub(super) fn user_json(app: &App, pid: Option<u64>, user_id: &str, created: u64
     let mut permission = |name: &str, default: Value| permissions.remove(name).unwrap_or(default);
     let self_extras = if !nx_account.is_empty() {
         json!({ "nxAccount": nx_account, "isMediaUploaded": true })
-    } else if linked.is_some() {
-        let mut b = [0u8; 168];
-        b[..16].copy_from_slice(&sha2::Sha256::digest(format!("nxAccount:{id}").as_bytes())[..16]);
-        json!({ "nxAccount": format!("01606150{}", base64::engine::general_purpose::STANDARD.encode(b)), "isMediaUploaded": true })
     } else {
         json!({})
     };
@@ -721,18 +716,29 @@ pub(super) fn device_login(app: &App, id: &str, password: &str, can_create: impl
 /// The BaaS ID token (Switch-Tokens wiki): the console decodes this to confirm the account is a
 /// registered network service account. Carries the documented BaaS claims and also keeps our `pid`,
 /// so our own game servers still verify it by `typ`+`pid`. jku -> the BaaS certificates URL.
-fn baas_id_token(app: &App, sub: &str, device_id: &str, pid: Option<u64>) -> anyhow::Result<String> {
+fn uuid4() -> String {
+    let mut b = random_bytes(16);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+fn baas_id_token(app: &App, sub: &str, device_id: &str, pid: Option<u64>, app_meta: Option<(&str, &str)>) -> anyhow::Result<String> {
     let now = now();
+    let (ai, av) = app_meta.unwrap_or(("0100f8f0000a2000", "0033"));
     app.keys.sign_value(
         &json!({
             "sub": sub, "aud": BAAS_AUD, "exp": now + TOKEN_TTL, "iat": now,
-            "iss": BAAS_ISSUER, "jti": random_token(16), "typ": "id_token",
-            "bs:did": device_id, "hm": pid.is_some(),
+            "iss": BAAS_ISSUER, "jti": uuid4(), "typ": "id_token",
+            "bs:did": device_id,
             // The production id_token always carries a nintendo (application) block, even with no aauth
-            // token; without it the console treats the account as never set up.
+            // token; copy ai/av from appAuthNToken when present so game sign-in accepts the id_token.
             "nintendo": {
-                "ai": "0100f8f0000a2000", "av": "0033", "at": now,
-                "edi": random_token(45), "tbh": random_token(24), "tbn": random_token(12),
+                "ai": ai, "av": av, "at": now,
+                "edi": random_token(60), "tbh": random_token(32), "tbn": random_token(16),
             },
             "pid": pid,
         }),
@@ -742,6 +748,10 @@ fn baas_id_token(app: &App, sub: &str, device_id: &str, pid: Option<u64>) -> any
 }
 
 pub(super) fn login_reply(app: &App, pid: Option<u64>, user_id: &str, device_id: &str, created: u64, aud: &str, uri: &Uri) -> Result<Json<Value>, Response> {
+    login_reply_for_app(app, pid, user_id, device_id, created, aud, uri, None)
+}
+
+pub(super) fn login_reply_for_app(app: &App, pid: Option<u64>, user_id: &str, device_id: &str, created: u64, aud: &str, uri: &Uri, app_meta: Option<(&str, &str)>) -> Result<Json<Value>, Response> {
     if let Some(pid) = pid {
         let (banned, verified) = app.db.read(|d| d.accounts.get(&pid).map(|a| (a.banned || a.locked, a.email_verified))).unwrap_or((true, false));
         if banned {
@@ -751,13 +761,29 @@ pub(super) fn login_reply(app: &App, pid: Option<u64>, user_id: &str, device_id:
             return Err(fail(StatusCode::FORBIDDEN, "forbidden", "Verify your email address on the website first", uri));
         }
     }
-    let user = user_json(app, pid, user_id, created, None);
+    let mut user = user_json(app, pid, user_id, created, None);
+    user["etag"] = json!(format!("\"{}\"", device_id.to_ascii_lowercase()));
     let sub = user["id"].as_str().unwrap_or(user_id).to_string();
     let sign = || -> anyhow::Result<(String, String)> {
         // The access token names its device account: unlinking is about that one, not the user's others.
-        let mut access = serde_json::to_value(Claims::new("baas_access", &sub, aud, TOKEN_TTL, pid))?;
-        access["bs:did"] = json!(device_id.to_ascii_lowercase());
-        Ok((baas_id_token(app, &sub, device_id, pid)?, app.keys.sign_value(&access, None, None)?))
+        // OpenPak emits BaaS grant-2 user access tokens with typ="token", iss=BAAS_ISSUER, bs:grt=2,
+        // bs:sts and jku=.../internal_certificates (shortcut: check on real console for 2124-3180).
+        let _ = aud;
+        let t = now();
+        let access = json!({
+            "sub": sub,
+            "aud": BAAS_AUD,
+            "exp": t + TOKEN_TTL,
+            "iat": t,
+            "iss": BAAS_ISSUER,
+            "jti": uuid4(),
+            "typ": "token",
+            "bs:did": device_id.to_ascii_lowercase(),
+            "bs:grt": 2,
+            "bs:sts": [10415858080830506_i64, 272640, 9, 0, 0, 19316357715722240_i64, 16],
+            "pid": pid,
+        });
+        Ok((baas_id_token(app, &sub, device_id, pid, app_meta)?, app.keys.sign_value(&access, Some(BAAS_INTERNAL_JKU), Some(BAAS_ACC_KID))?))
     };
     let (id_token, access) = sign().map_err(internal(uri))?;
     Ok(Json(json!({ "idToken": id_token, "accessToken": access, "tokenType": "Bearer", "expiresIn": TOKEN_TTL, "user": user })))
@@ -797,13 +823,26 @@ async fn federation(State(app): S, uri: Uri, headers: HeaderMap, Form(f): Fields
         }
     }
     tracing::info!(target: "nalink", pid, device = id, "baas: federation linked");
-    login_reply(&app, Some(pid), "", &id, t, &client.aud, &uri)
+    let mut reply = login_reply(&app, Some(pid), "", &id, t, &client.aud, &uri)?;
+    // Keep the existing "Register a profile" import fallback confined to federation.
+    // Without a profile here the applet reports that the account has never used a Switch.
+    let user = &mut reply["user"];
+    if user["extras"]["self"]["nxAccount"].is_null() {
+        let id = user["id"].as_str().unwrap_or_default();
+        let mut b = [0u8; 168];
+        b[..16].copy_from_slice(&sha2::Sha256::digest(format!("nxAccount:{id}").as_bytes())[..16]);
+        user["extras"]["self"] = json!({
+            "nxAccount": format!("01606150{}", base64::engine::general_purpose::STANDARD.encode(b)),
+            "isMediaUploaded": true,
+        });
+    }
+    Ok(reply)
 }
 
 /// User token from `/1.0.0/login` -> (pid, BaaS user id it was issued for).
 pub(super) fn user_token(app: &App, headers: &HeaderMap) -> ApiResult<(Option<u64>, String)> {
     bearer(headers)
-        .and_then(|t| app.keys.verify(t, "baas_access"))
+        .and_then(|t| app.keys.verify_baas_access(t, BAAS_ISSUER))
         .map(|c| (c.pid, c.sub))
         .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "invalid_token"))
 }
