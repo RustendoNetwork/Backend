@@ -8,7 +8,7 @@ use crate::{
     util::{env, random_bytes, random_token},
 };
 use axum::{Form, Json, Router, extract::State, http::HeaderMap, http::StatusCode, routing::{get, post}};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{Engine, engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::Arc};
@@ -102,8 +102,36 @@ async fn log_request(req: axum::extract::Request, next: axum::middleware::Next) 
 
 type Fields = Form<HashMap<String, String>>;
 
-async fn challenge() -> Json<Value> {
-    Json(json!({ "challenge": random_token(32), "data": STANDARD.encode(random_bytes(16)) }))
+fn parse_key_generation(body: &[u8]) -> String {
+    let text = std::str::from_utf8(body).unwrap_or("").trim();
+    if let Ok(v) = serde_json::from_str::<Value>(text) {
+        if let Some(kg) = v.get("key_generation") {
+            return match kg {
+                Value::String(s) if !s.is_empty() => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => "0".to_string(),
+            };
+        }
+    }
+    for pair in text.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "key_generation" && !v.is_empty() {
+                return v.to_string();
+            }
+        }
+    }
+    "0".to_string()
+}
+
+fn build_challenge(key_generation: &str) -> Value {
+    let challenge = random_token(35);
+    let digest = Sha256::digest(format!("rustendo-dauth-challenge-data:{key_generation}").as_bytes());
+    let data = URL_SAFE_NO_PAD.encode(&digest[..16]);
+    json!({ "challenge": challenge, "data": data })
+}
+
+async fn challenge(body: axum::body::Bytes) -> Json<Value> {
+    Json(build_challenge(&parse_key_generation(&body)))
 }
 
 /// The JWK set served at acert/dcert `/keys`, so the console can verify the aauth and device tokens.
@@ -263,7 +291,7 @@ fn application_token(keys: &Keys, app_id: &str, app_ver: &str) -> anyhow::Result
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_client_ids, console_serial, device_token, outdated};
+    use super::{build_challenge, collect_client_ids, console_serial, device_token, outdated, parse_key_generation};
     use crate::keys::Keys;
     use serde_json::json;
 
@@ -300,6 +328,27 @@ mod tests {
         let r = &v["results"][0];
         assert_eq!((&r["client_id"], &r["vendor_id"]), (&json!("67bf9945b45248c6"), &json!("akamai")));
         assert!(r["dtoken"].as_str().unwrap().starts_with("exp="));
+    }
+
+    #[test]
+    fn v8_challenge_format() {
+        let is_b64url_nopad = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        let c1 = build_challenge("18");
+        let c2 = build_challenge("18");
+        let c3 = build_challenge("19");
+        let ch1 = c1["challenge"].as_str().unwrap();
+        let d1 = c1["data"].as_str().unwrap();
+        let d2 = c2["data"].as_str().unwrap();
+        let d3 = c3["data"].as_str().unwrap();
+        assert_eq!(ch1.len(), 47);
+        assert_eq!(d1.len(), 22);
+        assert!(is_b64url_nopad(ch1));
+        assert!(is_b64url_nopad(d1));
+        assert_eq!(d1, d2);
+        assert_ne!(d1, d3);
+        assert_eq!(parse_key_generation(b"key_generation=18"), "18");
+        assert_eq!(parse_key_generation(br#"{"key_generation":19}"#), "19");
+        assert_eq!(parse_key_generation(b""), "0");
     }
 
     #[test]
