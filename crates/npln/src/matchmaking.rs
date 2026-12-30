@@ -90,6 +90,8 @@ pub struct Session {
     /// Each member's ticket attributes (a map body), by uid.
     pub member_attributes: HashMap<String, Vec<u8>>,
     pub docs: BTreeMap<String, Map>,
+    /// The highest station number (ussid) given out: a player who left keeps its own.
+    last_ussid: i64,
     pub updated: HashMap<String, u64>,
     pub watchers: Vec<Watcher>,
     pub vars: HashMap<String, i64>,
@@ -104,6 +106,10 @@ pub struct Session {
     pub password: String,
     /// Set for a Splatoon 3 session, which follows other rules (splatoon3/rooms.rs).
     pub room: Option<super::splatoon3::rooms::Room>,
+    /// Last time a watcher was open (or when the session was created), for reaping idle generic sessions.
+    pub last_active: u64,
+    /// Generic sessions: uid -> Unix second when its last KeepUserSession stream closed.
+    pub disconnected: HashMap<String, u64>,
 }
 
 impl Session {
@@ -113,17 +119,19 @@ impl Session {
 
     /// An empty session, made now.
     pub fn new(tenant: &str, id: &str, config: &str, max_players: usize) -> Self {
+        let created = now();
         Session {
             name: format!("tenants/{tenant}/gameSessions/{id}"),
             id: id.to_owned(),
             tenant: tenant.to_owned(),
-            created: now(),
+            created,
             members: Vec::new(),
             config: config.to_owned(),
             max_players,
             attributes: Vec::new(),
             member_attributes: HashMap::new(),
             docs: BTreeMap::new(),
+            last_ussid: 0,
             updated: HashMap::new(),
             watchers: Vec::new(),
             vars: HashMap::new(),
@@ -134,7 +142,22 @@ impl Session {
             open: true,
             password: String::new(),
             room: None,
+            last_active: created,
+            disconnected: HashMap::new(),
         }
+    }
+}
+
+/// What a Gamesync token stands for: a member of one session, until then.
+pub struct GamesyncToken {
+    pub session: String,
+    pub uid: String,
+    pub until: u64,
+}
+
+impl GamesyncToken {
+    pub fn new(session: &str, uid: &str) -> Self {
+        GamesyncToken { session: session.to_owned(), uid: uid.to_owned(), until: now() + super::splatoon3::token::TTL }
     }
 }
 
@@ -147,8 +170,7 @@ pub struct State {
     next_creation: u64,
     pub tickets: HashMap<String, Ticket>,
     pub sessions: HashMap<String, Session>,
-    /// Gamesync token -> (session id, uid)
-    pub gamesync_tokens: HashMap<String, (String, String)>,
+    pub gamesync_tokens: HashMap<String, GamesyncToken>,
     next_ticket: u64,
     next_session: u64,
     pub next_watcher: u64,
@@ -264,8 +286,8 @@ pub fn create_ticket(request: &[u8], tenant: &str, uid: &str) -> Vec<u8> {
     let config = pb::string(&body, 2).rsplit('/').next().unwrap_or_default().to_owned();
     let attributes = pb::first(&body, 4).and_then(|m| pb::first(m, 2)).unwrap_or_default().to_vec();
     with(|s| {
-        // A player who searches again is one player: the search before is over.
-        for old in s.tickets.values_mut().filter(|t| tenant == crate::JAMBOREE && t.uid == uid && t.status == SEARCHING) {
+        // A player who searches again is one player: the search before is over, in whatever tenant it was.
+        for old in s.tickets.values_mut().filter(|t| t.tenant != super::splatoon3::TENANT && t.uid == uid && t.status == SEARCHING) {
             old.status = CANCELLED;
             old.version += 1;
         }
@@ -303,7 +325,7 @@ fn ticket_message(s: &State, t: &Ticket) -> Vec<u8> {
     let mut m = Out::new().str(1, &t.name).raw(&t.body).varint(5, t.status);
     if t.status == SUCCEEDED {
         if let Some(gs) = t.session.as_ref().and_then(|id| s.sessions.get(id)) {
-            for e in member_entries(gs) {
+            for e in member_entries(gs, &t.uid) {
                 m = m.msg(6, &e);
             }
             m = m.msg(7, &session_message(gs));
@@ -312,10 +334,10 @@ fn ticket_message(s: &State, t: &Ticket) -> Vec<u8> {
     m.0
 }
 
-/// (the ticket's message, its version, whether its state is final), or None for a ticket not known.
-pub fn ticket_now(name: &str) -> Option<(Vec<u8>, u64, bool)> {
+/// (the ticket's message, its version, whether its state is final), or None for a ticket that is not `uid`'s.
+pub fn ticket_now(name: &str, uid: &str) -> Option<(Vec<u8>, u64, bool)> {
     with(|s| {
-        let t = s.tickets.get(&ticket_id(name))?;
+        let t = s.tickets.get(&ticket_id(name)).filter(|t| t.uid == uid)?;
         Some((ticket_message(s, t), t.version, t.status >= SUCCEEDED))
     })
 }
@@ -331,10 +353,10 @@ pub fn abandon_ticket(name: &str) {
     });
 }
 
-pub fn cancel_ticket(request: &[u8]) -> Vec<u8> {
+pub fn cancel_ticket(request: &[u8], uid: &str) -> Vec<u8> {
     let name = pb::string(request, 1);
     with(|s| {
-        if let Some(t) = s.tickets.get_mut(&ticket_id(&name)) {
+        if let Some(t) = s.tickets.get_mut(&ticket_id(&name)).filter(|t| t.uid == uid) {
             if t.status == SEARCHING {
                 t.status = CANCELLED;
                 t.version += 1;
@@ -351,16 +373,18 @@ fn member_message(gs: &Session, uid: &str) -> Out {
         .bytes(2, gs.member_attributes.get(uid).map(Vec::as_slice).unwrap_or_default())
 }
 
-/// One entry per member: the member, its user session, and the credential IssueToken takes.
-fn member_entries(gs: &Session) -> Vec<Out> {
-    gs.members.iter().map(|uid| member_entry(gs, uid)).collect()
+/// One entry per member: the member, its user session, and the credential IssueToken takes, a real one only in
+/// `viewer`'s own.
+fn member_entries(gs: &Session, viewer: &str) -> Vec<Out> {
+    gs.members.iter().map(|uid| member_entry(gs, uid, viewer)).collect()
 }
 
-fn member_entry(gs: &Session, uid: &str) -> Out {
+fn member_entry(gs: &Session, uid: &str, viewer: &str) -> Out {
+    let credential = if uid == viewer { super::auth::gamesync_credential(&gs.id, uid) } else { format!("rustendo-gamesync-{uid}") };
     Out::new()
         .msg(1, &member_message(gs, uid))
         .str(2, &format!("{}/userSessions/{}", gs.name, user_session_id(uid)))
-        .str(3, &format!("rustendo-gamesync-{uid}"))
+        .str(3, &credential)
 }
 
 /// A GameSession (class main+0x34c7020): 1 name, 2 capacity, 3 players in it, 4 joinable, 5 visible, 6 "*" when it
@@ -404,7 +428,8 @@ fn user_session_message(gs: &Session, uid: &str) -> Out {
 
 /// A new session's documents: each member's user session, the fixed data Pia reads (__gs/f) and the flags the
 /// members write (__gs/m) with the server's copy (__gs/s).
-fn session_docs(gs: &Session) -> BTreeMap<String, Map> {
+fn session_docs(gs: &mut Session) -> BTreeMap<String, Map> {
+    gs.last_ussid = gs.members.len() as i64; // the stations handed out below
     let mut docs = BTreeMap::new();
     let mut f = Map::new();
     f.insert("gsid".into(), Value::Str(gs.id.clone()));
@@ -485,6 +510,7 @@ fn without(attributes: &[u8], key: &str) -> Vec<u8> {
 fn match_pass() -> Vec<String> {
     with(|s| {
         let mut log = Vec::new();
+        reap_generic_sessions(s, now());
         let t_now = Instant::now();
         for t in s.tickets.values_mut() {
             if t.status == PLACING && t.placed.is_some_and(|p| t_now - p >= Duration::from_secs(1)) {
@@ -523,6 +549,10 @@ fn match_pass() -> Vec<String> {
                 start.then_some(chosen)
             });
             let Some(chosen) = chosen else { continue };
+            for t in &chosen {
+                let uid = s.tickets[t].uid.clone();
+                leave_others(s, &uid, "");
+            }
             s.next_session += 1;
             let id = session_id(&tenant, s.next_session);
             let first = &s.tickets[&chosen[0]];
@@ -533,7 +563,7 @@ fn match_pass() -> Vec<String> {
             if gs.jamboree() {
                 gs.attributes = with_config(&gs.attributes, &gs.config, "");
             }
-            gs.docs = session_docs(&gs);
+            gs.docs = session_docs(&mut gs);
             log.push(format!("session {} for {:?} ({config}, up to {size})", gs.name, gs.members));
             s.sessions.insert(id.clone(), gs);
             for t in &chosen {
@@ -578,6 +608,7 @@ pub fn start_matcher() {
     tokio::spawn(async {
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         let mut told = super::met::Told::default();
+        let mut lobbies = super::met::LobbySync::default();
         loop {
             tick.tick().await;
             for line in match_pass() {
@@ -586,20 +617,42 @@ pub fn start_matcher() {
             super::splatoon3::rating::settle();
             super::splatoon3::results::settle();
             told.pass();
+            lobbies.pass();
         }
     });
 }
 
-/// The session a request names (…/gameSessions/<id> anywhere in it), else the caller's latest.
-fn session_for(s: &State, request: &[u8], uid: &str) -> Option<String> {
+/// Whether a session is `tenant`'s. A Splatoon 3 one counts only for Splatoon 3, whose rules are in rooms.rs.
+fn of_tenant(gs: &Session, tenant: &str) -> bool {
+    gs.tenant == tenant && gs.room.is_some() == (tenant == super::splatoon3::TENANT)
+}
+
+/// The session of this tenant with this name.
+fn named<'a>(s: &'a State, name: &str, tenant: &str) -> Option<&'a Session> {
+    s.sessions.get(&ticket_id(name)).filter(|gs| of_tenant(gs, tenant))
+}
+
+/// The session of this tenant a request names (…/gameSessions/<id> anywhere in it), else the caller's latest.
+fn session_for(s: &State, request: &[u8], tenant: &str, uid: &str) -> Option<String> {
     let text = String::from_utf8_lossy(request);
-    s.sessions.keys().find(|id| text.contains(&format!("/gameSessions/{id}"))).cloned().or_else(|| {
-        s.sessions
-            .values()
-            .filter(|gs| gs.room.is_none() && gs.members.iter().any(|m| m == uid))
-            .max_by_key(|gs| gs.created)
-            .map(|gs| gs.id.clone())
-    })
+    let ours = || s.sessions.values().filter(|gs| of_tenant(gs, tenant));
+    ours()
+        .find(|gs| text.contains(&format!("/gameSessions/{}", gs.id)))
+        .or_else(|| ours().filter(|gs| gs.members.iter().any(|m| m == uid)).max_by_key(|gs| gs.created))
+        .map(|gs| gs.id.clone())
+}
+
+/// Why a player may not join a session: it is closed, or has another password. A member already in it may.
+fn refusal(gs: &Session, uid: &str, password: &str) -> Option<(&'static str, &'static str)> {
+    if gs.members.iter().any(|m| m == uid) {
+        None
+    } else if !gs.open {
+        Some((crate::FAILED_PRECONDITION, "the room is closed"))
+    } else if !gs.password.is_empty() && gs.password != password {
+        Some((crate::PERMISSION_DENIED, "wrong password"))
+    } else {
+        None
+    }
 }
 
 /// A player joins a session it is not in (a friend's lobby, by the SessionId of their presence): it becomes a
@@ -613,9 +666,10 @@ fn add_member(gs: &mut Session, uid: &str, attributes: &[u8]) -> bool {
     }
     gs.members.push(uid.to_owned());
     gs.member_attributes.insert(uid.to_owned(), attributes.to_vec());
-    // After the highest in use: a member who left (Jamboree) frees its own, not the last one.
+    // Never one given out before: its reports and ratings would count as the new member's.
     let used = gs.docs.iter().filter(|(p, _)| p.starts_with("__us/")).filter_map(|(_, d)| d.get("ussid")?.int());
-    let us = user_session_doc(gs, uid, used.max().unwrap_or(0) + 1);
+    gs.last_ussid = used.max().unwrap_or(0).max(gs.last_ussid) + 1;
+    let us = user_session_doc(gs, uid, gs.last_ussid);
     let path = format!("__us/{}", user_session_id(uid));
     gs.docs.insert(path.clone(), us);
     gs.updated.insert(path.clone(), now());
@@ -623,20 +677,26 @@ fn add_member(gs: &mut Session, uid: &str, attributes: &[u8]) -> bool {
     true
 }
 
-pub fn join_game_session(request: &[u8], uid: &str) -> Vec<u8> {
+/// JoinGameSession for the other games, or the gRPC status that says why not.
+pub fn join_game_session(request: &[u8], tenant: &str, uid: &str) -> Result<Vec<u8>, (&'static str, &'static str)> {
     with(|s| {
-        let Some(id) = session_for(s, request, uid) else {
+        let Some(id) = session_for(s, request, tenant, uid) else {
             tracing::warn!("npln matchmaking: {uid} joins no known session");
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let gs = s.sessions.get_mut(&id).expect("found above");
+        if let Some(why) = refusal(gs, uid, &pb::string(request, 2)) {
+            return Err(why);
+        }
         let attributes = pb::first(request, 3).and_then(|m| pb::first(m, 2)).unwrap_or_default().to_vec();
         if !add_member(gs, uid, &attributes) {
             tracing::warn!("npln matchmaking: {uid} cannot join {}: full", gs.name);
-            return Vec::new();
+            return Ok(Vec::new());
         }
         tracing::info!("npln matchmaking: {uid} joins {} ({} members)", gs.name, gs.members.len());
-        member_entries(gs).iter().fold(Out::new(), |o, e| o.msg(1, e)).msg(2, &session_message(gs)).0
+        leave_others(s, uid, &id);
+        let gs = &s.sessions[&id];
+        Ok(member_entries(gs, uid).iter().fold(Out::new(), |o, e| o.msg(1, e)).msg(2, &session_message(gs)).0)
     })
 }
 
@@ -644,46 +704,106 @@ pub fn join_game_session(request: &[u8], uid: &str) -> Vec<u8> {
 /// says why not; the reply holds the joiner's own entry.
 pub fn join_room(request: &[u8], uid: &str) -> Result<Vec<u8>, (&'static str, &'static str)> {
     with(|s| {
-        let gs = s.sessions.get_mut(&ticket_id(&pb::string(request, 1))).filter(|gs| gs.jamboree());
+        let id = ticket_id(&pb::string(request, 1));
+        let gs = s.sessions.get_mut(&id).filter(|gs| gs.jamboree());
         let gs = gs.ok_or((crate::NOT_FOUND, "no such room"))?;
-        if !gs.members.iter().any(|m| m == uid) {
-            if !gs.open {
-                return Err((crate::FAILED_PRECONDITION, "the room is closed"));
-            }
-            if !gs.password.is_empty() && gs.password != pb::string(request, 2) {
-                return Err((crate::PERMISSION_DENIED, "wrong password"));
-            }
+        if let Some(why) = refusal(gs, uid, &pb::string(request, 2)) {
+            return Err(why);
         }
         let attributes = pb::first(request, 3).and_then(|m| pb::first(m, 2)).unwrap_or_default().to_vec();
         if !add_member(gs, uid, &attributes) {
             return Err((crate::RESOURCE_EXHAUSTED, "the room is full"));
         }
         tracing::info!("npln matchmaking: {uid} joins {} ({} members)", gs.name, gs.members.len());
-        Ok(Out::new().msg(1, &member_entry(gs, uid)).msg(2, &session_message(gs)).0)
+        leave_others(s, uid, &id);
+        let gs = &s.sessions[&id];
+        Ok(Out::new().msg(1, &member_entry(gs, uid, uid)).msg(2, &session_message(gs)).0)
     })
 }
 
-/// A Jamboree player left: the room goes with its last member, and once its host (the first) is gone no one else can
-/// find or join it.
-pub fn leave(s: &mut State, sid: &str, uid: &str) {
-    let Some(gs) = s.sessions.get_mut(sid) else { return };
-    let Some(i) = gs.members.iter().position(|m| m == uid) else { return };
+/// Removes a member from a session, drops their `__us/` and `__pgn/All/__pus/` documents, and
+/// notifies remaining watchers. Returns the member's former index if they were present.
+fn remove_member_docs(gs: &mut Session, uid: &str) -> Option<usize> {
+    let i = gs.members.iter().position(|m| m == uid)?;
     gs.members.remove(i);
     gs.member_attributes.remove(uid);
-    tracing::info!("npln matchmaking: {uid} left {} ({} members)", gs.name, gs.members.len());
     for path in [format!("__us/{}", user_session_id(uid)), format!("__pgn/All/__pus/{}", user_session_id(uid))] {
         if gs.docs.remove(&path).is_some() {
             super::gamesync::push(gs, &path, 0); // no document there any more: sent as removed
         }
     }
-    if i == 0 {
+    Some(i)
+}
+
+/// A player left a session: the room goes with its last member, and in Jamboree once its host
+/// (the first) is gone no one else can find or join it.
+pub fn leave(s: &mut State, sid: &str, uid: &str) {
+    let Some(gs) = s.sessions.get_mut(sid) else { return };
+    let Some(i) = remove_member_docs(gs, uid) else { return };
+    tracing::info!("npln matchmaking: {uid} left {} ({} members)", gs.name, gs.members.len());
+    if i == 0 && gs.jamboree() {
         (gs.open, gs.public) = (false, false);
         s.aliases.retain(|_, id| id != sid);
     }
     if gs.members.is_empty() {
-        s.sessions.remove(sid);
-        s.gamesync_tokens.retain(|_, (id, _)| id != sid);
-        s.creation_tickets.retain(|_, (_, id)| id != sid);
+        drop_session(s, sid);
+    }
+}
+
+/// A player is in one session at a time outside Splatoon 3, whatever the tenant: they leave every one but `keep`.
+/// The caller names the tenant, so a limit per tenant would let one player fill the lobby snapshot.
+fn leave_others(s: &mut State, uid: &str, keep: &str) {
+    let others = s.sessions.values().filter(|gs| gs.room.is_none() && gs.id != keep && gs.members.iter().any(|m| m == uid));
+    for id in others.map(|gs| gs.id.clone()).collect::<Vec<_>>() {
+        leave(s, &id, uid);
+    }
+}
+
+/// Removes a session and all references to it (aliases, Gamesync tokens, creation tickets).
+pub fn drop_session(s: &mut State, sid: &str) {
+    s.sessions.remove(sid);
+    s.aliases.retain(|_, id| id != sid);
+    s.gamesync_tokens.retain(|_, t| t.session != sid);
+    s.creation_tickets.retain(|_, (_, id)| id != sid);
+}
+
+/// How long an unwatched generic NPLN session lives before being reaped.
+pub const GENERIC_STALE: u64 = 600;
+/// Grace period for a disconnected member in a generic NPLN session to reconnect before removal.
+pub const GENERIC_RECONNECT_GRACE: u64 = 120;
+
+/// Prunes departed members past the reconnect grace period and drops empty or stale unwatched
+/// generic NPLN sessions (sessions outside Jamboree and Splatoon 3).
+pub fn reap_generic_sessions(s: &mut State, t_now: u64) {
+    let stale_before = t_now.saturating_sub(GENERIC_STALE);
+    let gone_before = t_now.saturating_sub(GENERIC_RECONNECT_GRACE);
+    let mut to_drop = Vec::new();
+    for (sid, gs) in s.sessions.iter_mut() {
+        if gs.jamboree() || gs.room.is_some() {
+            continue;
+        }
+        if !gs.watchers.is_empty() {
+            gs.last_active = t_now;
+        }
+        let departed: Vec<String> = {
+            let watchers = &gs.watchers;
+            gs.disconnected.retain(|uid, _| !watchers.iter().any(|w| &w.uid == uid));
+            gs.disconnected
+                .iter()
+                .filter(|(_, at)| **at <= gone_before)
+                .map(|(uid, _)| uid.clone())
+                .collect()
+        };
+        for uid in departed {
+            gs.disconnected.remove(&uid);
+            remove_member_docs(gs, &uid);
+        }
+        if gs.members.is_empty() || (gs.watchers.is_empty() && gs.last_active <= stale_before) {
+            to_drop.push(sid.clone());
+        }
+    }
+    for sid in to_drop {
+        drop_session(s, &sid);
     }
 }
 
@@ -716,7 +836,7 @@ pub fn query_game_sessions(request: &[u8], tenant: &str) -> Vec<u8> {
         let mut found: Vec<&Session> = s
             .sessions
             .values()
-            .filter(|gs| gs.tenant == tenant && !gs.members.is_empty())
+            .filter(|gs| of_tenant(gs, tenant) && !gs.members.is_empty())
             .filter(|gs| if users.is_empty() { gs.public && gs.open } else { gs.members.iter().any(|m| users.contains(m)) })
             .filter(|gs| gs.max_players.saturating_sub(gs.members.len()) >= vacancies)
             .filter(|gs| fits(&mapvalue::map(&gs.attributes), want))
@@ -729,10 +849,10 @@ pub fn query_game_sessions(request: &[u8], tenant: &str) -> Vec<u8> {
 
 /// GameSessionService/SyncGameSession: the host updates its room {1 session, 2 keep alive only} -> {1 user sessions}.
 /// None: not the host of that room.
-pub fn sync_game_session(request: &[u8], uid: &str) -> Option<Vec<u8>> {
+pub fn sync_game_session(request: &[u8], tenant: &str, uid: &str) -> Option<Vec<u8>> {
     let room = pb::first(request, 1).unwrap_or_default();
     with(|s| {
-        let gs = s.sessions.get_mut(&ticket_id(&pb::string(room, 1)))?;
+        let gs = s.sessions.get_mut(&ticket_id(&pb::string(room, 1))).filter(|gs| of_tenant(gs, tenant))?;
         if gs.members.first().is_none_or(|h| h != uid) {
             return None;
         }
@@ -753,19 +873,19 @@ pub fn sync_game_session(request: &[u8], uid: &str) -> Option<Vec<u8>> {
 }
 
 /// GameSessionService/ListUserSessions {1 session} -> {1 user sessions}.
-pub fn list_user_sessions(request: &[u8]) -> Vec<u8> {
-    with(|s| match s.sessions.get(&ticket_id(&pb::string(request, 1))) {
+pub fn list_user_sessions(request: &[u8], tenant: &str) -> Vec<u8> {
+    with(|s| match named(s, &pb::string(request, 1), tenant) {
         Some(gs) => gs.members.iter().fold(Out::new(), |o, m| o.msg(1, &user_session_message(gs, m))).0,
         None => Vec::new(),
     })
 }
 
 /// GameSessionService/GetUserSession {1 "<session>/userSessions/us-<id>"} -> the user session.
-pub fn get_user_session(request: &[u8]) -> Option<Vec<u8>> {
+pub fn get_user_session(request: &[u8], tenant: &str) -> Option<Vec<u8>> {
     let name = pb::string(request, 1);
     let (session, us) = name.split_once("/userSessions/")?;
     with(|s| {
-        let gs = s.sessions.get(&ticket_id(session))?;
+        let gs = named(s, session, tenant)?;
         let uid = gs.members.iter().find(|m| user_session_id(m) == us)?;
         Some(user_session_message(gs, uid).0)
     })
@@ -790,15 +910,15 @@ pub fn mirror_room(gs: &mut Session) {
     }
 }
 
-pub fn get_game_session(request: &[u8], uid: &str) -> Vec<u8> {
-    with(|s| session_for(s, request, uid).and_then(|id| s.sessions.get(&id)).map(|gs| session_message(gs).0).unwrap_or_default())
+pub fn get_game_session(request: &[u8], tenant: &str, uid: &str) -> Vec<u8> {
+    with(|s| session_for(s, request, tenant, uid).and_then(|id| s.sessions.get(&id)).map(|gs| session_message(gs).0).unwrap_or_default())
 }
 
-pub fn batch_get_game_sessions(request: &[u8]) -> Vec<u8> {
+pub fn batch_get_game_sessions(request: &[u8], tenant: &str) -> Vec<u8> {
     with(|s| {
         pb::all(request, 2)
             .into_iter()
-            .filter_map(|n| s.sessions.get(&ticket_id(&String::from_utf8_lossy(n))))
+            .filter_map(|n| named(s, &String::from_utf8_lossy(n), tenant))
             .fold(Out::new(), |o, gs| o.msg(1, &session_message(gs)))
             .0
     })
@@ -818,14 +938,7 @@ pub fn create_session_ticket(request: &[u8], tenant: &str, uid: &str) -> Vec<u8>
     let room = pb::first(ticket, 6).unwrap_or_default();
     let jamboree = tenant == crate::JAMBOREE;
     with(|s| {
-        if jamboree {
-            // A host that makes a room again has left the one before.
-            let old: Vec<String> =
-                s.sessions.values().filter(|gs| gs.jamboree() && gs.members.iter().any(|m| m == uid)).map(|gs| gs.id.clone()).collect();
-            for id in old {
-                leave(s, &id, uid);
-            }
-        }
+        leave_others(s, uid, "");
         s.next_session += 1;
         s.next_creation += 1;
         let id = session_id(tenant, s.next_session);
@@ -841,7 +954,7 @@ pub fn create_session_ticket(request: &[u8], tenant: &str, uid: &str) -> Vec<u8>
             gs.public = !["Friend", "private", "Private"].iter().any(|p| config.starts_with(p));
             gs.password = pb::string(room, 6);
         }
-        gs.docs = session_docs(&gs);
+        gs.docs = session_docs(&mut gs);
         tracing::info!("npln matchmaking: {uid} makes a lobby {} ({config}, up to {size})", gs.name);
         s.sessions.insert(id.clone(), gs);
         s.creation_tickets.insert(tid, (name.clone(), id));
@@ -849,17 +962,19 @@ pub fn create_session_ticket(request: &[u8], tenant: &str, uid: &str) -> Vec<u8>
     })
 }
 
-pub fn track_session_ticket(request: &[u8]) -> Vec<u8> {
+/// Track…: a ticket that is not of a session the caller is in answers as one that failed.
+pub fn track_session_ticket(request: &[u8], tenant: &str, uid: &str) -> Vec<u8> {
     let name = pb::string(request, 1);
     with(|s| {
-        let Some((name, sid)) = s.creation_tickets.get(&ticket_id(&name)).cloned() else {
+        let Some((made, sid)) = s.creation_tickets.get(&ticket_id(&name)).cloned() else {
             return Out::new().str(1, &name).varint(4, 5).0; // failed
         };
-        let Some(gs) = s.sessions.get(&sid) else { return Out::new().str(1, &name).varint(4, 5).0 };
-        member_entries(gs)
+        let member = s.sessions.get(&sid).filter(|gs| of_tenant(gs, tenant) && gs.members.iter().any(|m| m == uid));
+        let Some(gs) = member else { return Out::new().str(1, &name).varint(4, 5).0 };
+        member_entries(gs, uid)
             .iter()
             .fold(
-                Out::new().str(1, &name).str(2, &format!("tenants/{}/matchmakingConfigs/{}", gs.tenant, gs.config)).varint(4, 2),
+                Out::new().str(1, &made).str(2, &format!("tenants/{}/matchmakingConfigs/{}", gs.tenant, gs.config)).varint(4, 2),
                 |o, e| o.msg(5, e),
             )
             .msg(6, &session_message(gs))
@@ -880,10 +995,11 @@ fn alias_message(tenant: &str, alias: &str, session: &str) -> Vec<u8> {
 /// GameSessionService/CreateGameSessionShortAlias, a room's ID (View Room Info): request {1 "tenants/current",
 /// 2 {2 the session}}; reply {1 "tenants/<t>/GameSessionShortAliases/<alias>" (capital G: the game aborts on another
 /// form; an empty reply froze it), 2 the session, 3 expiry}. The game shows the alias as "123 456" and Search by Room
-/// ID takes 6 characters, so IDs are 6 digits. Shapes from Reservoir's notes (read, not copied).
-pub fn create_short_alias(request: &[u8], uid: &str) -> Option<Vec<u8>> {
+/// ID takes 6 characters, so IDs are 6 digits. Shapes from Reservoir's notes (read, not copied). Any member may ask:
+/// both of Jamboree's players do.
+pub fn create_short_alias(request: &[u8], tenant: &str, uid: &str) -> Option<Vec<u8>> {
     with(|s| {
-        let sid = session_for(s, request, uid)?;
+        let sid = session_for(s, request, tenant, uid).filter(|id| s.sessions[id].members.iter().any(|m| m == uid))?;
         s.aliases.retain(|_, id| s.sessions.contains_key(id));
         let alias = match s.aliases.iter().find(|(_, id)| **id == sid) {
             Some((a, _)) => a.clone(),
@@ -911,13 +1027,13 @@ pub fn create_short_alias(request: &[u8], uid: &str) -> Option<Vec<u8>> {
 }
 
 /// GameSessionService/GetGameSessionShortAlias (Search by Room ID): {1 "tenants/current/GameSessionShortAliases/<ID>"}
-/// -> the alias, or None (NOT_FOUND). Splatoon 3 and the other games find only their own rooms.
-pub fn get_short_alias(request: &[u8], splatoon: bool) -> Option<Vec<u8>> {
+/// -> the alias, or None (NOT_FOUND). Each game finds only its own rooms.
+pub fn get_short_alias(request: &[u8], tenant: &str) -> Option<Vec<u8>> {
     let typed: String = pb::string(request, 1).rsplit('/').next().unwrap_or_default().chars().filter(|c| !c.is_whitespace()).collect::<String>().to_uppercase();
     with(|s| {
         // Jamboree also asks with the room's own id, for one it found by a search
         let own = ticket_id(&pb::string(request, 1));
-        let gs = s.aliases.get(&typed).and_then(|id| s.sessions.get(id)).or_else(|| s.sessions.get(&own).filter(|gs| gs.jamboree())).filter(|gs| gs.room.is_some() == splatoon)?;
+        let gs = s.aliases.get(&typed).and_then(|id| s.sessions.get(id)).or_else(|| s.sessions.get(&own).filter(|gs| gs.jamboree())).filter(|gs| of_tenant(gs, tenant))?;
         tracing::info!("npln matchmaking: room ID {typed} is {}", gs.name);
         Some(alias_message(&gs.tenant, &typed, &gs.name))
     })
@@ -962,17 +1078,81 @@ mod tests {
         let ticket = Out::new().str(2, "tenants/t/matchmakingConfigs/Private24");
         let made = create_session_ticket(&Out::new().str(1, "tenants/current").msg(2, &ticket).0, "t-room", "u-host");
         assert!(pb::string(&made, 1).starts_with("tenants/t-room/gameSessionCreationTickets/"));
-        let tracked = track_session_ticket(&Out::new().str(1, &pb::string(&made, 1)).0);
+        let track = |tenant: &str, uid: &str| track_session_ticket(&Out::new().str(1, &pb::string(&made, 1)).0, tenant, uid);
+        for (tenant, uid) in [("t-room", "u-stranger"), ("t-other", "u-host")] {
+            assert_eq!(pb::uint(&track(tenant, uid), 4), Some(5), "says nothing of the room");
+        }
+        let id = pb::string(&made, 1).rsplit('/').next().unwrap().to_owned();
+        let guess = format!("tenants/t-other/gameSessionCreationTickets/{id}");
+        assert_eq!(pb::string(&track_session_ticket(&Out::new().str(1, &guess).0, "t-other", "u-host"), 1), guess, "nor whose it is");
+        let tracked = track("t-room", "u-host");
         let session = pb::string(pb::first(&tracked, 6).unwrap(), 1);
-        let alias = create_short_alias(&Out::new().str(1, "tenants/current").msg(2, &Out::new().str(2, &session)).0, "u-host").unwrap();
+        let ask = Out::new().str(1, "tenants/current").msg(2, &Out::new().str(2, &session)).0;
+        assert!(create_short_alias(&ask, "t-room", "u-stranger").is_none() && create_short_alias(&ask, "t-other", "u-host").is_none());
+        let alias = create_short_alias(&ask, "t-room", "u-host").unwrap();
         let name = pb::string(&alias, 1);
         assert!(name.starts_with("tenants/t-room/GameSessionShortAliases/"));
         let id = name.rsplit('/').next().unwrap();
         assert_eq!(id.len(), 6);
         let typed = format!("tenants/current/GameSessionShortAliases/{} {}", &id[..3], &id[3..]);
-        let found = get_short_alias(&Out::new().str(1, &typed).0, false).unwrap();
+        let found = get_short_alias(&Out::new().str(1, &typed).0, "t-room").unwrap();
+        assert!(get_short_alias(&Out::new().str(1, &typed).0, "t-other").is_none());
         assert_eq!(pb::string(&found, 2), session);
-        assert!(get_short_alias(&Out::new().str(1, "tenants/current/GameSessionShortAliases/xxxxxx").0, false).is_none());
+        assert!(get_short_alias(&Out::new().str(1, "tenants/current/GameSessionShortAliases/xxxxxx").0, "t-room").is_none());
+    }
+
+    #[test]
+    fn a_closed_locked_or_foreign_session_takes_no_one() {
+        let make = |id: &str, tenant: &str, uid: &str| {
+            let mut gs = Session::new(tenant, id, "Private24", 24);
+            gs.members = vec![uid.into()];
+            with(|s| s.sessions.insert(id.to_owned(), gs));
+        };
+        make("lock-1", "t-lock", "u-in");
+        make("lock-2", crate::JAMBOREE, "u-room");
+        let change = |f: fn(&mut Session)| with(|s| f(s.sessions.get_mut("lock-1").unwrap()));
+        let ask = |id: &str, password: &str| Out::new().str(1, &format!("tenants/current/gameSessions/{id}")).str(2, password).0;
+        let join = |id: &str, password: &str, uid: &str| join_game_session(&ask(id, password), "t-lock", uid);
+        change(|gs| gs.open = false);
+        assert_eq!(join("lock-1", "", "u-new").unwrap_err().0, crate::FAILED_PRECONDITION);
+        assert!(!join("lock-1", "", "u-in").unwrap().is_empty(), "a member comes back");
+        change(|gs| (gs.open, gs.password) = (true, "pw".into()));
+        assert_eq!(join("lock-1", "no", "u-new").unwrap_err().0, crate::PERMISSION_DENIED);
+        assert!(!join("lock-1", "pw", "u-new").unwrap().is_empty());
+        assert!(join("lock-2", "", "u-else").unwrap().is_empty(), "another game's room");
+        assert!(get_game_session(&ask("lock-2", ""), "t-lock", "u-else").is_empty());
+        assert!(batch_get_game_sessions(&Out::new().str(2, "tenants/current/gameSessions/lock-2").0, "t-lock").is_empty());
+        assert!(list_user_sessions(&ask("lock-2", ""), "t-lock").is_empty());
+        assert!(sync_game_session(&Out::new().bytes(1, &ask("lock-2", "")).0, "t-lock", "u-room").is_none());
+        with(|s| assert_eq!(s.sessions["lock-2"].members, ["u-room"]));
+    }
+
+    #[test]
+    fn a_gamesync_token_is_for_the_session_its_credential_names() {
+        for (id, members) in [("cred-1", vec!["u-cred", "u-other"]), ("cred-2", vec!["u-cred"])] {
+            let mut gs = Session::new("t-cred", id, "Private24", 24);
+            gs.members = members.into_iter().map(str::to_owned).collect();
+            with(|s| s.sessions.insert(id.to_owned(), gs));
+        }
+        let issue = |name: &str, credential: &str, bearer: &str| {
+            let reply = crate::gamesync::issue_token(&Out::new().str(1, name).str(2, credential).0, bearer)?;
+            Some(pb::string(pb::first(&reply, 1).unwrap(), 2))
+        };
+        let session = |token: &str| crate::gamesync::session_of(token).map(|(sid, _)| sid);
+        // Jamboree names only the user session
+        let first = issue("userSessions/us-cred", &super::super::auth::gamesync_credential("cred-1", "u-cred"), "").unwrap();
+        assert_eq!(session(&first).as_deref(), Some("cred-1"), "not the latest");
+        assert_eq!(issue("x", &first, "").and_then(|t| session(&t)).as_deref(), Some("cred-1"), "renewed");
+        assert!(issue("x", &super::super::auth::gamesync_credential("cred-2", "u-other"), "").is_none(), "not a member there");
+        // signed in, in the session named, of the same game
+        let bearer = |tenant: &str| super::super::auth::access_token(tenant, "u-cred");
+        let name = "tenants/current/gameSessions/cred-2/userSessions/us-cred";
+        assert_eq!(issue(name, "", &bearer("t-cred")).and_then(|t| session(&t)).as_deref(), Some("cred-2"));
+        assert!(issue(name, "", &bearer("t-else")).is_none() && issue("userSessions/us-cred", "", &bearer("t-cred")).is_none());
+        // a Splatoon 3 room's token buys none here, and is always routed to Splatoon 3
+        assert_eq!(crate::gamesync::of_room(&first), Some(false));
+        with(|s| s.gamesync_tokens.get_mut(&first).unwrap().until = now());
+        assert_eq!(session(&first), None, "expired");
     }
 
     #[test]
@@ -987,13 +1167,35 @@ mod tests {
     }
 
     #[test]
+    fn a_station_number_is_given_out_once() {
+        let mut gs = Session::new("t-station", "gs-station", "Normal8", 8);
+        gs.members = vec!["u-host".into()];
+        gs.docs = session_docs(&mut gs);
+        let station = |gs: &Session, uid: &str| gs.docs[&format!("__us/{}", user_session_id(uid))]["ussid"].int();
+        assert!(add_member(&mut gs, "u-a", &[]));
+        let first = station(&gs, "u-a");
+        gs.docs.remove(&format!("__us/{}", user_session_id("u-a")));
+        assert!(add_member(&mut gs, "u-b", &[]));
+        assert_eq!((first, station(&gs, "u-b")), (Some(2), Some(3)));
+        // nor one of the players the session began with: a sole host's, or the last of a match
+        for starters in [vec!["u-1"], vec!["u-1", "u-2"]] {
+            let mut gs = Session::new("t-station", "gs-station", "Normal8", 8);
+            gs.members = starters.iter().map(|u| (*u).to_owned()).collect();
+            gs.docs = session_docs(&mut gs);
+            gs.docs.remove(&format!("__us/{}", user_session_id(starters[starters.len() - 1])));
+            assert!(add_member(&mut gs, "u-new", &[]));
+            assert_eq!(station(&gs, "u-new"), Some(starters.len() as i64 + 1), "{starters:?}");
+        }
+    }
+
+    #[test]
     fn a_jamboree_room_is_searched_joined_and_left() {
         let make = |uid: &str, key: i64, password: &str| {
             let attrs = Map::from([("mode".to_owned(), Value::Int(key))]);
             let room = Out::new().varint(2, 2).str(6, password).msg(11, &mapvalue::encode_map(&attrs));
             let ticket = Out::new().str(2, "tenants/current/matchmakingConfigs/Party").msg(6, &room);
             let made = create_session_ticket(&Out::new().msg(2, &ticket).0, crate::JAMBOREE, uid);
-            let tracked = track_session_ticket(&Out::new().str(1, &pb::string(&made, 1)).0);
+            let tracked = track_session_ticket(&Out::new().str(1, &pb::string(&made, 1)).0, crate::JAMBOREE, uid);
             pb::string(pb::first(&tracked, 6).unwrap(), 1)
         };
         let search = |want: &Value| {
@@ -1017,22 +1219,22 @@ mod tests {
         assert_eq!(pb::all(&found, 1).len(), 1, "the game's own search, without a word");
 
         let named = Out::new().msg(2, &Out::new().str(2, &room));
-        let code = pb::string(&create_short_alias(&named.0, "u-jhost").unwrap(), 1).rsplit('/').next().unwrap().to_owned();
+        let code = pb::string(&create_short_alias(&named.0, crate::JAMBOREE, "u-jhost").unwrap(), 1).rsplit('/').next().unwrap().to_owned();
         assert!(code.len() == 6 && code.bytes().all(|b| b.is_ascii_uppercase()));
         assert_eq!(ticket_id(&room).len(), 36, "not taken for a room code");
         for name in [&code, &ticket_id(&room)] {
-            let found = get_short_alias(&Out::new().str(1, &format!("tenants/current/GameSessionShortAliases/{name}")).0, false);
+            let found = get_short_alias(&Out::new().str(1, &format!("tenants/current/GameSessionShortAliases/{name}")).0, crate::JAMBOREE);
             assert_eq!(pb::string(&found.unwrap(), 2), room);
         }
-        let session = get_game_session(&Out::new().str(1, &room).0, "u-jhost");
+        let session = get_game_session(&Out::new().str(1, &room).0, crate::JAMBOREE, "u-jhost");
         let attrs = mapvalue::map(pb::first(&session, 11).unwrap());
         assert_eq!((attrs["_BaseConfigName"].text(), attrs["_AliasSuffix"].text(), attrs.contains_key("rule")), ("Party".into(), code, false));
 
         assert_eq!(join(&room, "no", "u-jguest").unwrap_err().0, crate::PERMISSION_DENIED);
         assert_eq!(pb::all(&join(&room, "pw", "u-jguest").unwrap(), 1).len(), 1, "the joiner's own entry");
         assert_eq!(join(&room, "pw", "u-jthird").unwrap_err().0, crate::RESOURCE_EXHAUSTED);
-        assert_eq!(pb::all(&list_user_sessions(&Out::new().str(1, &room).0), 1).len(), 2);
-        assert!(sync_game_session(&Out::new().msg(1, &Out::new().str(1, &room)).0, "u-jguest").is_none(), "the host only");
+        assert_eq!(pb::all(&list_user_sessions(&Out::new().str(1, &room).0, crate::JAMBOREE), 1).len(), 2);
+        assert!(sync_game_session(&Out::new().msg(1, &Out::new().str(1, &room)).0, crate::JAMBOREE, "u-jguest").is_none(), "the host only");
 
         let id = ticket_id(&room);
         with(|s| leave(s, &id, "u-jguest"));
@@ -1143,20 +1345,127 @@ mod tests {
             }
         });
         match_pass();
-        let (ma, _, done) = ticket_now(&na).unwrap();
+        let (ma, _, done) = ticket_now(&na, "u-a").unwrap();
+        assert!(ticket_now(&na, "u-b").is_none(), "another player's ticket");
         assert!(done);
         assert_eq!(pb::uint(&ma, 5), Some(SUCCEEDED));
         assert_eq!(pb::all(&ma, 6).len(), 2, "both members");
+        // each player gets a Gamesync token with their own entry's credential, and with nothing else
+        let token = |entry: &[u8], bearer: &str| {
+            let request = Out::new().str(1, &pb::string(entry, 2)).str(2, &pb::string(entry, 3));
+            let reply = crate::gamesync::issue_token(&request.0, bearer)?;
+            crate::gamesync::session_of(&pb::string(pb::first(&reply, 1).unwrap(), 2)).map(|(_, uid)| uid)
+        };
+        let of = |uid: &str| pb::all(&ma, 6).into_iter().find(|e| pb::string(e, 2).ends_with(&user_session_id(uid))).unwrap();
+        assert_eq!(token(of("u-a"), "").as_deref(), Some("u-a"));
+        assert_eq!(token(of("u-b"), ""), None, "u-a cannot be u-b");
         let session = pb::first(&ma, 7).unwrap();
         assert!(pb::string(session, 1).starts_with("tenants/t-test/gameSessions/gs-"));
         assert_eq!(pb::string(session, 8), "gamesync.npln.nintendo.net");
         // capacity, players, joinable: what a friend's card shows and checks
         assert_eq!((pb::uint(session, 2), pb::uint(session, 3), pb::uint(session, 4)), (Some(24), Some(2), Some(1)));
         assert_eq!(pb::all(session, 12).len(), 2);
-        let (mb, _, _) = ticket_now(&nb).unwrap();
+        let (mb, _, _) = ticket_now(&nb, "u-b").unwrap();
         assert_eq!(pb::first(&mb, 7), Some(session));
-        assert_eq!(pb::all(&join_game_session(session, "u-b"), 1).len(), 2);
+        assert_eq!(pb::all(&join_game_session(session, "t-test", "u-b").unwrap(), 1).len(), 2);
         assert_eq!(config_size("Normal24"), 24);
         assert_eq!((jamboree_size("BqP4MatchmakingConfigs"), jamboree_size("BqP20X"), jamboree_size("Party")), (4, 20, 4));
+    }
+
+    #[test]
+    fn creating_a_generic_session_replaces_the_users_previous_one() {
+        let req = Out::new().msg(2, &Out::new().str(2, "tenants/t-gen/matchmakingConfigs/Normal8")).0;
+        let first = pb::string(&create_session_ticket(&req, "t-gen", "u-flood"), 1);
+        let second = pb::string(&create_session_ticket(&req, "t-gen", "u-flood"), 1);
+        assert_ne!(first, second);
+        let count = with(|s| {
+            s.sessions
+                .values()
+                .filter(|gs| gs.room.is_none() && gs.members.iter().any(|m| m == "u-flood"))
+                .count()
+        });
+        assert_eq!(count, 1, "one user may only hold one active non-Splatoon-3 session across all tenants");
+
+        // Creating a session under a different tenant also replaces the user's previous session,
+        // and does not close the old non-Jamboree lobby while another player remains in it.
+        let (old_sid, other_uid) = with(|s| {
+            let gs = s.sessions.values_mut().find(|gs| gs.members.iter().any(|m| m == "u-flood")).unwrap();
+            gs.open = true;
+            gs.members.push("u-friend".into());
+            (gs.id.clone(), "u-friend".to_string())
+        });
+        let req2 = Out::new()
+            .str(1, "tenants/t-gen-2")
+            .msg(2, &Out::new().str(2, "tenants/t-gen-2/matchmakingConfigs/Normal8"))
+            .0;
+        let third = pb::string(&create_session_ticket(&req2, "t-gen-2", "u-flood"), 1);
+        assert_ne!(second, third);
+        with(|s| {
+            let count = s.sessions.values().filter(|gs| gs.room.is_none() && gs.members.iter().any(|m| m == "u-flood")).count();
+            assert_eq!(count, 1, "one user may only hold one active non-Splatoon-3 session across all tenants");
+            let old = s.sessions.get(&old_sid).expect("old lobby stays alive for remaining friend");
+            assert!(old.open, "non-Jamboree lobby stays open when the first member leaves");
+            assert_eq!(old.members, vec![other_uid]);
+        });
+    }
+
+    #[test]
+    fn a_player_searches_and_plays_in_one_place_across_tenants() {
+        let uid = "u-tenants";
+        let sessions = |uid: &str| with(|s| s.sessions.values().filter(|gs| gs.members.iter().any(|m| m == uid)).map(|gs| gs.name.clone()).collect::<Vec<_>>());
+        let search = |n: usize| pb::string(&create_ticket(&ticket("Normal24", &format!("k{n}")), &format!("t-many-{n}"), uid), 1);
+        let alone = || {
+            with(|s| s.tickets.values_mut().filter(|t| t.uid == uid).for_each(|t| t.created -= SOLO_AFTER));
+            match_pass();
+        };
+        let searches: Vec<String> = (0..50).map(search).collect();
+        let searching = with(|s| s.tickets.values().filter(|t| t.uid == uid && t.status == SEARCHING).map(|t| t.name.clone()).collect::<Vec<_>>());
+        assert_eq!(searching, searches[49..], "only the last search goes on");
+        alone();
+        assert_eq!(sessions(uid).len(), 1);
+        assert!(sessions(uid)[0].starts_with("tenants/t-many-49/"));
+
+        // The next match ends the session before.
+        search(50);
+        alone();
+        assert_eq!(sessions(uid).len(), 1);
+        assert!(sessions(uid)[0].starts_with("tenants/t-many-50/"));
+
+        // Nor can a second player keep the first one's old sessions alive by joining each of them.
+        for n in 0..3 {
+            search(60 + n);
+            alone();
+            let made = Out::new().str(1, &sessions(uid)[0]).0;
+            assert_eq!(pb::all(&join_game_session(&made, &format!("t-many-{}", 60 + n), "u-tenants2").unwrap(), 1).len(), 2);
+            assert_eq!(pb::all(&join_game_session(&made, &format!("t-many-{}", 60 + n), "u-tenants2").unwrap(), 1).len(), 2, "joining again changes nothing");
+            assert_eq!(sessions("u-tenants2"), sessions(uid));
+        }
+    }
+
+    #[test]
+    fn reap_generic_sessions_removes_member_docs_and_notifies_watchers() {
+        let mut s = State::default();
+        let mut gs = Session::new("t-reap", "gs-reap", "Normal8", 8);
+        gs.members = vec!["u-host".into(), "u-gone".into()];
+        let gone_us = user_session_id("u-gone");
+        gs.docs.insert(format!("__us/{gone_us}"), Map::new());
+        gs.docs.insert(format!("__pgn/All/__pus/{gone_us}"), Map::new());
+        gs.disconnected.insert("u-gone".into(), 100);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        gs.watchers.push(Watcher {
+            id: 1,
+            uid: "u-host".into(),
+            tx,
+            targets: HashMap::from([("t".into(), (vec![], Some("__us".into())))]),
+            pending: HashMap::new(),
+        });
+        s.sessions.insert("gs-reap".into(), gs);
+
+        reap_generic_sessions(&mut s, 100 + GENERIC_RECONNECT_GRACE);
+        let gs = s.sessions.get("gs-reap").expect("host keeps session alive");
+        assert_eq!(gs.members, vec!["u-host"]);
+        assert!(!gs.docs.contains_key(&format!("__us/{gone_us}")));
+        assert!(!gs.docs.contains_key(&format!("__pgn/All/__pus/{gone_us}")));
+        assert!(rx.try_recv().is_ok(), "remaining watcher should be notified");
     }
 }

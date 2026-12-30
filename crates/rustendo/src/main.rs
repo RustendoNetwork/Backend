@@ -16,7 +16,7 @@ mod sni_router;
 mod znc;
 
 // Shared with the game server crates; `crate::util` and friends resolve here.
-use rustendo_common::{datastore, http, keys, store, util};
+use rustendo_common::{datastore, http, keys, net, store, util};
 use rustendo_datastore as datastore_api; // crates/datastore
 
 const USAGE: &str = "usage: rustendo <sni-router|nncs|dauth|account|scsi|all|nex-auth|nex-secure|datastore-api|npln|acnh-import-designs <folder>|acnh-import-dream <folder>|acnh-extract <romfs> [out]>";

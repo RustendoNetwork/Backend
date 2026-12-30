@@ -32,10 +32,10 @@
 //! ```
 //! A first run with the token in field 1 aborted: the game parsed it as `user` and found no token.
 //! Strings are checked as UTF-8 (proto3 `string`). The token is a bearer the game echoes back to this same server, so
-//! any opaque value is accepted; fields 2 and 3 get values of different lengths, as the capture log shows a credential
-//! only by its length, so the next calls' bearer tells them apart (field 2: 37 bytes, field 3: 44).
+//! any opaque value is accepted: a prefix, so that it does not read as a JWT, and claims signed by this server.
 
 use crate::protobuf_fields;
+use crate::splatoon3::token;
 
 
 pub fn issue_prearranged_user_token(request: &[u8]) -> Option<Vec<u8>> {
@@ -65,10 +65,11 @@ fn issue(request: &[u8], verify: Verify, open: bool) -> Option<Vec<u8>> {
         return None;
     };
     tracing::info!("npln auth: signed in as {user_id}");
+    let token = token_message(&tenant, &user_id)?;
     crate::friends::signed_in(&user_id, &tenant);
     let mut response = Vec::new();
     put_bytes(&mut response, 1, &user_message(&tenant, &user_id));
-    put_bytes(&mut response, 2, &token_message(&tenant, &user_id));
+    put_bytes(&mut response, 2, &token);
     Some(response)
 }
 
@@ -85,15 +86,16 @@ pub fn create_user(request: &[u8], tenant: &str) -> Option<Vec<u8>> {
 
 pub fn issue_token(request: &[u8], tenant: &str) -> Option<Vec<u8>> {
     let uid = account_in(request, 2)?;
+    let token = token_message(tenant, &uid)?;
     tracing::info!("npln auth: signed in as {uid}");
     crate::friends::signed_in(&uid, tenant);
-    Some(crate::pb::Out::new().bytes(1, &token_message(tenant, &uid)).0)
+    Some(crate::pb::Out::new().bytes(1, &token).0)
 }
 
-pub fn refresh_token(request: &[u8], tenant: &str) -> Option<Vec<u8>> {
-    let refresh = crate::pb::string(request, 2);
-    let uid = refresh.strip_prefix(TOKEN_PREFIX)?.strip_suffix(REFRESH_SUFFIX)?;
-    Some(crate::pb::Out::new().bytes(1, &token_message(tenant, uid)).0)
+/// New tokens for the game the refresh token is for, whichever one the call names.
+pub fn refresh_token(request: &[u8]) -> Option<Vec<u8>> {
+    let (tenant, uid) = proven(&crate::pb::string(request, 2), REFRESH)?;
+    Some(crate::pb::Out::new().bytes(1, &token_message(&tenant, &uid)?).0)
 }
 
 /// UserService/QueryUserExternalIds: which NPLN users some accounts are {1 tenant, 2 {1 external ids {1 type, 2 id}}},
@@ -128,24 +130,58 @@ fn account_in(request: &[u8], credential: u64) -> Option<String> {
 }
 
 const TOKEN_PREFIX: &str = "rustendo-npln-";
-const REFRESH_SUFFIX: &str = "-field2";
-const ACCESS_SUFFIX: &str = "-field3-longer";
+/// Kinds of token (`iss`), so that one cannot stand in for another; none is one of Splatoon 3's.
+const REFRESH: &str = "rustendo-npln-user-refresh";
+const ACCESS: &str = "rustendo-npln-user-access";
+const GAMESYNC: &str = "rustendo-npln-gamesync-credential";
 
-/// The user an access token was issued to, for a game that sends no `uid` header.
-pub fn bearer_user(token: &str) -> Option<&str> {
-    token.strip_prefix(TOKEN_PREFIX)?.strip_suffix(ACCESS_SUFFIX)
+fn make_token(uid: &str, kind: &str, aud: &str, ttl: u64) -> String {
+    format!("{TOKEN_PREFIX}{}", token::plain(kind, uid, aud, ttl))
 }
 
-fn token_message(tenant: &str, user_id: &str) -> Vec<u8> {
+#[cfg(test)]
+pub fn access_token(tenant: &str, uid: &str) -> String {
+    make_token(uid, ACCESS, tenant, token::TTL)
+}
+
+/// (what it is for, whose it is) of a token of this kind this server issued, while it lasts.
+fn proven(token: &str, kind: &str) -> Option<(String, String)> {
+    let claims = token::verify(token.strip_prefix(TOKEN_PREFIX)?, kind)?;
+    Some((claims["aud"].as_str()?.to_owned(), claims["sub"].as_str()?.to_owned()))
+}
+
+/// The tenant and user a bearer token proves. A refresh token must be taken too: Jamboree sends that one on every call.
+pub fn bearer(token: &str) -> Option<(String, String)> {
+    [ACCESS, REFRESH].iter().find_map(|kind| proven(token, kind))
+}
+
+/// What a member's own entry of a game session holds, for Gamesync's IssueToken: good for that session only.
+pub fn gamesync_credential(session: &str, uid: &str) -> String {
+    make_token(uid, GAMESYNC, session, token::TTL)
+}
+
+/// (session id, uid)
+pub fn gamesync_credential_member(credential: &str) -> Option<(String, String)> {
+    proven(credential, GAMESYNC)
+}
+
+/// None for a tenant no token may be for: one that is no plain name, or a word of document names (documents are stored
+/// under it), or Splatoon 3's, which signs in on its own.
+fn token_message(tenant: &str, user_id: &str) -> Option<Vec<u8>> {
+    let plain = !tenant.is_empty() && tenant.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if !plain || matches!(tenant, "users" | "current") || tenant == crate::splatoon3::TENANT {
+        tracing::warn!("npln auth: no sign-in for tenant {tenant:?}");
+        return None;
+    }
     let mut token = Vec::new();
     put_string(&mut token, 1, &format!("tenants/{tenant}/users/{user_id}"));
-    put_string(&mut token, 2, &format!("{TOKEN_PREFIX}{user_id}{REFRESH_SUFFIX}"));
-    put_string(&mut token, 3, &format!("{TOKEN_PREFIX}{user_id}{ACCESS_SUFFIX}"));
+    put_string(&mut token, 2, &make_token(user_id, REFRESH, tenant, token::REFRESH_TTL));
+    put_string(&mut token, 3, &make_token(user_id, ACCESS, tenant, token::TTL));
     let mut expires_in = Vec::new();
     put_varint(&mut expires_in, 1 << 3); // seconds, varint
     put_varint(&mut expires_in, TOKEN_SECONDS);
     put_bytes(&mut token, 4, &expires_in);
-    token
+    Some(token)
 }
 
 fn user_message(tenant: &str, user_id: &str) -> Vec<u8> {
@@ -333,13 +369,24 @@ mod tests {
 
     #[test]
     fn a_token_names_its_user_and_renews() {
-        let token = token_message("t-x", "u-88a55a02da3ab07b");
-        assert_eq!(bearer_user(&crate::pb::string(&token, 3)), Some("u-88a55a02da3ab07b"));
-        assert_eq!(bearer_user("gs-0011"), None);
+        let token = token_message("t-x", "u-88a55a02da3ab07b").unwrap();
+        let me = Some(("t-x".to_owned(), "u-88a55a02da3ab07b".to_owned()));
+        assert_eq!(bearer(&crate::pb::string(&token, 3)), me);
+        assert_eq!(bearer(&crate::pb::string(&token, 2)), me, "the one Jamboree sends");
+        assert_eq!(bearer("gs-0011"), None);
+        assert_eq!(bearer("rustendo-npln-u-88a55a02da3ab07b-field3-longer"), None, "a token must be signed");
+        assert_eq!(bearer(&make_token("u-88a55a02da3ab07b", ACCESS, "t-x", 0)), None, "expired");
+        assert_eq!(bearer(&gamesync_credential("gs-1", "u-88a55a02da3ab07b")), None, "a session's credential is no sign-in");
         let request = crate::pb::Out::new().str(1, "user").str(2, &crate::pb::string(&token, 2));
-        let renewed = refresh_token(&request.0, "t-x").unwrap();
-        assert_eq!(crate::field_bytes(&renewed, 1), Some(&token[..]));
-        assert!(refresh_token(b"", "t-x").is_none());
+        let renewed = refresh_token(&request.0).unwrap();
+        let renewed = crate::field_bytes(&renewed, 1).unwrap();
+        assert_eq!(bearer(&crate::pb::string(renewed, 3)), me, "for the same game");
+        let access = crate::pb::Out::new().str(1, "user").str(2, &crate::pb::string(&token, 3));
+        assert!(refresh_token(&access.0).is_none(), "an access token renews nothing");
+        assert!(refresh_token(b"").is_none());
+        for tenant in ["", "users/u-1/publicItems", "users", "current", crate::splatoon3::TENANT] {
+            assert!(token_message(tenant, "u-1").is_none(), "{tenant}");
+        }
         // CreateUser holds the credential in field 3, IssueToken in field 2
         let verify = |t: &str| (t == "good").then(|| "88A55A02DA3AB07B".to_owned());
         let credential = crate::pb::Out::new().str(1, "good");

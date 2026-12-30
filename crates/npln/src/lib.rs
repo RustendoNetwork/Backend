@@ -1,7 +1,7 @@
 //! NPLN, the online service of Switch 2 games (Mario Kart World first): gRPC over HTTP/2 and TLS at
 //! `<tenant>.lp1.t.npln.srv.nintendo.net:443` (MKW's tenant is `t-e96531c6-lp1`). Nothing of its services or messages is
 //! public, so this server starts as a capture: every call is logged (path, headers, each gRPC message with its
-//! protobuf fields at the top level) and its body saved under `NPLN_CAPTURE_DIR`, then answered UNIMPLEMENTED unless
+//! protobuf fields at the top level) and (a player's) its body saved under `NPLN_CAPTURE_DIR`, then answered UNIMPLEMENTED unless
 //! implemented (`auth`, `services`). The services get written from those captures, one at a time.
 //!
 //! Needs TLS: `sni-router` forwards the encrypted stream (`NPLN_CERT_FILE`/`NPLN_KEY_FILE`, a certificate for
@@ -178,7 +178,8 @@ async fn nat_check(udp: tokio::net::UdpSocket) {
     }
 }
 
-/// Who calls: the tenant, the NPLN user (`uid` header) and the bearer token (Gamesync's, on Gamesync calls).
+/// Who calls: the NPLN user its token proves (else empty), the tenant that token is for (before sign-in, the one the
+/// call names) and the bearer token (Gamesync's, on Gamesync calls).
 struct Caller {
     tenant: String,
     uid: String,
@@ -188,13 +189,27 @@ struct Caller {
 impl Caller {
     fn of(h: &HeaderMap) -> Self {
         let bearer = gamesync::bearer(header(h, "authorization").unwrap_or_default());
-        let uid = header(h, "uid").or_else(|| auth::bearer_user(bearer)).unwrap_or_default();
-        Caller {
-            tenant: header(h, "npln-tenant-id").unwrap_or("unknown").to_owned(),
-            uid: if uid.starts_with("u-") || uid.is_empty() { uid.to_owned() } else { format!("u-{uid}") },
-            bearer: bearer.to_owned(),
-        }
+        // The game's `uid` and `npln-tenant-id` headers prove nothing.
+        let (tenant, uid) = auth::bearer(bearer).unwrap_or_else(|| {
+            let named = header(h, "npln-tenant-id").unwrap_or("unknown");
+            (named.trim_start_matches("tenants/").to_owned(), String::new())
+        });
+        Caller { tenant, uid, bearer: bearer.to_owned() }
     }
+}
+
+/// Calls that need no signed-in user: signing in, what a game may ask before it, and Gamesync, which has tokens of its own.
+fn needs_no_user(path: &str) -> bool {
+    let call = path.strip_prefix("/nn.npln.").unwrap_or_default();
+    call.starts_with("auth.v1.Auth/")
+        || call.starts_with("gamesync.v1.Gamesync/")
+        || call == "maintenance.v1.MaintenanceScheduleService/SubscribeMaintenanceSchedules"
+        || call == "matchmaking.v1.GameSessionService/ListLatencyMeasurementServers"
+}
+
+fn no_user(path: &str) -> Response {
+    tracing::info!("npln {path} -> status {UNAUTHENTICATED}: no valid token");
+    grpc_status(UNAUTHENTICATED, "sign in first")
 }
 
 const KEEP_USER_SESSION: &str = "/nn.npln.gamesync.v1.Gamesync/KeepUserSession";
@@ -208,7 +223,8 @@ async fn capture(dir: Arc<PathBuf>, req: Request) -> Response {
         return splatoon3::serve(parts, body).await;
     }
     if parts.uri.path() == KEEP_ALIVE {
-        return keep_alive(parts.uri.path(), Caller::of(&parts.headers).uid, body, false);
+        let uid = Caller::of(&parts.headers).uid;
+        return if uid.is_empty() { no_user(KEEP_ALIVE) } else { keep_alive(KEEP_ALIVE, uid, body, false) };
     }
     if parts.uri.path() == KEEP_USER_SESSION {
         return keep_user_session(Caller::of(&parts.headers), body);
@@ -229,24 +245,32 @@ async fn capture(dir: Arc<PathBuf>, req: Request) -> Response {
         body.len()
     );
     let messages = grpc_messages(&body);
+    // Sign-ins hold credentials: neither logged nor kept.
+    let sign_in = path.contains(".auth.v1.Auth/") || path.ends_with(".Gamesync/IssueToken") || path.ends_with(".Gamesync/RefreshToken");
     for (i, m) in messages.iter().enumerate() {
-        tracing::info!("npln   message {i}: {} B, fields {}", m.len(), protobuf_fields(m));
+        let fields = if sign_in { "not shown".into() } else { protobuf_fields(m) };
+        tracing::info!("npln   message {i}: {} B, fields {fields}", m.len());
     }
-    if let Err(e) = save(&dir, &path, &body) {
-        tracing::warn!("npln: capture of {path} not saved: {e:#}");
+    let caller = Caller::of(&parts.headers);
+    if caller.uid.is_empty() && !needs_no_user(&path) {
+        return no_user(&path);
+    }
+    // Only a player's calls are kept: anyone could fill the disk with others.
+    if !sign_in && (!caller.uid.is_empty() || gamesync::session_of(&caller.bearer).is_some()) {
+        if let Err(e) = save(&dir, &path, &body) {
+            tracing::warn!("npln: capture of {path} not saved: {e:#}");
+        }
     }
     // A service that is implemented answers; the rest are still captured and answered UNIMPLEMENTED.
-    let caller = Caller::of(&parts.headers);
     if path == TRACK_TICKET {
-        return track_ticket(messages.first().copied().unwrap_or_default());
+        return track_ticket(messages.first().copied().unwrap_or_default(), caller.uid);
     }
     if path == FRIEND_USERS || path == PRESENCES {
         let uid = caller.uid.clone();
         let presences = path == PRESENCES;
         return follow(move || if presences { friends::presences(&uid) } else { friends::friend_users(&uid) });
     }
-    let restriction = upload_restriction(&path, messages.first().copied().unwrap_or_default());
-    if let Some(restriction) = restriction.filter(|_| caller.tenant != JAMBOREE) {
+    if let Some(restriction) = upload_restriction(&path, messages.first().copied().unwrap_or_default(), &caller.tenant) {
         if let Err((code, message)) = may_upload(&caller.uid, restriction).await {
             tracing::info!("npln   -> status {code}: {message} ({} has {restriction})", caller.uid);
             return grpc_status(code, message);
@@ -280,10 +304,12 @@ async fn capture(dir: Arc<PathBuf>, req: Request) -> Response {
 }
 
 /// The admin upload ban (the account service's `RESTRICTIONS`) that stops this call, if any: new scores and new
-/// ghosts. Ghosts are `users/<u>/publicItems/…` documents; the player's other documents stay writable.
-fn upload_restriction(path: &str, request: &[u8]) -> Option<&'static str> {
+/// ghosts. Ghosts are `users/<u>/publicItems/…` documents; the player's other documents stay writable. The games share
+/// the leaderboards, so there the category decides and not the tenant: anyone can sign in to Jamboree.
+fn upload_restriction(path: &str, request: &[u8], tenant: &str) -> Option<&'static str> {
     match path.strip_prefix("/nn.npln.")? {
-        "leaderboard.v1.LeaderboardService/RegisterScore" => Some("mkw.leaderboard"),
+        "leaderboard.v1.LeaderboardService/RegisterScore" => (!leaderboard::is_minigame(request)).then_some("mkw.leaderboard"),
+        _ if tenant == JAMBOREE => None,
         "ugcstore.v1.Ugcstore/IssueUploadUri" => Some("mkw.ghost"),
         "ugcstore.v1.Ugcstore/CommitDocuments" if request.windows(13).any(|w| w == b"/publicItems/") => Some("mkw.ghost"),
         _ => None,
@@ -346,6 +372,7 @@ const NOT_LINKED: Reply = Reply::Error(PERMISSION_DENIED, "not a Rustendo accoun
 
 /// Super Mario Party Jamboree's tenant (title 0100965017338000).
 pub(crate) const JAMBOREE: &str = "t-adf89f68-lp1";
+pub(crate) const MARIO_KART_WORLD: &str = "t-e96531c6-lp1";
 
 /// The reply for an implemented NPLN method, or None to answer UNIMPLEMENTED. `messages` are the request's gRPC
 /// messages (one, for a unary or server-streaming call). Schemas: at the top of each service's file.
@@ -359,7 +386,7 @@ fn dispatch(path: &str, messages: &[&[u8]], caller: &Caller) -> Option<Reply> {
         "auth.v1.Auth/IssueToken" | "auth.v1.Auth/IssueAnonymousUserToken" => {
             Some(auth::issue_token(request, tenant).map_or(NOT_LINKED, Reply::Unary))
         }
-        "auth.v1.Auth/RefreshToken" => Some(auth::refresh_token(request, tenant).map_or(NOT_LINKED, Reply::Unary)),
+        "auth.v1.Auth/RefreshToken" => Some(auth::refresh_token(request).map_or(NOT_LINKED, Reply::Unary)),
         "auth.v1.UserService/QueryUserExternalIds" => unary(Some(auth::query_user_external_ids(request, tenant))),
         "auth.v1.Auth/ValidateToken" => unary(Some(Vec::new())),
         "matchmaking.v1.GameSessionService/ListLatencyMeasurementServers" => {
@@ -384,7 +411,7 @@ fn dispatch(path: &str, messages: &[&[u8]], caller: &Caller) -> Option<Reply> {
         // Stored documents (ugc) answer as documents; with none stored, one empty message and the end, as Reservoir
         // answers it; NPLN_DOCS_MISSING=1 answers each document missing.
         "ugcstore.v1.Ugcstore/BulkGetDocuments" => Some(Reply::Messages(
-            if let Some(found) = ugc::bulk_get_documents(request, tenant) {
+            if let Some(found) = ugc::bulk_get_documents(request, tenant, uid) {
                 found
             } else if tenant == JAMBOREE || std::env::var("NPLN_DOCS_MISSING").is_ok_and(|v| v == "1") {
                 services::bulk_get_documents(request)
@@ -393,10 +420,12 @@ fn dispatch(path: &str, messages: &[&[u8]], caller: &Caller) -> Option<Reply> {
             },
         )),
         "ugcstore.v1.Ugcstore/GetDocument" => {
-            Some(ugc::get_document(request, tenant).map_or(Reply::Error(NOT_FOUND, "document not found"), Reply::Unary))
+            Some(ugc::get_document(request, tenant, uid).map_or(Reply::Error(NOT_FOUND, "document not found"), Reply::Unary))
         }
-        "ugcstore.v1.Ugcstore/CommitDocuments" => unary(Some(ugc::commit_documents(request, tenant, uid))),
-        "ugcstore.v1.Ugcstore/IssueUploadUri" => unary(Some(ugc::issue_upload_uri(uid))),
+        "ugcstore.v1.Ugcstore/CommitDocuments" => Some(
+            ugc::commit_documents(request, tenant, uid).map_or(Reply::Error(PERMISSION_DENIED, "not your document"), Reply::Unary),
+        ),
+        "ugcstore.v1.Ugcstore/IssueUploadUri" => unary(Some(ugc::issue_upload_uri(tenant, uid))),
         "ugcstore.v1.Ugcstore/IssueAttachmentUri" => {
             Some(ugc::issue_attachment_uri(request, tenant, uid).map_or(Reply::Error(NOT_FOUND, "no such attachment"), Reply::Unary))
         }
@@ -404,36 +433,38 @@ fn dispatch(path: &str, messages: &[&[u8]], caller: &Caller) -> Option<Reply> {
             Some(Reply::Stream(services::maintenance_schedules()))
         }
         "matchmaking.v1.Matchmaker/CreateMatchmakingTicket" => unary(Some(matchmaking::create_ticket(request, tenant, uid))),
-        "matchmaking.v1.Matchmaker/CancelMatchmakingTicket" => unary(Some(matchmaking::cancel_ticket(request))),
+        "matchmaking.v1.Matchmaker/CancelMatchmakingTicket" => unary(Some(matchmaking::cancel_ticket(request, uid))),
         "matchmaking.v1.GameSessionService/JoinGameSession" if tenant == JAMBOREE => {
             Some(matchmaking::join_room(request, uid).map_or_else(|(code, why)| Reply::Error(code, why), Reply::Unary))
         }
         "matchmaking.v1.GameSessionService/QueryGameSessions" => unary(Some(matchmaking::query_game_sessions(request, tenant))),
         "matchmaking.v1.GameSessionService/SyncGameSession" => Some(
-            matchmaking::sync_game_session(request, uid).map_or(Reply::Error(PERMISSION_DENIED, "not this room's host"), Reply::Unary),
+            matchmaking::sync_game_session(request, tenant, uid).map_or(Reply::Error(PERMISSION_DENIED, "not this room's host"), Reply::Unary),
         ),
-        "matchmaking.v1.GameSessionService/ListUserSessions" => unary(Some(matchmaking::list_user_sessions(request))),
+        "matchmaking.v1.GameSessionService/ListUserSessions" => unary(Some(matchmaking::list_user_sessions(request, tenant))),
         "matchmaking.v1.GameSessionService/GetUserSession" => {
-            Some(matchmaking::get_user_session(request).map_or(Reply::Error(NOT_FOUND, "no such user session"), Reply::Unary))
+            Some(matchmaking::get_user_session(request, tenant).map_or(Reply::Error(NOT_FOUND, "no such user session"), Reply::Unary))
         }
-        "matchmaking.v1.GameSessionService/JoinGameSession" => unary(Some(matchmaking::join_game_session(request, uid))),
-        "matchmaking.v1.GameSessionService/GetGameSession" => unary(Some(matchmaking::get_game_session(request, uid))),
+        "matchmaking.v1.GameSessionService/JoinGameSession" => {
+            Some(matchmaking::join_game_session(request, tenant, uid).map_or_else(|(code, why)| Reply::Error(code, why), Reply::Unary))
+        }
+        "matchmaking.v1.GameSessionService/GetGameSession" => unary(Some(matchmaking::get_game_session(request, tenant, uid))),
         "matchmaking.v1.GameSessionService/BatchGetGameSessions" => {
-            unary(Some(matchmaking::batch_get_game_sessions(request)))
+            unary(Some(matchmaking::batch_get_game_sessions(request, tenant)))
         }
         "matchmaking.v1.GameSessionService/CreateGameSessionCreationTicket" => {
             unary(Some(matchmaking::create_session_ticket(request, tenant, uid)))
         }
         // One message, then the stream ends (Reservoir's notes).
         "matchmaking.v1.GameSessionService/TrackGameSessionCreationTicket" => {
-            Some(Reply::Messages(vec![matchmaking::track_session_ticket(request)]))
+            Some(Reply::Messages(vec![matchmaking::track_session_ticket(request, tenant, uid)]))
         }
         "matchmaking.v1.GameSessionService/CancelGameSessionCreationTicket" => unary(Some(Vec::new())),
-        "matchmaking.v1.GameSessionService/CreateGameSessionShortAlias" => Some(match matchmaking::create_short_alias(request, uid) {
+        "matchmaking.v1.GameSessionService/CreateGameSessionShortAlias" => Some(match matchmaking::create_short_alias(request, tenant, uid) {
             Some(r) => Reply::Unary(r),
             None => Reply::Error(NOT_FOUND, "no game session to name"),
         }),
-        "matchmaking.v1.GameSessionService/GetGameSessionShortAlias" => Some(match matchmaking::get_short_alias(request, false) {
+        "matchmaking.v1.GameSessionService/GetGameSessionShortAlias" => Some(match matchmaking::get_short_alias(request, tenant) {
             Some(r) => Reply::Unary(r),
             None => Reply::Error(NOT_FOUND, "no room with that ID"),
         }),
@@ -445,7 +476,7 @@ fn dispatch(path: &str, messages: &[&[u8]], caller: &Caller) -> Option<Reply> {
             if let Some(answer) = splatoon3::rooms::issue_token(request) {
                 return Some(answer.map_or(Reply::Error(FAILED_PRECONDITION, "no longer in this game session"), Reply::Unary));
             }
-            unary(Some(gamesync::issue_token(request)))
+            Some(gamesync::issue_token(request, &caller.bearer).map_or(Reply::Error(UNAUTHENTICATED, "not a session credential"), Reply::Unary))
         }
         "gamesync.v1.Gamesync/GetDocument" => Some(match gamesync::get_document(&caller.bearer, request) {
             Some(d) => Reply::Unary(d),
@@ -453,12 +484,15 @@ fn dispatch(path: &str, messages: &[&[u8]], caller: &Caller) -> Option<Reply> {
         }),
         // shortcut: a transaction is its writes, nothing checks what it read meanwhile; add when a game relies on it
         "gamesync.v1.Gamesync/WriteDocuments" | "gamesync.v1.Gamesync/CommitTransaction" => {
-            Some(gamesync::write_documents(&caller.bearer, request).map_or(NO_SESSION, Reply::Unary))
+            Some(gamesync::write_documents(&caller.bearer, request).map_or_else(|(code, why)| Reply::Error(code, why), Reply::Unary))
+        }
+        "gamesync.v1.Gamesync/BeginTransaction" | "gamesync.v1.Gamesync/RollbackTransaction" if gamesync::session_of(&caller.bearer).is_none() => {
+            Some(NO_SESSION)
         }
         "gamesync.v1.Gamesync/BeginTransaction" => unary(Some(pb::Out::new().bytes(1, &matchmaking::random_bytes(16)).0)),
         "gamesync.v1.Gamesync/RollbackTransaction" => unary(Some(Vec::new())),
         "gamesync.v1.Gamesync/LazyWriteDocuments" => {
-            Some(gamesync::lazy_write_documents(&caller.bearer, request).map_or(NO_SESSION, Reply::Unary))
+            Some(gamesync::lazy_write_documents(&caller.bearer, request).map_or_else(|(code, why)| Reply::Error(code, why), Reply::Unary))
         }
         "gamesync.v1.Gamesync/ReadDocuments" => {
             Some(gamesync::read_documents(&caller.bearer, request).map_or(NO_SESSION, Reply::Unary))
@@ -648,15 +682,15 @@ fn follow(make: impl Fn() -> Vec<u8> + Send + 'static) -> Response {
 
 /// Matchmaker/TrackMatchmakingTicket, a server stream: the ticket now, then each change, until a final state (the
 /// matcher moves it), which ends the stream.
-fn track_ticket(request: &[u8]) -> Response {
+fn track_ticket(request: &[u8], uid: String) -> Response {
     let name = pb::string(request, 1);
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     tracing::info!("npln matchmaking: tracking {name}");
     tokio::spawn(async move {
         let mut last = None;
         loop {
-            let Some((message, version, done)) = matchmaking::ticket_now(&name) else {
-                tracing::warn!("npln matchmaking: {name} is not a ticket here");
+            let Some((message, version, done)) = matchmaking::ticket_now(&name, &uid) else {
+                tracing::warn!("npln matchmaking: {name} is not a ticket of {uid}");
                 let _ = tx.send(ok_trailers());
                 return;
             };
@@ -913,15 +947,79 @@ fn truncate(s: &str, n: usize) -> &str {
 mod tests {
     use super::*;
 
+    /// The gRPC status a call is answered with, in its headers; None for a reply with a body.
+    async fn refused(call: &str, headers: &[(&str, &str)]) -> Option<String> {
+        let mut req = axum::http::Request::post(format!("/nn.npln.{call}")).header("npln-tenant-id", "t-login");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let dir = std::env::temp_dir().join(format!("rustendo-npln-login-{}", std::process::id()));
+        let res = capture(Arc::new(dir), req.body(Body::from(vec![0u8; 5])).unwrap()).await;
+        res.headers().get("grpc-status").map(|s| s.to_str().unwrap().to_owned())
+    }
+
+    #[tokio::test]
+    async fn a_player_is_who_their_token_says() {
+        let made = |uid: &str| matchmaking::with(|s| s.sessions.values().any(|gs| gs.members.iter().any(|m| m == uid)));
+        let create = "matchmaking.v1.GameSessionService/CreateGameSessionCreationTicket";
+        let sign_in = Some(UNAUTHENTICATED.to_owned());
+        assert_eq!(refused(create, &[("uid", "u-login-other")]).await, sign_in, "the uid header proves nothing");
+        for call in [
+            "friends.v1.PresenceService/KeepAlive",
+            "friends.v1.Friends/SubscribeFriendUsers",
+            "matchmaking.v1.Matchmaker/TrackMatchmakingTicket",
+            "ugcstore.v1.Ugcstore/CommitDocuments",
+            "leaderboard.v1.LeaderboardService/RegisterScore",
+            "gamesync.v1.Gamesync/IssueToken",
+        ] {
+            assert_eq!(refused(call, &[("uid", "u-login-other")]).await, sign_in, "{call}");
+        }
+        assert_eq!(refused("matchmaking.v1.GameSessionService/ListLatencyMeasurementServers", &[]).await, None);
+        let bearer = format!("Bearer {}", auth::access_token("t-login", "u-login-me"));
+        assert_eq!(refused(create, &[("authorization", &bearer), ("uid", "u-login-other")]).await, None);
+        assert!(made("u-login-me") && !made("u-login-other"));
+        // the token's game counts, not the header's (t-login, here)
+        let elsewhere = format!("Bearer {}", auth::access_token("t-login-2", "u-login-me"));
+        assert_eq!(refused(create, &[("authorization", &elsewhere)]).await, None);
+        assert!(matchmaking::with(|s| s.sessions.values().any(|gs| gs.tenant == "t-login-2")));
+        let no_session = Some(FAILED_PRECONDITION.to_owned());
+        assert_eq!(refused("gamesync.v1.Gamesync/BeginTransaction", &[("authorization", &bearer)]).await, no_session);
+    }
+
+    #[tokio::test]
+    async fn a_splatoon_3_session_token_keeps_its_rules_under_any_tenant() {
+        matchmaking::with(|s| {
+            let mut gs = matchmaking::Session::new(splatoon3::TENANT, "route-1", "x", 4);
+            gs.members = vec!["u-route".into()];
+            gs.room = Some(Default::default());
+            s.sessions.insert("route-1".into(), gs);
+            s.gamesync_tokens.insert("route-token".into(), matchmaking::GamesyncToken::new("route-1", "u-route"));
+        });
+        let verdict = pb::Out::new().msg(1, &pb::Out::new().msg(2, &pb::Out::new().msg(1, &pb::Out::new().str(1, "docs/@@RefereeResult/x")))).0;
+        let req = axum::http::Request::post("/nn.npln.gamesync.v1.Gamesync/WriteDocuments")
+            .header("npln-tenant-id", "t-login")
+            .header("authorization", "Bearer route-token");
+        let res = capture(Arc::new(std::env::temp_dir()), req.body(Body::from(grpc_frame(&verdict))).unwrap()).await;
+        assert_eq!(res.headers()["grpc-status"], PERMISSION_DENIED);
+        matchmaking::with(|s| assert!(s.sessions["route-1"].docs.is_empty()));
+    }
+
     #[test]
     fn upload_bans_stop_scores_and_ghosts_only() {
-        let r = |m: &str, body: &[u8]| upload_restriction(&format!("/nn.npln.{m}"), body);
+        let of = |tenant: &str, m: &str, body: &[u8]| upload_restriction(&format!("/nn.npln.{m}"), body, tenant);
+        let r = |m: &str, body: &[u8]| of("t-x", m, body);
         assert_eq!(r("leaderboard.v1.LeaderboardService/RegisterScore", b""), Some("mkw.leaderboard"));
         assert_eq!(r("leaderboard.v1.LeaderboardService/BrowseLeaderboard", b""), None);
         assert_eq!(r("ugcstore.v1.Ugcstore/IssueUploadUri", b""), Some("mkw.ghost"));
         assert_eq!(r("ugcstore.v1.Ugcstore/CommitDocuments", b"\x0a\x20users/u-1/publicItems/ghost-1"), Some("mkw.ghost"));
         assert_eq!(r("ugcstore.v1.Ugcstore/CommitDocuments", b"\x0a\x10users/u-1/profile"), None);
         assert_eq!(r("ugcstore.v1.Ugcstore/GetDocument", b"users/u-1/publicItems/ghost-1"), None);
+        // signed in to Jamboree: its own files and minigames are free, a time trial is not
+        let score = |c: &str| pb::Out::new().msg(1, &pb::Out::new().str(1, &format!("tenants/current/categories/{c}/seasons/current"))).0;
+        let register = "leaderboard.v1.LeaderboardService/RegisterScore";
+        assert_eq!(of(JAMBOREE, "ugcstore.v1.Ugcstore/IssueUploadUri", b""), None);
+        assert_eq!(of(JAMBOREE, register, &score("Minigame_0a10e612")), None);
+        assert_eq!(of(JAMBOREE, register, &score("TimeAttack_0a10e612")), Some("mkw.leaderboard"));
     }
 
     #[test]

@@ -71,6 +71,12 @@ fn save(b: &Boards) {
     crate::ugc::save_json(FILE, &json!({ "scores": scores, "holders": holders }));
 }
 
+/// Whether RegisterScore's score is one of Jamboree's minigames.
+pub fn is_minigame(request: &[u8]) -> bool {
+    let name = pb::first(request, 1).map(|score| pb::string(score, 1)).unwrap_or_default();
+    category(&name).is_some_and(|c| c.starts_with("Minigame_"))
+}
+
 /// The category of a score or leaderboard name (`…/categories/<c>/…`).
 fn category(name: &str) -> Option<&str> {
     let rest = name.split_once("categories/")?.1;

@@ -104,6 +104,43 @@ async fn follow_blocks(secure: Arc<SecureServer>, host: String, key: String) {
     }
 }
 
+/// Posts the live matchmaking sessions of this secure server to the account service every 10 s.
+async fn sync_lobbies(secure: Arc<SecureServer>, host: String, key: String, game: String, title_id: String) {
+    let source = format!("nex:{game}");
+    let mut failing = false;
+    loop {
+        let lobbies: Vec<serde_json::Value> = secure
+            .lobby_snapshots()
+            .into_iter()
+            .map(|l| {
+                let mut v = serde_json::json!({
+                    "lobby_id": l.gid.to_string(),
+                    "title_id": title_id,
+                    "host_pid": l.host_pid,
+                    "members": l.members,
+                    "max_players": l.max_players,
+                    "joinable": l.joinable,
+                });
+                if let Some(code) = l.code {
+                    v["code"] = serde_json::Value::String(code);
+                }
+                v
+            })
+            .collect();
+        let body = serde_json::json!({ "source": source, "lobbies": lobbies }).to_string();
+        match presence::request(&host, &key, "POST", "/internal/lobbies/sync", &body).await {
+            Ok(_) => failing = false,
+            Err(e) => {
+                if !failing {
+                    tracing::warn!("lobby sync failed, retrying: {e:#}");
+                }
+                failing = true;
+            }
+        }
+        tokio::time::sleep(BLOCKS_EVERY).await;
+    }
+}
+
 pub async fn run() -> anyhow::Result<()> {
     let access_key = required("NEX_ACCESS_KEY")?;
     let secure = Arc::new(SecureServer::new(secure_key()?.into_bytes()));
@@ -154,6 +191,12 @@ pub async fn run() -> anyhow::Result<()> {
         tokio::spawn(async move { axum::serve(tcp, app).await });
         let url = env("NEX_ACCOUNT_URL", "http://127.0.0.1:8080");
         let host = url.strip_prefix("http://").context("NEX_ACCOUNT_URL must start with http://")?.trim_end_matches('/').to_owned();
+        if let Some(title) = crate::nex_auth::optional("NEX_TITLE_ID") {
+            let title = title.to_ascii_uppercase();
+            if title.len() == 16 && title.bytes().all(|b| b.is_ascii_hexdigit()) {
+                tokio::spawn(sync_lobbies(secure.clone(), host.clone(), key.clone(), game.clone(), title));
+            }
+        }
         tokio::spawn(follow_blocks(secure.clone(), host, key));
     }
     let listen = env("NEX_SECURE_LISTEN", "[::]:60001");

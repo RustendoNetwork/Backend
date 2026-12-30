@@ -22,6 +22,7 @@
 mod baas_friends;
 mod bcat;
 mod console_presence;
+mod lobbies;
 mod met;
 mod nalink;
 mod npln;
@@ -37,6 +38,13 @@ mod oauth {
 
 /// baas_friends.rs fetches friends' avatars from the full build's website through this. The public
 /// build has no website (`base_url` is empty), so it never gets this far: consoles show the default.
+/// Staff roles (met.rs shows them); the public build has none.
+mod roles {
+    pub(super) fn shown(_app: &super::App, _a: &super::Account) -> Option<&'static str> {
+        None
+    }
+}
+
 /// met.rs badges admins; the public build has none.
 mod manage {
     pub(super) fn is_admin(_app: &super::App, _a: &super::Account) -> bool {
@@ -57,6 +65,7 @@ mod discord {
 use crate::{
     http::{ApiError, ApiResult, PeerAddr, bearer, err, serve},
     keys::{Claims, Keys},
+    net::{Net, client_net, parse_nets},
     store::JsonStore,
     util::{ct_eq, data_dir, env, env_opt, now, random_bytes, random_token, random_u64, token_key},
 };
@@ -230,6 +239,9 @@ struct Data {
     /// Penne login tickets by token_key -> (penne id, expiry), so a frontline knows its console.
     #[serde(default)]
     penne_tickets: HashMap<String, (String, u64)>,
+    /// Penne id -> the password bound to it, for ids whose password is not derived (npln.rs).
+    #[serde(default)]
+    penne_passwords: HashMap<String, PennePassword>,
     /// Penne id -> console account id (32 hex) -> NSA id, from each console account link (penne.rs).
     #[serde(default)]
     penne_links: BTreeMap<String, BTreeMap<String, String>>,
@@ -464,6 +476,36 @@ impl Data {
     }
 }
 
+/// The password bound to a Penne id we cannot check otherwise (npln.rs `login_tickets`).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct PennePassword {
+    /// token_key of the password; empty: the next login binds its own.
+    hash: String,
+    seen: u64,
+    /// NSA ids linked when it was bound: only their link may reset it.
+    #[serde(default)]
+    owners: Vec<String>,
+}
+
+const PRESENCE_TTL: u64 = 150;
+const MAX_PRESENCE_DESCRIPTION_BYTES: usize = 64;
+const MAX_PRESENCE_APP_FIELD_BYTES: usize = 192;
+const MAX_RAW_PRESENCE_FIELD_BYTES: usize = 1024;
+
+#[derive(Clone, Debug)]
+struct OnlinePresence {
+    /// 16-char uppercase hex title ID, or empty when online without a title.
+    title: String,
+    /// Optional sanitized UTF-8 description (max 64 bytes, control chars stripped).
+    description: Option<String>,
+    /// Optional opaque app field bytes (max 192 bytes, `nn::friends::UserPresence` app field).
+    app_field: Option<Vec<u8>>,
+    /// Unix seconds when this presence was set or refreshed.
+    updated_at: u64,
+    /// Unix seconds when this entry expires (`updated_at + PRESENCE_TTL`).
+    until: u64,
+}
+
 struct App {
     db: JsonStore<Data>,
     keys: Keys,
@@ -471,13 +513,17 @@ struct App {
     presence: Mutex<HashMap<u64, String>>,
     /// pid -> until when they are in an online play session (`POST /api/presence` status 2).
     online_play: Mutex<HashMap<u64, u64>>,
-    /// pid -> (title id, until when) the player's own game says it is online.
-    online: Mutex<HashMap<u64, (String, u64)>>,
+    /// pid -> live presence reported by the player's own game or launcher (`POST /api/presence`).
+    online: Mutex<HashMap<u64, OnlinePresence>>,
+    /// Live lobby snapshots reported by game servers (lobbies.rs).
+    lobbies: Mutex<lobbies::Lobbies>,
     internal_key: Option<String>,
     /// pid -> (window start, failed logins).
     login_failures: Mutex<HashMap<u64, (u64, u32)>>,
-    /// Client IP -> (window start, console sign-in attempts) (nalink.rs).
-    attempts: Mutex<HashMap<IpAddr, (u64, u32)>>,
+    /// Per `RateBucket`: client -> (window start, attempts).
+    attempts: Mutex<[HashMap<IpAddr, (u64, u32)>; 4]>,
+    /// Peers whose `X-Forwarded-For` is believed (`ACCOUNT_TRUSTED_PROXIES`; loopback by default).
+    trusted_proxies: Vec<Net>,
     /// Always false: the public build keeps no email addresses (nalink.rs reads it).
     require_verified_email: bool,
     /// The website's address, for friend avatars (baas_friends.rs). Empty: the public build has none.
@@ -494,26 +540,93 @@ impl App {
     /// Whether `pid` may try a password now: fewer than 10 wrong ones in 15 minutes.
     fn login_open(&self, pid: u64) -> bool {
         let t = now();
-        let mut m = self.login_failures.lock().unwrap();
-        m.retain(|_, (start, _)| t - *start < LOGIN_WINDOW);
+        let mut m = self.login_failures.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|_, (start, _)| t.abs_diff(*start) < LOGIN_WINDOW);
         m.get(&pid).is_none_or(|(_, n)| *n < LOGIN_FAILURES)
     }
 
     fn login_failed(&self, pid: u64) {
-        self.login_failures.lock().unwrap().entry(pid).or_insert((now(), 0)).1 += 1;
+        let t = now();
+        let mut m = self.login_failures.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|_, (start, _)| t.abs_diff(*start) < LOGIN_WINDOW);
+        if !m.contains_key(&pid) && m.len() >= MAX_ATTEMPT_ENTRIES
+            && let Some(oldest) = m.iter().min_by_key(|(_, (start, _))| *start).map(|(k, _)| *k)
+        {
+            m.remove(&oldest);
+        }
+        let e = m.entry(pid).or_insert((t, 0));
+        e.1 = e.1.saturating_add(1);
     }
 
-    /// At most 10 console sign-in attempts per client IP per minute.
-    /// shortcut: the TCP peer only; behind sni-router every console shares its address (and so one
-    /// budget). Read the client address from the proxy if many players share one server.
-    fn allow(&self, peer: IpAddr, _headers: &HeaderMap) -> bool {
-        let t = now();
-        let mut m = self.attempts.lock().unwrap();
-        m.retain(|_, (start, _)| t - *start < 60);
-        let e = m.entry(peer.to_canonical()).or_insert((t, 0));
-        e.1 += 1;
-        e.1 <= 10
+    fn trusted(&self, ip: IpAddr) -> bool {
+        self.trusted_proxies.iter().any(|n| n.contains(ip))
     }
+
+    /// The client's IP. From a trusted proxy: the rightmost `X-Forwarded-For` entry that is not
+    /// itself a trusted proxy (each proxy appends the address it saw). Otherwise the TCP peer.
+    fn client_ip(&self, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+        let peer = peer.to_canonical();
+        if !self.trusted(peer) {
+            return peer;
+        }
+        headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .filter_map(|s| s.trim().parse::<IpAddr>().ok().map(|ip| ip.to_canonical()))
+            .rev()
+            .find(|ip| !self.trusted(*ip))
+            .unwrap_or(peer)
+    }
+
+    /// At most 10 sign-in attempts per client per minute.
+    fn allow(&self, peer: IpAddr, headers: &HeaderMap) -> bool {
+        self.allow_bucket(RateBucket::Auth, peer, headers, 10)
+    }
+
+    /// A console endpoint's limit per client. Skipped when the address is a proxy's that named no client: sni-router
+    /// passes TLS on unopened, so everyone behind it would share one limit.
+    fn allow_console(&self, bucket: RateBucket, peer: IpAddr, headers: &HeaderMap, limit: u32) -> bool {
+        let ip = self.client_ip(peer, headers);
+        if ip.is_loopback() || self.trusted(ip) {
+            return true;
+        }
+        self.allow_bucket(bucket, peer, headers, limit)
+    }
+
+    /// Per-bucket rate limit for each client (60s window; an IPv6 /64 is one client), isolated per bucket and bounded.
+    fn allow_bucket(&self, bucket: RateBucket, peer: IpAddr, headers: &HeaderMap, limit: u32) -> bool {
+        let ip = client_net(self.client_ip(peer, headers));
+        let t = now();
+        let mut all = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        let m = &mut all[bucket as usize];
+        m.retain(|_, (start, _)| t.abs_diff(*start) < 60);
+        if !m.contains_key(&ip) && m.len() >= MAX_ATTEMPT_ENTRIES
+            && let Some(oldest) = m.iter().min_by_key(|(_, (start, _))| *start).map(|(k, _)| *k)
+        {
+            m.remove(&oldest);
+        }
+        let e = m.entry(ip).or_insert((t, 0));
+        e.1 = e.1.saturating_add(1);
+        e.1 <= limit
+    }
+}
+
+const MAX_ATTEMPT_ENTRIES: usize = 10_000;
+/// Generous per-source cap for console endpoints when the real client IP is known.
+pub(super) const CONSOLE_LIMIT_PER_MIN: u32 = 300;
+/// Limit for creating brand-new unlinked device accounts per real client IP per minute.
+pub(super) const DEVICE_CREATE_LIMIT_PER_MIN: u32 = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(usize)]
+#[allow(dead_code)] // OAuthToken: the public build's token endpoint is not limited separately
+enum RateBucket {
+    Auth = 0,
+    OAuthToken = 1,
+    Console = 2,
+    DeviceCreate = 3,
 }
 
 type S = State<Arc<App>>;
@@ -530,9 +643,11 @@ pub async fn run() -> anyhow::Result<()> {
         presence: Mutex::default(),
         online_play: Mutex::default(),
         online: Mutex::default(),
+        lobbies: Mutex::default(),
         internal_key: env_opt("RUSTENDO_INTERNAL_KEY"),
         login_failures: Mutex::default(),
         attempts: Mutex::default(),
+        trusted_proxies: parse_nets("ACCOUNT_TRUSTED_PROXIES", &env("ACCOUNT_TRUSTED_PROXIES", "127.0.0.1,::1"))?,
         require_verified_email: false,
         base_url: String::new(),
         consoles: Mutex::default(),
@@ -573,6 +688,7 @@ fn router(app: Arc<App>) -> anyhow::Result<Router> {
         .route("/blocks", get(internal_blocks))
         .route("/blocks/baas", get(internal_baas_blocks))
         .merge(met::internal_routes())
+        .merge(lobbies::internal_routes())
         // Mii names nex-secure saw: kept by the full build for admin search only, so taken and dropped here.
         .route("/accounts/{pid}/mii-names", post(|| async { StatusCode::NO_CONTENT }))
         .route("/friends/{pid}", get(internal_friends))
@@ -616,7 +732,7 @@ fn router(app: Arc<App>) -> anyhow::Result<Router> {
         .merge(met::routes())
         .route("/api/status/live", get(|| async { Json(json!({ "games": [] })) }))
         // shortcut: nex-secure does not tell the account service who is in which session yet.
-        .route("/api/my-lobby", get(|| async { Json(json!({ "in_lobby": false })) }))
+        .route("/api/my-lobby", get(my_lobby))
         .route("/api/saves", get(saves_list))
         .route(
             "/api/saves/{application_id}",
@@ -1170,26 +1286,69 @@ struct PresenceUpdate {
     /// Title being played (hex).
     #[serde(default)]
     app_id: String,
+    /// Optional status description (UTF-8, max 64 bytes after control-char stripping).
+    #[serde(default)]
+    description: Option<String>,
+    /// Optional Base64-encoded opaque app field (decoded max 192 bytes).
+    #[serde(default)]
+    app_field: Option<String>,
 }
 
-/// `{status, app_id}` from the player's game, every minute: a session it never closes (a crash)
-/// ends 150 s after the last post.
+fn parse_presence_description(raw: Option<&str>) -> ApiResult<Option<String>> {
+    let Some(s) = raw else { return Ok(None) };
+    if s.len() > MAX_RAW_PRESENCE_FIELD_BYTES {
+        return Err(err(StatusCode::BAD_REQUEST, "description must be at most 64 bytes"));
+    }
+    let cleaned: String = s.chars().filter(|c| !c.is_control()).collect();
+    if cleaned.len() > MAX_PRESENCE_DESCRIPTION_BYTES {
+        return Err(err(StatusCode::BAD_REQUEST, "description must be at most 64 bytes"));
+    }
+    if cleaned.trim().is_empty() { Ok(None) } else { Ok(Some(cleaned)) }
+}
+
+fn parse_presence_app_field(raw: Option<&str>) -> ApiResult<Option<Vec<u8>>> {
+    let Some(s) = raw.filter(|s| !s.is_empty()) else { return Ok(None) };
+    if s.len() > MAX_RAW_PRESENCE_FIELD_BYTES {
+        return Err(err(StatusCode::BAD_REQUEST, "app_field must be at most 192 bytes"));
+    }
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(s).map_err(|_| err(StatusCode::BAD_REQUEST, "app_field is not valid base64"))?;
+    if bytes.len() > MAX_PRESENCE_APP_FIELD_BYTES {
+        return Err(err(StatusCode::BAD_REQUEST, "app_field must be at most 192 bytes"));
+    }
+    if bytes.is_empty() { Ok(None) } else { Ok(Some(bytes)) }
+}
+
+/// `{status, app_id, description?, app_field?}` from the player's game: 1 online, 2 while in an
+/// online play session. The game posts it every minute, so a session it never closes (a crash) ends
+/// 150 s after the last post.
 async fn set_presence(State(app): S, headers: HeaderMap, Json(p): Json<PresenceUpdate>) -> ApiResult<StatusCode> {
     let pid = signed_in(&app, &headers)?;
-    let title = p.app_id.chars().filter(char::is_ascii_hexdigit).take(16).collect::<String>().to_ascii_uppercase();
+    let description = parse_presence_description(p.description.as_deref())?;
+    let app_field = parse_presence_app_field(p.app_field.as_deref())?;
+    let title = p.app_id.chars().filter(char::is_ascii_hexdigit).take(16).collect::<String>();
+    let title = console_presence::valid_app_id(&title).map(|s| s.to_ascii_uppercase()).unwrap_or_default();
     if p.status >= 1 {
-        let title = if title.len() == 16 { title } else { String::new() };
-        app.online.lock().unwrap().insert(pid, (title, now() + 150));
+        let t = now();
+        let prev_in_play = app.online_play.lock().unwrap().get(&pid).is_some_and(|until| *until > t);
+        {
+            let mut m = app.online.lock().unwrap();
+            // Unchanged presence keeps when it was set, so friends see how long it has lasted.
+            let updated_at = m
+                .get(&pid)
+                .filter(|old| old.until > t && old.title == title && old.description == description && old.app_field == app_field && prev_in_play == (p.status == 2))
+                .map_or(t, |old| old.updated_at);
+            m.insert(pid, OnlinePresence { title, description, app_field, updated_at, until: t + PRESENCE_TTL });
+        }
+        let mut play = app.online_play.lock().unwrap();
+        if p.status == 2 {
+            play.insert(pid, t + PRESENCE_TTL);
+        } else {
+            play.remove(&pid);
+        }
     } else {
         app.online.lock().unwrap().remove(&pid);
-    }
-    {
-        let mut m = app.online_play.lock().unwrap();
-        if p.status == 2 {
-            m.insert(pid, now() + 150);
-        } else {
-            m.remove(&pid);
-        }
+        app.online_play.lock().unwrap().remove(&pid);
     }
     console_presence::refresh(&app, pid);
     Ok(StatusCode::NO_CONTENT)
@@ -1197,28 +1356,40 @@ async fn set_presence(State(app): S, headers: HeaderMap, Json(p): Json<PresenceU
 
 async fn friends(State(app): S, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let pid = signed_in(&app, &headers)?;
-    let presence = app.presence.lock().unwrap().clone();
-    let console = console_presence::playing(&app);
-    let t = now();
-    let online_play: std::collections::HashSet<u64> = app.online_play.lock().unwrap().iter().filter(|e| *e.1 > t).map(|e| *e.0).collect();
-    let online: HashMap<u64, String> = app.online.lock().unwrap().iter().filter(|e| e.1 .1 > t).map(|(p, (title, _))| (*p, title.clone())).collect();
+    let (friend_pids, incoming_pids, outgoing_pids, visible_friends) = app.db.read(|d| {
+        let friend_pids = d.friends_of(pid);
+        let incoming_pids: Vec<u64> = d.requests.iter().filter(|r| r.1 == pid).map(|r| r.0).collect();
+        let outgoing_pids: Vec<u64> = d.requests.iter().filter(|r| r.0 == pid).map(|r| r.1).collect();
+        let visible_friends: BTreeSet<u64> = friend_pids
+            .iter()
+            .copied()
+            .filter(|&f| !d.blocks.contains(&(pid, f)) && !d.blocks.contains(&(f, pid)) && console_presence::visible(d, f, pid))
+            .collect();
+        (friend_pids, incoming_pids, outgoing_pids, visible_friends)
+    });
+    let presences: HashMap<u64, console_presence::FriendPresence> = visible_friends.into_iter().map(|p| (p, console_presence::effective(&app, p))).collect();
     Ok(Json(app.db.read(|d| {
         let user = |p: u64| {
             let (name, baas_id) = d.accounts.get(&p).map_or_else(|| ("?".into(), String::new()), |a| (a.username.clone(), a.baas_id.clone()));
             let code = d.code_for(pid, p);
             // baas_id: what the friend's console announces in games; ACNH and NPLN games match friends by it.
-            // playing: what a game server saw, else what the player's game or console reported.
-            let playing = presence.get(&p).or_else(|| online.get(&p)).filter(|t| !t.is_empty()).or_else(|| console.get(&p));
-            let in_play = playing.is_some() && online_play.contains(&p);
-            let status = if in_play { 2 } else if playing.is_some() || online.contains_key(&p) { 1 } else { 0 };
+            // Presence only for friends whose privacy settings and blocks allow it; requests get none.
+            let fp = presences.get(&p);
+            let presence = match fp {
+                Some(x) => json!({
+                    "status": x.status, "app_id": x.app_id,
+                    "description": x.description, "app_field": x.app_field, "updated_at": x.updated_at,
+                }),
+                None => json!({ "status": 0, "app_id": "", "description": null, "app_field": null, "updated_at": null }),
+            };
             json!({ "pid": p, "username": name, "friend_code": code, "baas_id": baas_id, "npln_account_id": baas_id, "avatar": no_avatar(),
-                    "playing": playing, "online_play": in_play,
-                    "presence": { "status": status, "app_id": playing.map(|t| t.to_ascii_lowercase()).unwrap_or_default() } })
+                    "playing": fp.and_then(|x| x.playing.as_deref()), "online_play": fp.is_some_and(|x| x.online_play),
+                    "presence": presence })
         };
-        let incoming: Vec<_> = d.requests.iter().filter(|r| r.1 == pid).map(|r| user(r.0)).collect();
-        let outgoing: Vec<_> = d.requests.iter().filter(|r| r.0 == pid).map(|r| user(r.1)).collect();
+        let incoming: Vec<_> = incoming_pids.into_iter().map(user).collect();
+        let outgoing: Vec<_> = outgoing_pids.into_iter().map(user).collect();
         json!({
-            "friends": d.friends_of(pid).into_iter().map(user).collect::<Vec<_>>(),
+            "friends": friend_pids.into_iter().map(user).collect::<Vec<_>>(),
             "requests": incoming, "sent": outgoing,
             "incoming": incoming, "outgoing": outgoing,
             "receive_requests": d.takes_requests(pid),
@@ -1358,7 +1529,10 @@ async fn baas_application_token(State(app): S, Form(f): Fields) -> ApiResult<Jso
 
 /// BaaS user login -> id_token for game servers. Takes the id + password the page shows, or a
 /// console device account made by `POST /1.0.0/users` (nalink.rs).
-async fn baas_login(State(app): S, uri: axum::http::Uri, headers: HeaderMap, Form(f): Fields) -> Result<Json<Value>, Response> {
+async fn baas_login(State(app): S, ConnectInfo(PeerAddr(peer)): ConnectInfo<PeerAddr>, uri: axum::http::Uri, headers: HeaderMap, Form(f): Fields) -> Result<Json<Value>, Response> {
+    if !app.allow_console(RateBucket::Console, peer.ip(), &headers, CONSOLE_LIMIT_PER_MIN) {
+        return Err(baas_friends::fail(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "Too many requests", &uri));
+    }
     let client = bearer(&headers)
         .and_then(|t| app.keys.verify(t, "baas_app"))
         .ok_or_else(|| baas_friends::fail(StatusCode::UNAUTHORIZED, "invalid_token", "Invalid Token", &uri))?;
@@ -1366,9 +1540,18 @@ async fn baas_login(State(app): S, uri: axum::http::Uri, headers: HeaderMap, For
     let page = app.db.read(|d| {
         d.accounts.values().find(|a| a.baas_id.eq_ignore_ascii_case(id) && ct_eq(&a.baas_password, password)).map(|a| (Some(a.pid), a.baas_id.clone(), a.created))
     });
-    let (pid, user_id, created) = page
-        .or_else(|| nalink::device_login(&app, id, password))
-        .ok_or_else(|| baas_friends::fail(StatusCode::BAD_REQUEST, "invalid_device_account", "Invalid Device Account", &uri))?;
+    let mut limited = false;
+    let can_create = || {
+        limited = !app.allow_console(RateBucket::DeviceCreate, peer.ip(), &headers, DEVICE_CREATE_LIMIT_PER_MIN);
+        !limited
+    };
+    let Some((pid, user_id, created)) = page.or_else(|| nalink::device_login(&app, id, password, can_create)) else {
+        return Err(if limited {
+            baas_friends::fail(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "Too many requests", &uri)
+        } else {
+            baas_friends::fail(StatusCode::BAD_REQUEST, "invalid_device_account", "Invalid Device Account", &uri)
+        });
+    };
     let mut reply = nalink::login_reply(&app, pid, &user_id, id, created, &client.aud, &uri)?;
     // A game signing in asks here whether the player may go online (BAAS-Server wiki, `summary`).
     if pid.is_some() && !field(&f, "appAuthNToken").is_empty() {
@@ -1452,11 +1635,31 @@ struct PresenceReq {
 }
 
 /// `{state}`: 0 offline, 1 playing something, 2 in an online play session (NookLink, acnh-api).
+/// `GET /api/my-lobby`: the caller's current lobby from game server syncs, without private fields.
+async fn my_lobby(State(app): S, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let me = signed_in(&app, &headers)?;
+    let lobby = app.lobbies.lock().unwrap_or_else(|e| e.into_inner()).for_player(me, now());
+    let Some(lobby) = lobby else {
+        return Ok(Json(json!({ "in_lobby": false })));
+    };
+    let members: Vec<Value> = app.db.read(|d| {
+        lobby.members.iter().map(|&pid| json!({ "pid": pid, "username": d.accounts.get(&pid).map_or_else(|| "?".into(), |a| a.username.clone()) })).collect()
+    });
+    let mut out = json!({
+        "in_lobby": true, "lobby_id": lobby.lobby_id, "title_id": lobby.title_id, "host_pid": lobby.host_pid,
+        "is_host": lobby.host_pid == Some(me), "players": lobby.members.len(), "max_players": lobby.max_players,
+        "joinable": lobby.joinable, "members": members,
+    });
+    if let Some(code) = lobby.code {
+        out["code"] = json!(code);
+    }
+    Ok(Json(out))
+}
+
 async fn internal_presence_state(State(app): S, Path(pid): Path<u64>) -> Json<Value> {
-    let t = now();
-    let playing = app.presence.lock().unwrap().contains_key(&pid) || app.online.lock().unwrap().get(&pid).is_some_and(|(title, until)| !title.is_empty() && *until > t) || console_presence::title(&app, pid).is_some();
-    let session = app.online_play.lock().unwrap().get(&pid).is_some_and(|until| *until > t);
-    Json(json!({ "state": if !playing { 0 } else if session { 2 } else { 1 } }))
+    let claim = console_presence::current(&app, pid);
+    let session = claim.state == console_presence::State::Playing;
+    Json(json!({ "state": if claim.app_id.is_empty() { 0 } else if session { 2 } else { 1 } }))
 }
 
 async fn internal_presence(State(app): S, Path(pid): Path<u64>, Json(p): Json<PresenceReq>) -> StatusCode {
@@ -1505,9 +1708,11 @@ mod tests {
             presence: Mutex::default(),
             online_play: Mutex::default(),
             online: Mutex::default(),
+            lobbies: Mutex::default(),
             internal_key: Some("k3y".into()),
             login_failures: Mutex::default(),
             attempts: Mutex::default(),
+            trusted_proxies: parse_nets("test", "127.0.0.1,::1").unwrap(),
             require_verified_email: false,
             base_url: String::new(),
             consoles: Mutex::default(),
@@ -1797,5 +2002,41 @@ mod tests {
         assert_eq!(call(&r, json_req("POST", "/api/friends/unblock", &cookies[1], json!({"pid": a}))).await.0, StatusCode::OK);
         assert_eq!(app.db.read(|d| d.blocks.len()), 0);
 
+    }
+
+    /// Console limits count each client, not the proxy everyone comes through.
+    #[test]
+    fn console_limits_count_clients_not_proxies() {
+        let (router, mut app) = test_app();
+        drop(router);
+        Arc::get_mut(&mut app).unwrap().trusted_proxies = parse_nets("", "127.0.0.1,172.18.0.0/16").unwrap();
+        let allowed = |peer: &str, forwarded: Option<&str>| {
+            let headers: HeaderMap = forwarded.map(|f| (axum::http::HeaderName::from_static("x-forwarded-for"), f.parse().unwrap())).into_iter().collect();
+            (0..5).filter(|_| app.allow_console(RateBucket::Console, peer.parse().unwrap(), &headers, 3)).count()
+        };
+        // sni-router in a container of its own, or here: everyone comes from its address.
+        assert_eq!((allowed("172.18.0.1", None), allowed("::ffff:172.18.0.1", None), allowed("127.0.0.1", None)), (5, 5, 5));
+        // nginx names the client, and a direct one is its own.
+        assert_eq!((allowed("172.18.0.1", Some("203.0.113.1")), allowed("203.0.113.2", None)), (3, 3));
+        // A client cannot pass for a proxy, nor get a new limit with another address of its /64.
+        assert_eq!(allowed("203.0.113.3", Some("172.18.0.1")), 3);
+        assert_eq!((allowed("2001:db8::1", None), allowed("2001:db8::2", None), allowed("2001:db8:0:1::1", None)), (3, 0, 3));
+    }
+
+    /// Old unlinked device accounts and Penne password bindings go; linked and recent ones stay.
+    #[test]
+    fn unlinked_devices_and_penne_bindings_prune() {
+        let t = now();
+        let mut d = Data::default();
+        d.device_accounts.insert("0000000000000001".into(), nalink::test_device_account(None, t - 8 * 86400));
+        d.device_accounts.insert("0000000000000002".into(), nalink::test_device_account(Some(100), t - 30 * 86400));
+        d.device_accounts.insert("0000000000000003".into(), nalink::test_device_account(None, t - 60));
+        nalink::prune_unlinked_devices(&mut d, t);
+        assert_eq!(d.device_accounts.keys().map(String::as_str).collect::<Vec<_>>(), ["0000000000000002", "0000000000000003"]);
+
+        d.penne_passwords.insert("old".into(), PennePassword { hash: "h1".into(), seen: t - npln::PENNE_PASSWORD_TTL - 10, owners: vec![] });
+        d.penne_passwords.insert("fresh".into(), PennePassword { hash: "h2".into(), seen: t - 10, owners: vec![] });
+        npln::prune_penne_passwords(&mut d, t);
+        assert!(!d.penne_passwords.contains_key("old") && d.penne_passwords.contains_key("fresh"));
     }
 }

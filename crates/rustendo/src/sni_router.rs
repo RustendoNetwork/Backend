@@ -2,7 +2,10 @@
 //! ClientHello, and pipes the still-encrypted stream to the matching backend. Lets several
 //! services (NEX auth servers, dauth, BaaS, cloud saves) share one public :443.
 
-use crate::util::{env, env_opt};
+use crate::{
+    net::{ConnLimits, parse_nets},
+    util::{env, env_opt},
+};
 use anyhow::{Context, bail};
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -36,12 +39,17 @@ api-lp1.frs.srv.nintendo.net=127.0.0.1:8002,\
 *.five.nintendo.net=127.0.0.1:8002,\
 capi.lp1.op2.nintendo.net=127.0.0.1:8002";
 
+const MAX_CONNECTIONS: usize = 8192;
+const MAX_CONNECTIONS_PER_CLIENT: usize = 64;
+
 pub async fn run() -> anyhow::Result<()> {
     let listen = env("SNI_LISTEN", "[::]:443");
     let routes = Arc::new(parse_routes(&env("SNI_ROUTES", DEFAULT_ROUTES)));
     let fallback: Arc<Option<String>> = Arc::new(env_opt("SNI_DEFAULT_BACKEND"));
+    let exempt = parse_nets("SNI_EXEMPT_IPS", &env("SNI_EXEMPT_IPS", ""))?;
+    let limits = ConnLimits::new("sni-router", MAX_CONNECTIONS, MAX_CONNECTIONS_PER_CLIENT, exempt);
     let listener = crate::util::bind_tcp(&listen)?;
-    tracing::info!("sni-router listening on {listen}, {} routes", routes.len());
+    tracing::info!("sni-router listening on {listen}, {} routes, cap {MAX_CONNECTIONS} ({MAX_CONNECTIONS_PER_CLIENT} per client)", routes.len());
     loop {
         let (sock, peer) = match listener.accept().await {
             Ok(c) => c,
@@ -52,8 +60,10 @@ pub async fn run() -> anyhow::Result<()> {
                 continue;
             }
         };
+        let Some(permit) = limits.try_acquire(peer.ip()) else { continue };
         let (routes, fallback) = (routes.clone(), fallback.clone());
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(e) = handle(sock, &routes, fallback.as_deref()).await {
                 tracing::debug!("sni-router {peer}: {e:#}");
             }

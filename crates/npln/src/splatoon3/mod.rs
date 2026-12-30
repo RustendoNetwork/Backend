@@ -70,14 +70,18 @@ fn uuid() -> String {
     [&h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]].join("-")
 }
 
-/// Whether a call is Splatoon 3's: by its tenant header or host, else by the token it carries.
+/// Whether a call is Splatoon 3's: by the session its Gamesync token is for, whatever its headers say, else by its
+/// tenant header or host, else by the token it carries.
 pub fn ours(parts: &Parts) -> bool {
     let h = &parts.headers;
+    let bearer = gamesync::bearer(header(h, "authorization").unwrap_or_default());
+    if let Some(ours) = gamesync::of_room(bearer) {
+        return ours;
+    }
     if let Some(t) = header(h, "npln-tenant-id") {
         return t.trim_start_matches("tenants/") == TENANT;
     }
     let host = parts.uri.authority().map(|a| a.as_str()).or_else(|| header(h, "host")).unwrap_or_default();
-    let bearer = gamesync::bearer(header(h, "authorization").unwrap_or_default());
     host.starts_with(TENANT) || caller(bearer).is_some() || token::verify(bearer, token::SESSION).is_some()
 }
 
@@ -408,7 +412,7 @@ fn unary(call: &str, request: &[u8], uid: &str) -> Option<Answer> {
         "ugcstore.v1.Ugcstore" => match method {
             "GetDocument" => Some(store::get_document(request)),
             "CommitDocuments" => Some(store::commit(request, uid)),
-            "IssueUploadUri" => Some(Ok(ugc::issue_upload_uri(uid))),
+            "IssueUploadUri" => Some(Ok(ugc::issue_upload_uri(TENANT, uid))),
             "IssueAttachmentUri" => Some(store::attachment_uri(request)),
             _ => None,
         },

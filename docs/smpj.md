@@ -28,6 +28,9 @@ README's credits).
 
 - **Sign-in** (`Auth`): `CreateUser`, `IssueToken`, `RefreshToken` and `IssuePrearrangedUserToken` take the account's id
   token. Going online a second time, the game sent the token with other bytes after it. The server ignores them.
+- **Tokens** are signed, and each is for one game: the server takes the player and the game from the token, not from the
+  headers. A call without a valid one is refused (`UNAUTHENTICATED`), except signing in and what a game may ask before
+  that. The game sends the refresh token (field 2 of the token message) on its calls, so that one must be accepted too.
 - **Profile** (`Ugcstore`): one private document per player, with its attachment inside the commit. Documents are kept
   apart from other games'.
 - **Rankings** (`LeaderboardService`): one category per minigame, `Minigame_xxxxxxxx`. The highest score is best: for
@@ -48,4 +51,4 @@ README's credits).
 - There is no relay: port 3479 answers only STUN. Players behind a strict NAT may not reach each other.
 - A search for some users' rooms lists them without checking that they are friends.
 - Transactions in `Gamesync` do not check whether what they read has changed since.
-- Tokens name their user and are not signed, as for the other NPLN game. Do not treat them as proof of who a player is.
+- Renewing a token: no renewal was seen yet. It needs more than an hour online.

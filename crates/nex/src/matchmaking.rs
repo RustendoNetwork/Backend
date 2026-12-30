@@ -704,6 +704,17 @@ impl Entry {
     }
 }
 
+/// Public summary of a live matchmaking session for lobby tracking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LobbySnapshot {
+    pub gid: u32,
+    pub host_pid: u64,
+    pub members: Vec<u64>,
+    pub max_players: u32,
+    pub joinable: bool,
+    pub code: Option<String>,
+}
+
 /// All live sessions on one secure server.
 #[derive(Default)]
 pub struct Matchmaker {
@@ -754,6 +765,33 @@ impl Matchmaker {
 
     pub fn get(&self, gid: u32) -> Option<&Entry> {
         self.sessions.get(&gid)
+    }
+
+    /// Snapshots of all live sessions, oldest first, for lobby reporting.
+    pub fn lobby_snapshots(&self) -> Vec<LobbySnapshot> {
+        self.oldest_first()
+            .into_iter()
+            .map(|(gid, e)| {
+                let s = &e.session;
+                let max_players = u32::from(s.gathering.max_participants);
+                let joinable = s.open_participation && (e.participants.len() as u32) < max_players;
+                let code = if let Some(c) = e.room_code {
+                    Some(c.to_string())
+                } else if !s.codeword.is_empty() && s.codeword.chars().count() <= 32 && !s.codeword.chars().any(char::is_control) {
+                    Some(s.codeword.clone())
+                } else {
+                    None
+                };
+                LobbySnapshot {
+                    gid: *gid,
+                    host_pid: s.gathering.host_pid,
+                    members: e.participants.clone(),
+                    max_players,
+                    joinable,
+                    code,
+                }
+            })
+            .collect()
     }
 
     /// The Room ID of `gid` for `pid`, who must be in it; made on first ask, kept while the session lives.
@@ -1430,5 +1468,48 @@ pub(crate) mod tests {
         assert_eq!(JoinParam::read(&mut r).unwrap(), join);
         assert_eq!(AutoParam::read(&mut r).unwrap(), auto);
         assert!(r.remaining().is_empty());
+    }
+
+    #[test]
+    fn lobby_snapshots_capture_room_state_and_codes() {
+        let mut m = Matchmaker::default();
+        let mut first = session(2, 1, vec![]);
+        first.codeword = "86QF1".into();
+        let gid1 = m.create(10, first, vec![]).unwrap().gathering.id;
+        m.join(gid1, 11, "", "").unwrap();
+
+        let gid2 = m.create(20, session(8, 2, vec![]), vec![]).unwrap().gathering.id;
+        let room_code = m.room_code(gid2, 20).unwrap();
+
+        let snaps = m.lobby_snapshots();
+        assert_eq!(snaps.len(), 2);
+        assert_eq!(
+            snaps[0],
+            LobbySnapshot {
+                gid: gid1,
+                host_pid: 10,
+                members: vec![10, 11],
+                max_players: 2,
+                joinable: false,
+                code: Some("86QF1".into()),
+            }
+        );
+        assert_eq!(
+            snaps[1],
+            LobbySnapshot {
+                gid: gid2,
+                host_pid: 20,
+                members: vec![20],
+                max_players: 8,
+                joinable: true,
+                code: Some(room_code.to_string()),
+            }
+        );
+
+        m.leave(gid1, 10);
+        let after = m.lobby_snapshots();
+        assert_eq!(after[0].host_pid, 11);
+        assert_eq!(after[0].members, vec![11]);
+        assert!(after[0].joinable);
     }
 }

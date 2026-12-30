@@ -8,7 +8,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use rsa::{
     RsaPrivateKey, RsaPublicKey,
     pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding},
-    traits::PublicKeyParts,
+    traits::{PrivateKeyParts, PublicKeyParts},
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -17,6 +17,8 @@ pub struct Keys {
     enc: EncodingKey,
     dec: DecodingKey,
     kid: String,
+    /// For [`Keys::derive`]: the private half of the key.
+    secret: Vec<u8>,
     pub jwks: serde_json::Value,
 }
 
@@ -66,7 +68,8 @@ impl Keys {
         } else {
             Self::generate(path)?
         };
-        let public = RsaPublicKey::from(&RsaPrivateKey::from_pkcs8_pem(&pem)?);
+        let private = RsaPrivateKey::from_pkcs8_pem(&pem)?;
+        let public = RsaPublicKey::from(&private);
         let n = URL_SAFE_NO_PAD.encode(public.n().to_bytes_be());
         let e = URL_SAFE_NO_PAD.encode(public.e().to_bytes_be());
         let kid = n[..16].to_string();
@@ -77,6 +80,7 @@ impl Keys {
                 "keys": [{ "kty": "RSA", "alg": "RS256", "use": "sig", "kid": kid, "n": n, "e": e }]
             }),
             kid,
+            secret: private.d().to_bytes_be(),
         })
     }
 
@@ -103,6 +107,14 @@ impl Keys {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(std::fs::read_to_string(path)?),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// A secret only the holder of this key can work out for `value`; another `purpose` gives another one.
+    pub fn derive(&self, purpose: &str, value: &str) -> [u8; 32] {
+        use hmac::Mac;
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.secret).expect("HMAC takes a key of any length");
+        mac.update(format!("{purpose}\0{value}").as_bytes());
+        mac.finalize().into_bytes().into()
     }
 
     /// Signs RS256 with `kid`, and `jku` when given (some titles fetch the JWK Set from it).
@@ -159,7 +171,10 @@ mod tests {
         assert!(keys.verify(&t, "baas_access").is_none());
         assert!(keys.verify(&format!("{t}x"), "id_token").is_none());
         // Reloading the saved key gives the same public key.
-        assert_eq!(Keys::from_file(&path).unwrap().jwks, keys.jwks);
+        let again = Keys::from_file(&path).unwrap();
+        assert_eq!(again.jwks, keys.jwks);
+        assert_eq!(again.derive("a", "x"), keys.derive("a", "x"));
+        assert!(keys.derive("a", "x") != keys.derive("b", "x") && keys.derive("a", "x") != keys.derive("a", "y"));
     }
 
     // sign_value signs a foreign-issuer token (the NA id_token carries iss=accounts.nintendo.com

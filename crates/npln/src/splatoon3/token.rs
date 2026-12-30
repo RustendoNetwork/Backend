@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 
 /// How long access and session tokens last; the game refreshes before that.
 pub const TTL: u64 = 8 * 3600;
-const REFRESH_TTL: u64 = 30 * 24 * 3600;
+pub const REFRESH_TTL: u64 = 30 * 24 * 3600;
 pub const DELEGATION_TTL: u64 = 600;
 
 /// `iss` keeps one kind of token from standing in for another.
@@ -33,12 +33,14 @@ fn key() -> &'static Key {
     KEY.get_or_init(|| {
         let rng = ring::rand::SystemRandom::new();
         let path = super::store::dir().join("signing_key.der");
-        let der = std::fs::read(&path).unwrap_or_else(|_| {
+        let der = std::fs::read(&path).unwrap_or_else(|e| {
+            // a key that is there but cannot be read is not replaced: every token it signed would stop working
+            assert!(e.kind() == std::io::ErrorKind::NotFound, "{} cannot be read: {e}", path.display());
             let new = EcdsaKeyPair::generate_pkcs8(&SIGNING, &rng).expect("system randomness");
             // Linked into place in full: another process starting now must not read half a key.
             let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
             let kept = std::fs::create_dir_all(super::store::dir())
-                .and_then(|_| std::fs::write(&tmp, new.as_ref()))
+                .and_then(|_| write_private(&tmp, new.as_ref()))
                 .and_then(|_| std::fs::hard_link(&tmp, &path));
             let _ = std::fs::remove_file(&tmp);
             match kept {
@@ -57,12 +59,29 @@ fn key() -> &'static Key {
     })
 }
 
+/// Writes a new file only its owner can read (on Unix).
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    let _ = std::fs::remove_file(path); // one left by a crash may be readable by others
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::io::Write::write_all(&mut options.open(path)?, bytes)
+}
+
 fn sign(mut header: Json, claims: &Json) -> String {
     header["alg"] = json!("ES256");
     header["kid"] = json!(key().kid);
     let body = format!("{}.{}", B64.encode(header.to_string()), B64.encode(claims.to_string()));
     let sig = key().pair.sign(&ring::rand::SystemRandom::new(), body.as_bytes()).expect("system randomness");
     format!("{body}.{}", B64.encode(sig.as_ref()))
+}
+
+/// A plain token for `uid`: the other games' (auth.rs), which read nothing in it. `iss` must be none of the above;
+/// `aud` is the one thing it is good for, a tenant or a game session.
+pub fn plain(iss: &str, uid: &str, aud: &str, ttl: u64) -> String {
+    let t = now();
+    sign(json!({}), &json!({ "aud": aud, "exp": t + ttl, "iat": t, "iss": iss, "sub": uid }))
 }
 
 /// The claims of a token this server signed as `iss` and that has not expired.

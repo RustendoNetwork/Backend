@@ -3,7 +3,7 @@
 //! | Route | Who | Answer |
 //! |---|---|---|
 //! | `POST /internal/met` `{title_id, players: [pid or "baas id"]}` | game servers | 204; each of them met all the others |
-//! | `GET /api/recent-players` | website, or an app with friends | `{players: [{pid, username, avatar, badge, title_id, met}]}`, latest first |
+//! | `GET /api/recent-players` | website, or an app with friends | `{players: [{pid, baas_id, npln_account_id, username, avatar, badge, title_id, met}]}`, latest first |
 //!
 //! No friend codes: a player met is asked by pid (`Data::knows`), and such a request shows neither side's code.
 
@@ -93,7 +93,7 @@ async fn recent_players(State(app): S, headers: HeaderMap) -> ApiResult<Json<Val
             .filter(|m| shown(m.pid))
             .filter_map(|m| Some((m, d.accounts.get(&m.pid)?)))
             .map(|(m, a)| {
-                json!({ "pid": a.pid, "username": a.username, "avatar": a.avatar, "badge": manage::is_admin(&app, a).then_some("admin"),
+                json!({ "pid": a.pid, "baas_id": a.baas_id, "npln_account_id": a.baas_id, "username": a.username, "avatar": a.avatar, "badge": manage::is_admin(&app, a).then_some("admin"), "role": roles::shown(&app, a),
                         "title_id": m.title_id, "met": m.at })
             })
             .collect()

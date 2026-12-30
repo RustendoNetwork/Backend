@@ -127,4 +127,23 @@ mod tests {
         assert!(got[0].ends_with(r#"{"title_id":"0100000000010000"}"#));
         assert!(got[1].ends_with(r#"{"left":"0100000000010000","title_id":null}"#), "{}", got[1]);
     }
+
+    #[tokio::test]
+    async fn sends_met_post() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap();
+            s.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        let body = serde_json::json!({ "title_id": "0100152000022000", "players": [1_000_001u64, 1_000_002u64] }).to_string();
+        request(&host, "k3y", "POST", "/internal/met", &body).await.unwrap();
+        let got = server.await.unwrap();
+        assert!(got.starts_with("POST /internal/met HTTP/1.1\r\n"), "{got}");
+        assert!(got.contains("X-Internal-Key: k3y\r\n"), "{got}");
+        assert!(got.ends_with(&body), "{got}");
+    }
 }

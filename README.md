@@ -93,11 +93,11 @@ Apps (`Authorization: Bearer <access token>`):
 | GET  | `/api/game/id-token` | `{id_token, expires_in, nickname}` for game servers |
 | GET/POST | `/api/nex-token` | `{nex_token, pid, username, friend_code, npln_account_id, expires_in}` |
 | GET  | `/api/developers/network-config[?game=mk8dx]` | `{server_host, nat_host, ca_pem}` |
-| GET  | `/api/my-lobby` | `{in_lobby: false}` (game servers do not report lobbies yet) |
+| GET  | `/api/my-lobby` | `{in_lobby: false}` or `{in_lobby: true, lobby_id, title_id, host_pid, is_host, players, max_players, joinable, code?, members: [{pid, username}]}`, from the game servers' lobby syncs |
 | GET  | `/api/tls-pins` | no token: the base64 SHA-256 of the game servers' public key (`ACCOUNT_CERT_FILE`), for clients that pin it |
 | GET  | `/api/online-status` | with the id_token: `{allow, reason}` |
-| POST | `/api/presence` | `{status, app_id}` every minute while playing |
-| GET/POST | `/api/friends` | list (with `receive_requests`); `{friend_code}`, or `{pid}` of a player on one of your lists, sends a request |
+| POST | `/api/presence` | `{status, app_id?, description?, app_field?}` every minute while playing: `status` 0 offline, 1 online, 2 in an online play session; `description` UTF-8, at most 64 bytes (control characters stripped); `app_field` standard base64, at most 192 bytes decoded (400 when invalid or too long) |
+| GET/POST | `/api/friends` | list (with `receive_requests`; each friend's `presence: {status, app_id, description, app_field, updated_at}`, shown only to friends their privacy settings and blocks allow); `{friend_code}`, or `{pid}` of a player on one of your lists, sends a request |
 | POST | `/api/friends/{accept,remove,decline}` | `{friend_code}` or `{pid}` |
 | POST | `/api/friends/block`, `/api/friends/unblock` | `{friend_code}` or `{pid}`: a block also ends the friendship and any request; they are not told. Up to 300 |
 | GET  | `/api/friends/blocked` | `{blocked: [{pid, username, npln_account_id, avatar, badge}]}` |
@@ -111,7 +111,9 @@ Apps (`Authorization: Bearer <access token>`):
 Game servers (`X-Internal-Key: $RUSTENDO_INTERNAL_KEY`) also use `GET /internal/blocks` ->
 `{blocks: [[pid who blocks, pid who is blocked]]}` and `GET /internal/blocks/baas` (the same by
 `baas_id`), which nex-secure and npln ask every 10 s so automatic matchmaking keeps such pairs
-apart, and `POST /internal/met` `{title_id, players: [pid or "baas id"]}` for "players you met".
+apart, `POST /internal/met` `{title_id, players: [pid or "baas id"]}` for "players you met", and
+`POST /internal/lobbies/sync` `{source, lobbies: [{lobby_id, title_id, host_pid?, host_baas?, members: [pid or "baas id"],
+max_players, joinable, created?, code?}]}` (204), which replaces that server's live lobbies; they expire after 90 s.
 
 ## Configuration
 
@@ -125,6 +127,8 @@ All settings are environment variables.
 | `RUSTENDO_INTERNAL_KEY` | unset (internal API off) | Shared secret for `/internal/*`; game servers need the same value |
 | `ACCOUNT_LISTEN` / `ACCOUNT_WEB_LISTEN` | `[::]:8002` / `127.0.0.1:8080` | BaaS listener; page and app API listener |
 | `ACCOUNT_SECURE_COOKIE` | `false` | `true` when the page is served over HTTPS |
+| `ACCOUNT_TRUSTED_PROXIES` | `127.0.0.1,::1` | IPs or CIDR networks whose `X-Forwarded-For` names the client (for the per-client limits); `none` trusts none. Requests from them that name no client (consoles through the SNI router without nginx) skip the console limits, as everyone would share one |
+| `SNI_EXEMPT_IPS` | unset | IPs or CIDR networks of public proxies in front of the SNI router, which allows other clients 64 connections each (an IPv6 /64 is one client). Private and loopback addresses are always exempt |
 | `DAUTH_LISTEN`, `SCSI_LISTEN`, `NNCS_LISTEN`, `SNI_LISTEN` / `SNI_ROUTES` | see above | Listen addresses and SNI routes (`host=backend,*.domain=backend`) |
 | `{DAUTH,ACCOUNT,SCSI}_CERT_FILE` / `_KEY_FILE` | unset | Turns on TLS for that service (needed behind `sni-router`) |
 | `NEX_ACCOUNT_URL` | `http://127.0.0.1:8080` | Account service for game servers (presence, reports, account checks) |
@@ -188,6 +192,8 @@ See [docs/ssbu.md](docs/ssbu.md).
   open it to others, put it behind HTTPS and set `ACCOUNT_SECURE_COOKIE=true`.
 - Keep `/internal/*`, `RUSTENDO_INTERNAL_KEY`, the signing key and `ca.key` private.
 - Passwords are hashed with Argon2id; each account allows 10 wrong passwords per 15 minutes.
+  Sign-in is limited to 10 tries per client (an IPv6 /64) per minute, console endpoints to 300,
+  and new console device accounts to 20.
   Session and app tokens are stored as SHA-256 hashes.
 - There is no admin panel: to ban or lock an account, set `banned` / `locked` on it in the
   `accounts.json` document in `rustendo.db` while the service is stopped.

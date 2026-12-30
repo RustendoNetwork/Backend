@@ -496,7 +496,7 @@ pub fn commit(request: &[u8], uid: &str) -> Answer {
                     }
                     4 => dropped.extend(p.attachments.remove(&path)),
                     5 => {
-                        let blob = ugc::uploaded(&pb::string(op, 2), uid).ok_or(Fail::Status(PERMISSION_DENIED, "invalid upload"))?;
+                        let blob = ugc::uploaded(&pb::string(op, 2), super::TENANT, uid).ok_or(Fail::Status(PERMISSION_DENIED, "invalid upload"))?;
                         dropped.extend(p.attachments.insert(path, blob));
                     }
                     6 => {

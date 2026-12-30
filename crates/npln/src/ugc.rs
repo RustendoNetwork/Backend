@@ -105,6 +105,7 @@ struct Doc {
 }
 
 struct Upload {
+    tenant: String,
     owner: String,
     bytes: Vec<u8>,
     done: bool,
@@ -155,16 +156,25 @@ fn save(s: &Store) {
     save_json(FILE, &Json::Object(docs));
 }
 
-/// One key per document, whatever form its name comes in: `tenants/<t>/documents/<path>`, `tenants/<t>/<path>` or
-/// `<path>`. Super Mario Party Jamboree's keys start with its tenant, so the two games' documents stay apart.
-fn key(tenant: &str, name: &str) -> String {
+/// A document's path, `users/<uid>/<collection>/…`, whatever form its name comes in: `tenants/<t>/documents/<path>`,
+/// `tenants/<t>/<path>` or `<path>`. None for another tenant's, or one under no player.
+fn path<'a>(tenant: &str, name: &'a str) -> Option<&'a str> {
     let name = name.trim_matches('/');
-    let path = match (name.split_once("/documents/"), name.strip_prefix("tenants/")) {
-        (Some((_, rest)), _) => rest,
-        (None, Some(rest)) => rest.split_once('/').map_or(rest, |(_, p)| p),
-        (None, None) => name,
+    let path = match name.strip_prefix("tenants/") {
+        Some(rest) => {
+            let (_, path) = rest.split_once('/').filter(|(t, _)| *t == "current" || *t == tenant)?;
+            path.strip_prefix("documents/").unwrap_or(path)
+        }
+        None => name,
     };
-    if tenant == crate::JAMBOREE { format!("{tenant}/{path}") } else { path.to_owned() }
+    path.starts_with("users/").then_some(path)
+}
+
+/// One key per document. It starts with the game's tenant, so games' documents stay apart; Mario Kart World's, stored
+/// before there were others, have none.
+fn key(tenant: &str, name: &str) -> Option<String> {
+    let path = path(tenant, name)?;
+    Some(if tenant == crate::MARIO_KART_WORLD { path.to_owned() } else { format!("{tenant}/{path}") })
 }
 
 fn blob_path(upload: &str) -> PathBuf {
@@ -189,11 +199,18 @@ pub(crate) fn remove_blobs(blobs: &[String]) {
     }
 }
 
+impl Upload {
+    /// Whether it is this player's in this game, and whole.
+    fn ready(&self, tenant: &str, uid: &str) -> bool {
+        self.done && self.owner == uid && self.tenant == tenant
+    }
+}
+
 /// The blob a finished upload of this player left, taken once.
-pub(crate) fn uploaded(link: &str, uid: &str) -> Option<String> {
+pub(crate) fn uploaded(link: &str, tenant: &str, uid: &str) -> Option<String> {
     let t = link.rsplit('/').next()?;
     with(|s| {
-        s.uploads.get(t).filter(|u| u.done && u.owner == uid)?;
+        s.uploads.get(t).filter(|u| u.ready(tenant, uid))?;
         s.uploads.remove(t);
         Some(t.to_owned())
     })
@@ -232,20 +249,51 @@ fn merge(old: &[u8], new: &mapvalue::Map) -> Vec<u8> {
 }
 
 /// IssueUploadUri: a new upload link for the caller.
-pub fn issue_upload_uri(uid: &str) -> Vec<u8> {
+pub fn issue_upload_uri(tenant: &str, uid: &str) -> Vec<u8> {
     let t = token();
     with(|s| {
         let now = pb::now();
         s.uploads.retain(|_, u| now.saturating_sub(u.issued) < UPLOAD_SECONDS);
-        s.uploads.insert(t.clone(), Upload { owner: uid.to_owned(), bytes: Vec::new(), done: false, issued: now });
+        s.uploads.insert(t.clone(), Upload { tenant: tenant.to_owned(), owner: uid.to_owned(), bytes: Vec::new(), done: false, issued: now });
     });
     tracing::info!("npln ugc: upload link for {uid}");
     Out::new().str(1, &format!("https://{}{HTTP_PREFIX}u/{t}", host())).0
 }
 
-/// CommitDocuments: applies each write; one WriteResult per write.
-pub fn commit_documents(request: &[u8], tenant: &str, uid: &str) -> Vec<u8> {
+/// The document a write's operation names (`case` is the write's field).
+fn target(case: u64, op: &[u8]) -> String {
+    match case {
+        1 => pb::string(pb::first(op, 1).unwrap_or_default(), 1),
+        6 => strings(op).into_iter().find(|n| n.contains('/')).unwrap_or_default(),
+        _ => pb::string(op, 1),
+    }
+}
+
+/// Whether the document is under the player's own `users/<uid>/`. `publicItems` alone names none: a ban on ghosts and
+/// the admin tools go by `publicItems/<item>`.
+fn owns(tenant: &str, name: &str, uid: &str) -> bool {
+    let mut parts = path(tenant, name).unwrap_or_default().split('/').skip(1);
+    !uid.is_empty() && parts.next() == Some(uid) && parts.next().is_some_and(|c| c != "publicItems" || parts.next().is_some())
+}
+
+/// The document as `uid` may see it: of another player's only `publicItems`, the rest are as good as missing.
+fn visible<'a>(s: &'a Store, tenant: &str, name: &str, uid: &str) -> Option<&'a Doc> {
+    let public = path(tenant, name)?.split('/').nth(2) == Some("publicItems");
+    s.docs.get(&key(tenant, name)?).filter(|_| public || owns(tenant, name, uid))
+}
+
+/// CommitDocuments: applies each write; one WriteResult per write. None, with nothing applied, when one of them is to
+/// a document that is not the caller's.
+pub fn commit_documents(request: &[u8], tenant: &str, uid: &str) -> Option<Vec<u8>> {
     let now = pb::now();
+    for w in pb::all(request, 2) {
+        let Some((case, Val::Len(op))) = pb::decode(w).unwrap_or_default().into_iter().next() else { continue };
+        let name = target(case, op);
+        if !owns(tenant, &name, uid) {
+            tracing::warn!("npln ugc: {uid} may not write {name:?}");
+            return None;
+        }
+    }
     let mut reply = Out::new();
     with(|s| {
         for w in pb::all(request, 2) {
@@ -254,7 +302,7 @@ pub fn commit_documents(request: &[u8], tenant: &str, uid: &str) -> Vec<u8> {
         }
         save(s);
     });
-    reply.msg(2, &pb::seconds(now)).0
+    Some(reply.msg(2, &pb::seconds(now)).0)
 }
 
 fn apply(s: &mut Store, write: &[u8], tenant: &str, uid: &str, now: u64) {
@@ -262,8 +310,10 @@ fn apply(s: &mut Store, write: &[u8], tenant: &str, uid: &str, now: u64) {
         tracing::warn!("npln ugc: a write that is not one: {}", crate::protobuf_fields(write));
         return;
     };
+    // commit_documents took the caller's own documents only, so each has a key
+    let Some(key) = key(tenant, &target(case, op)) else { return };
     let upsert = |s: &mut Store, name: &str, fields: Option<&[u8]>, entries: &mapvalue::Map| {
-        let doc = s.docs.entry(key(tenant, name)).or_insert_with(|| Doc { name: name.to_owned(), created: now, ..Doc::default() });
+        let doc = s.docs.entry(key.clone()).or_insert_with(|| Doc { name: name.to_owned(), created: now, ..Doc::default() });
         doc.updated = now;
         match fields {
             Some(f) if doc.fields.is_empty() => doc.fields = f.to_vec(),
@@ -277,30 +327,30 @@ fn apply(s: &mut Store, write: &[u8], tenant: &str, uid: &str, now: u64) {
     match case {
         1 => {
             let doc = pb::first(op, 1).unwrap_or_default();
-            let name = pb::string(doc, 1);
+            let name = target(case, op);
             tracing::info!("npln ugc: {uid} writes {name}");
             upsert(s, &name, pb::first(doc, 2), &mapvalue::Map::new());
         }
         2 => {
             let name = pb::string(op, 1);
             tracing::info!("npln ugc: {uid} deletes {name}");
-            remove(s, tenant, &name);
+            remove(s, &key);
         }
-        3 => set_attachment(s, op, tenant, uid, now),
+        3 => set_attachment(s, op, &key, uid, now),
         // Jamboree clears its profile's attachment before it ever had one: nothing to remove is fine.
         4 => {
             let name = pb::string(op, 1);
             tracing::info!("npln ugc: {uid} clears the attachment of {name}");
-            if let Some(d) = s.docs.get_mut(&key(tenant, &name)) {
+            if let Some(d) = s.docs.get_mut(&key) {
                 for t in std::mem::take(&mut d.attachments).into_values() {
                     let _ = std::fs::remove_file(blob_path(&t));
                 }
                 d.updated = now;
             }
         }
-        5 => attach(s, op, tenant, uid, now),
+        5 => attach(s, op, &key, tenant, uid, now),
         6 => {
-            let name = strings(op).into_iter().find(|n| n.contains('/')).unwrap_or_default();
+            let name = target(case, op);
             let entries: mapvalue::Map = pb::decode(op)
                 .unwrap_or_default()
                 .into_iter()
@@ -314,17 +364,15 @@ fn apply(s: &mut Store, write: &[u8], tenant: &str, uid: &str, now: u64) {
                 })
                 .collect();
             tracing::info!("npln ugc: {uid} sets {} fields of {name}", entries.len());
-            if !name.is_empty() {
-                upsert(s, &name, None, &entries);
-            }
+            upsert(s, &name, None, &entries);
         }
         _ => tracing::info!("npln ugc: write {case} not handled yet: {}", crate::protobuf_fields(op)),
     }
 }
 
 /// Removes a document and its attachments' bytes; false when there is no such document.
-fn remove(s: &mut Store, tenant: &str, name: &str) -> bool {
-    let Some(d) = s.docs.remove(&key(tenant, name)) else { return false };
+fn remove(s: &mut Store, key: &str) -> bool {
+    let Some(d) = s.docs.remove(key) else { return false };
     for t in d.attachments.values() {
         let _ = std::fs::remove_file(blob_path(t));
     }
@@ -335,7 +383,7 @@ fn remove(s: &mut Store, tenant: &str, name: &str) -> bool {
 /// `[{path, user, fields, created, updated, size}]`, size the attachment bytes stored (null: none uploaded).
 pub(crate) fn admin_ghosts() -> Json {
     with(|s| {
-        let mut ghosts: Vec<(&String, &Doc)> = s.docs.iter().filter(|(k, _)| k.starts_with("users/") && k.contains("/publicItems/")).collect();
+        let mut ghosts: Vec<(&String, &Doc)> = s.docs.iter().filter(|(k, _)| k.starts_with("users/") && k.split('/').nth(2) == Some("publicItems")).collect();
         ghosts.sort_by(|a, b| b.1.updated.cmp(&a.1.updated).then(a.0.cmp(b.0)));
         let ghosts = ghosts.into_iter().map(|(k, d)| {
             let sizes: Vec<u64> = d.attachments.values().filter_map(|t| std::fs::metadata(blob_path(t)).ok()).map(|m| m.len()).collect();
@@ -352,10 +400,14 @@ pub(crate) fn admin_ghosts() -> Json {
     })
 }
 
-/// Deletes a ghost (any document) and its bytes for an admin; false when there is no such document.
-pub(crate) fn admin_delete(name: &str) -> bool {
+/// Deletes one of Mario Kart World's ghosts and its bytes for an admin, `of` this player alone when one is given (a
+/// score's `ugc_path` is what its player sent); false when there is no such ghost.
+pub(crate) fn admin_delete(name: &str, of: Option<&str>) -> bool {
+    let game = crate::MARIO_KART_WORLD;
+    let ghost = path(game, name).is_some_and(|p| p.split('/').nth(2) == Some("publicItems"));
+    let Some(key) = key(game, name).filter(|_| ghost && of.is_none_or(|uid| owns(game, name, uid))) else { return false };
     with(|s| {
-        let gone = remove(s, "", name);
+        let gone = remove(s, &key);
         if gone {
             save(s);
         }
@@ -364,27 +416,31 @@ pub(crate) fn admin_delete(name: &str) -> bool {
 }
 
 /// Write 5: the document's attachment is the bytes of an upload: the one whose link a field names, else the
-/// caller's latest upload link (the game asks for the link, uploads, then commits).
-fn attach(s: &mut Store, op: &[u8], tenant: &str, uid: &str, now: u64) {
+/// caller's latest finished one (the game asks for the link, uploads, then commits). An upload is taken once.
+fn attach(s: &mut Store, op: &[u8], key: &str, tenant: &str, uid: &str, now: u64) {
     let name = pb::string(op, 1);
     let attachment = Some(pb::string(op, 3)).filter(|a| !a.is_empty()).unwrap_or_else(|| "data".into());
     let named = strings(op).into_iter().find_map(|v| {
         let t = v.rsplit_once(&format!("{HTTP_PREFIX}u/")).map_or(v.as_str(), |(_, t)| t).to_owned();
-        s.uploads.contains_key(&t).then_some(t)
+        s.uploads.get(&t).is_some_and(|u| u.ready(tenant, uid)).then_some(t)
     });
-    let latest = || s.uploads.iter().filter(|(_, u)| u.owner == uid).max_by_key(|(_, u)| u.issued).map(|(t, _)| t.clone());
+    let latest = || s.uploads.iter().filter(|(_, u)| u.ready(tenant, uid)).max_by_key(|(_, u)| u.issued).map(|(t, _)| t.clone());
     let Some(upload) = named.or_else(latest) else {
-        tracing::warn!("npln ugc: {uid} attaches {attachment} to {name} with no upload");
+        tracing::warn!("npln ugc: {uid} attaches {attachment} to {name} with no finished upload");
         return;
     };
     tracing::info!("npln ugc: {uid} attaches {attachment} to {name}");
-    let doc = s.docs.entry(key(tenant, &name)).or_insert_with(|| Doc { name: name.clone(), created: now, ..Doc::default() });
+    let doc = s.docs.entry(key.to_owned()).or_insert_with(|| Doc { name: name.clone(), created: now, ..Doc::default() });
     doc.updated = now;
-    doc.attachments.insert(attachment, upload);
+    let old = doc.attachments.insert(attachment, upload.clone());
+    s.uploads.remove(&upload);
+    if let Some(old) = old {
+        let _ = std::fs::remove_file(blob_path(&old));
+    }
 }
 
 /// Write 3: the attachment's bytes inside the write itself {1 document name, 2 bytes, 3 exists, 4 MIME type}.
-fn set_attachment(s: &mut Store, op: &[u8], tenant: &str, uid: &str, now: u64) {
+fn set_attachment(s: &mut Store, op: &[u8], key: &str, uid: &str, now: u64) {
     let (name, body) = (pb::string(op, 1), pb::first(op, 2).unwrap_or_default());
     let t = token();
     let stored = std::fs::create_dir_all(dir().join("blobs")).and_then(|_| std::fs::write(blob_path(&t), body));
@@ -393,7 +449,7 @@ fn set_attachment(s: &mut Store, op: &[u8], tenant: &str, uid: &str, now: u64) {
         return;
     }
     tracing::info!("npln ugc: {uid} attaches {} B to {name}", body.len());
-    let doc = s.docs.entry(key(tenant, &name)).or_insert_with(|| Doc { name: name.clone(), created: now, ..Doc::default() });
+    let doc = s.docs.entry(key.to_owned()).or_insert_with(|| Doc { name: name.clone(), created: now, ..Doc::default() });
     doc.updated = now;
     if let Some(old) = doc.attachments.insert("data".into(), t) {
         let _ = std::fs::remove_file(blob_path(&old));
@@ -409,24 +465,24 @@ fn document(d: &Doc, name: &str) -> Out {
 }
 
 /// GetDocument: the document, or None (NOT_FOUND).
-pub fn get_document(request: &[u8], tenant: &str) -> Option<Vec<u8>> {
+pub fn get_document(request: &[u8], tenant: &str, uid: &str) -> Option<Vec<u8>> {
     let name = pb::string(request, 1);
-    with(|s| s.docs.get(&key(tenant, &name)).map(|d| document(d, &name).0))
+    with(|s| visible(s, tenant, &name, uid).map(|d| document(d, &name).0))
 }
 
 /// BulkGetDocuments: one result per name, `1 Document` for a stored one and `missing` (2 name, 4 read time) for the
 /// rest; None when none is stored, which keeps the empty answer the profile read takes.
-pub fn bulk_get_documents(request: &[u8], tenant: &str) -> Option<Vec<Vec<u8>>> {
+pub fn bulk_get_documents(request: &[u8], tenant: &str, uid: &str) -> Option<Vec<Vec<u8>>> {
     let names: Vec<String> = pb::all(request, 2).into_iter().map(|n| String::from_utf8_lossy(n).into_owned()).collect();
     with(|s| {
-        if !names.iter().any(|n| s.docs.contains_key(&key(tenant, n))) {
+        if !names.iter().any(|n| visible(s, tenant, n, uid).is_some()) {
             return None;
         }
         let now = pb::seconds(pb::now());
         Some(
             names
                 .iter()
-                .map(|n| match s.docs.get(&key(tenant, n)) {
+                .map(|n| match visible(s, tenant, n, uid) {
                     Some(d) => Out::new().msg(1, &document(d, n)).0,
                     None => Out::new().str(2, n).msg(4, &now).0,
                 })
@@ -442,7 +498,7 @@ pub fn issue_attachment_uri(request: &[u8], tenant: &str, uid: &str) -> Option<V
     let link = with(|s| {
         let (doc, named) = asked.iter().find_map(|a| {
             let (doc, att) = a.split_once("/attachments/").map_or((a.as_str(), None), |(d, n)| (d, Some(n)));
-            s.docs.get(&key(tenant, doc)).map(|d| (d, att))
+            visible(s, tenant, doc, uid).map(|d| (d, att))
         })?;
         let upload = named
             .and_then(|n| doc.attachments.get(n))
@@ -509,7 +565,7 @@ fn put(upload: &str, range: Option<&str>, body: &[u8]) -> (StatusCode, Option<us
             }
             Some(ContentRange { span: None, total }) => total.filter(|t| *t == u.bytes.len()),
             Some(ContentRange { span: Some((a, b)), total }) => {
-                if a > u.bytes.len() || b - a + 1 != body.len() {
+                if a > u.bytes.len() || (b - a).checked_add(1) != Some(body.len()) {
                     // a gap or a body of another length: say what is stored, the client resends from there
                     return (StatusCode::PERMANENT_REDIRECT, Some(u.bytes.len()));
                 }
@@ -625,7 +681,7 @@ mod tests {
     fn a_ghost_goes_up_in_parts_and_comes_down() {
         let _g = test_lock();
         reset();
-        let t = upload_token(&issue_upload_uri("u-a"));
+        let t = upload_token(&issue_upload_uri("t-x", "u-a"));
         let ghost: Vec<u8> = (0..30u8).collect();
         assert_eq!(put(&t, Some("bytes */*"), b""), (StatusCode::PERMANENT_REDIRECT, Some(0)), "nothing stored yet");
         assert_eq!(put(&t, Some("bytes 0-9/*"), &ghost[..10]), (StatusCode::PERMANENT_REDIRECT, Some(10)));
@@ -639,11 +695,27 @@ mod tests {
         let fields = mapvalue::encode_map(&[("msec".to_owned(), mapvalue::Value::Int(90_000))].into_iter().collect());
         let set = Out::new().msg(1, &Out::new().msg(1, &Out::new().str(1, name).msg(2, &fields)));
         let att = Out::new().msg(5, &Out::new().str(1, name).str(3, "ghost"));
-        let reply = commit_documents(&Out::new().str(1, "tenants/current").msg(2, &set).msg(2, &att).0, "t-x", "u-a");
+        let reply = commit_documents(&Out::new().str(1, "tenants/current").msg(2, &set).msg(2, &att).0, "t-x", "u-a").expect("its own document");
         assert_eq!(pb::all(&reply, 1).len(), 2, "one result per write");
 
+        // the upload was taken: it cannot be attached again, and a new one replaces its bytes
+        let blob = || with(|s| s.docs[&key("t-x", name).unwrap()].attachments["ghost"].clone());
+        let again = || commit_documents(&Out::new().msg(2, &att).0, "t-x", "u-a").expect("its own document");
+        let first = blob();
+        again();
+        assert_eq!(blob(), first);
+        upload_token(&issue_upload_uri("t-x", "u-a")); // never sent
+        let elsewhere = upload_token(&issue_upload_uri("t-y", "u-a"));
+        put(&elsewhere, None, b"another game's");
+        again();
+        assert_eq!(blob(), first, "only a whole one of this game");
+        let t = upload_token(&issue_upload_uri("t-x", "u-a"));
+        put(&t, None, &ghost);
+        again();
+        assert!(blob() == t && !blob_path(&first).exists());
+
         // another player reads it by the path the score names
-        let doc = get_document(&Out::new().str(1, "users/u-a/publicItems/ghost1").0, "t-x").expect("the document");
+        let doc = get_document(&Out::new().str(1, "users/u-a/publicItems/ghost1").0, "t-x", "u-b").expect("the document");
         assert_eq!(mapvalue::map(pb::first(&doc, 2).unwrap())["msec"], mapvalue::Value::Int(90_000));
         let link = pb::string(&issue_attachment_uri(&Out::new().str(1, name).str(4, "ghost").0, "t-x", "u-b").unwrap(), 1);
         assert_eq!(get(link.rsplit('/').next().unwrap()), Some(ghost));
@@ -651,8 +723,8 @@ mod tests {
         assert!(issue_attachment_uri(&Out::new().str(1, "users/u-x/publicItems/none").0, "t-x", "u-b").is_none());
 
         // the profile read stays as it was while it names nothing stored
-        assert!(bulk_get_documents(&Out::new().str(1, "tenants/current").str(2, "tenants/current/documents/x").0, "t-x").is_none());
-        let both = bulk_get_documents(&Out::new().str(2, name).str(2, "tenants/current/documents/x").0, "t-x").unwrap();
+        assert!(bulk_get_documents(&Out::new().str(1, "tenants/current").str(2, "tenants/current/documents/x").0, "t-x", "u-b").is_none());
+        let both = bulk_get_documents(&Out::new().str(2, name).str(2, "tenants/current/documents/x").0, "t-x", "u-b").unwrap();
         assert!(pb::first(&both[0], 1).is_some() && pb::string(&both[1], 2).ends_with("/x"));
     }
 
@@ -663,31 +735,116 @@ mod tests {
         let name = "tenants/current/documents/users/u-a/profile/p";
         let commit = |case: u64, op: Out| commit_documents(&Out::new().msg(2, &Out::new().msg(case, &op)).0, "t-x", "u-a");
         commit(4, Out::new().str(1, name)); // nothing there yet
-        assert!(get_document(&Out::new().str(1, name).0, "t-x").is_none());
+        assert!(get_document(&Out::new().str(1, name).0, "t-x", "u-a").is_none());
         commit(3, Out::new().str(1, name).bytes(2, b"picture").str(4, "image/jpeg"));
-        let link = pb::string(&issue_attachment_uri(&Out::new().str(1, name).0, "t-x", "u-b").unwrap(), 1);
+        assert!(issue_attachment_uri(&Out::new().str(1, name).0, "t-x", "u-b").is_none(), "not a public item");
+        let link = pb::string(&issue_attachment_uri(&Out::new().str(1, name).0, "t-x", "u-a").unwrap(), 1);
         assert_eq!(get(link.rsplit('/').next().unwrap()), Some(b"picture".to_vec()));
         commit(4, Out::new().str(1, name));
-        assert!(issue_attachment_uri(&Out::new().str(1, name).0, "t-x", "u-b").is_none());
-        assert!(get_document(&Out::new().str(1, name).0, "t-x").is_some(), "the document stays");
+        assert!(issue_attachment_uri(&Out::new().str(1, name).0, "t-x", "u-a").is_none());
+        assert!(get_document(&Out::new().str(1, name).0, "t-x", "u-a").is_some(), "the document stays");
+    }
+
+    #[test]
+    fn players_write_only_their_own_documents() {
+        let _g = test_lock();
+        reset();
+        let doc = |name: &str| Out::new().msg(1, &Out::new().str(1, name));
+        let write = |case: u64, op: Out| Out::new().msg(2, &Out::new().msg(case, &op)).0;
+        for (tenant, mine) in [("t-x", "users/u-a/publicItems/g"), (crate::JAMBOREE, "tenants/current/documents/users/u-a/privateItems/Data")] {
+            let stored = || get_document(&Out::new().str(1, mine).0, tenant, "u-a");
+            assert!(commit_documents(&write(1, doc(mine)), tenant, "u-a").is_some());
+            assert!(commit_documents(&write(3, Out::new().str(1, mine).bytes(2, b"mine")), tenant, "u-a").is_some());
+            let before = stored().expect("the document");
+            let entry = Out::new().str(1, "k").msg(2, &Out::new().varint(3, 1));
+            let named = || Out::new().str(1, mine);
+            for (case, op) in [(1, doc(mine)), (2, named()), (3, named().bytes(2, b"theirs")), (4, named()), (5, named()), (6, named().msg(2, &entry))] {
+                assert!(commit_documents(&write(case, op), tenant, "u-b").is_none(), "write {case}");
+            }
+            // one foreign write refuses the whole commit
+            let both = [write(1, doc("users/u-b/publicItems/g")), write(2, named())].concat();
+            assert!(commit_documents(&both, tenant, "u-b").is_none());
+            assert!(get_document(&Out::new().str(1, "users/u-b/publicItems/g").0, tenant, "u-b").is_none());
+            assert_eq!(stored(), Some(before));
+            let link = pb::string(&issue_attachment_uri(&named().0, tenant, "u-a").unwrap(), 1);
+            assert_eq!(get(link.rsplit('/').next().unwrap()), Some(b"mine".to_vec()));
+        }
+        for name in ["", "x", "users/u-a", "users/u-a/publicItems", "users/u-a/publicItems/", "users/u-ab/g", "users/u-b/documents/users/u-c/g", "t-adf89f68-lp1/users/u-b/g"] {
+            assert!(!owns("t-x", name, "u-a") && !owns("t-x", name, ""), "{name}");
+        }
+        assert!(owns("t-x", "users/u-a/documents/users/u-b/g", "u-a"), "stored as it is named");
+    }
+
+    #[test]
+    fn only_the_owner_reads_private_documents() {
+        let _g = test_lock();
+        reset();
+        for tenant in ["t-x", crate::JAMBOREE] {
+            let [private, public] = ["privateItems/Data", "publicItems/g"].map(|p| format!("tenants/current/documents/users/u-a/{p}"));
+            for name in [&private, &public] {
+                let set = Out::new().msg(3, &Out::new().str(1, name).bytes(2, b"file"));
+                commit_documents(&Out::new().msg(2, &set).0, tenant, "u-a").expect("its own document");
+            }
+            // whether GetDocument, IssueAttachmentUri and BulkGetDocuments give it
+            let reads = |name: &str, uid: &str| {
+                let one = Out::new().str(1, name);
+                let bulk = bulk_get_documents(&Out::new().str(2, name).str(2, &public).0, tenant, uid).unwrap();
+                (get_document(&one.0, tenant, uid).is_some(), issue_attachment_uri(&one.0, tenant, uid).is_some(), pb::first(&bulk[0], 1).is_some())
+            };
+            assert_eq!(reads(&private, "u-a"), (true, true, true));
+            assert_eq!(reads(&public, "u-b"), (true, true, true));
+            for uid in ["u-b", "u-", ""] {
+                assert_eq!(reads(&private, uid), (false, false, false), "{uid}");
+            }
+            assert_eq!(reads("users/u-a/privateItems/Data", "u-b"), (false, false, false), "by another form of its name");
+            let file = Out::new().str(1, &format!("{private}/attachments/data"));
+            assert!(issue_attachment_uri(&file.0, tenant, "u-b").is_none() && issue_attachment_uri(&file.0, tenant, "u-a").is_some());
+            assert!(bulk_get_documents(&Out::new().str(2, &private).0, tenant, "u-b").is_none(), "as when nothing is stored");
+        }
+        // one game's token reaches no other game's documents
+        let public = "users/u-a/publicItems/g";
+        for name in [public.to_owned(), format!("{}/{public}", crate::JAMBOREE), format!("tenants/{}/documents/{public}", crate::JAMBOREE)] {
+            for tenant in ["t-y", crate::MARIO_KART_WORLD] {
+                assert!(get_document(&Out::new().str(1, &name).0, tenant, "u-a").is_none(), "{name} as {tenant}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_admin_deletes_only_the_ghost_of_the_player() {
+        let _g = test_lock();
+        reset();
+        for (tenant, name) in [(crate::MARIO_KART_WORLD, "users/u-a/publicItems/g"), (crate::MARIO_KART_WORLD, "users/u-a/privateItems/d"), (crate::JAMBOREE, "users/u-b/publicItems/g")] {
+            let set = Out::new().msg(1, &Out::new().msg(1, &Out::new().str(1, name)));
+            commit_documents(&Out::new().msg(2, &set).0, tenant, name.split('/').nth(1).unwrap()).expect("its own document");
+        }
+        assert!(!admin_delete("users/u-a/publicItems/g", Some("u-b")), "a score that names another player's ghost");
+        assert!(!admin_delete("users/u-a/privateItems/d", Some("u-a")));
+        assert!(!admin_delete("t-adf89f68-lp1/users/u-b/publicItems/g", None) && !admin_delete("users/u-b/publicItems/g", None));
+        assert!(admin_delete("users/u-a/publicItems/g", Some("u-a")));
     }
 
     #[test]
     fn a_single_put_and_too_much() {
         let _g = test_lock();
         reset();
-        let t = upload_token(&issue_upload_uri("u-a"));
+        let t = upload_token(&issue_upload_uri("t-x", "u-a"));
+        assert_eq!(put(&t, Some(&format!("bytes 0-{}/*", usize::MAX)), b"x").0, StatusCode::PERMANENT_REDIRECT, "no overflow");
         assert_eq!(put(&t, None, b"whole"), (StatusCode::OK, None));
-        let t = upload_token(&issue_upload_uri("u-a"));
+        let t = upload_token(&issue_upload_uri("t-x", "u-a"));
         assert_eq!(put(&t, Some(&format!("bytes */{}", MAX_BLOB + 1)), b"").0, StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[test]
     fn names_have_one_key() {
         let data = "tenants/current/documents/users/u-a/privateItems/Data";
-        assert_eq!(key(crate::JAMBOREE, data), "t-adf89f68-lp1/users/u-a/privateItems/Data", "another game's documents");
-        assert_eq!(key("t-x", "tenants/current/documents/users/u-a/publicItems/g"), "users/u-a/publicItems/g");
-        assert_eq!(key("t-x", "tenants/current/users/u-a/publicItems/g"), "users/u-a/publicItems/g");
-        assert_eq!(key("t-x", "users/u-a/publicItems/g"), "users/u-a/publicItems/g");
+        assert_eq!(key(crate::JAMBOREE, data).as_deref(), Some("t-adf89f68-lp1/users/u-a/privateItems/Data"));
+        for name in ["tenants/current/documents/users/u-a/publicItems/g", "tenants/current/users/u-a/publicItems/g", "users/u-a/publicItems/g"] {
+            assert_eq!(key(crate::MARIO_KART_WORLD, name).as_deref(), Some("users/u-a/publicItems/g"), "as stored before");
+            assert_eq!(key("t-x", name).as_deref(), Some("t-x/users/u-a/publicItems/g"));
+        }
+        for name in ["tenants/t-y/documents/users/u-a/publicItems/g", "t-x/users/u-a/publicItems/g", "x", ""] {
+            assert_eq!(key("t-x", name), None, "{name}");
+        }
     }
 }

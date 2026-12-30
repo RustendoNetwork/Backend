@@ -61,13 +61,13 @@ async fn list() -> Json<Value> {
 
 async fn remove_score(Path((category, user)): Path<(String, String)>) -> Response {
     let Some(ghost) = crate::leaderboard::admin_remove(&category, &user) else { return not_found("no such score") };
-    let ghost_deleted = !ghost.is_empty() && crate::ugc::admin_delete(&ghost);
+    let ghost_deleted = crate::ugc::admin_delete(&ghost, Some(&user));
     tracing::info!("npln admin: removed {user}'s score in {category} (ghost {ghost:?} deleted: {ghost_deleted})");
     Json(json!({ "ok": true, "ghost_deleted": ghost_deleted })).into_response()
 }
 
 async fn remove_ghost(Path(path): Path<String>) -> Response {
-    if !path.contains("/publicItems/") || !crate::ugc::admin_delete(&path) {
+    if !crate::ugc::admin_delete(&path, None) {
         return not_found("no such ghost");
     }
     tracing::info!("npln admin: deleted ghost {path}");
@@ -134,7 +134,8 @@ mod tests {
     /// A document, as the game writes it (CommitDocuments write 1).
     fn write(name: &str) {
         let set = Out::new().msg(1, &Out::new().str(1, &format!("tenants/current/documents/{name}")));
-        crate::ugc::commit_documents(&Out::new().msg(2, &Out::new().msg(1, &set)).0, "t-x", "u-test");
+        let owner = name.split('/').nth(1).unwrap();
+        crate::ugc::commit_documents(&Out::new().msg(2, &Out::new().msg(1, &set)).0, crate::MARIO_KART_WORLD, owner).expect("its own document");
     }
 
     async fn call(method: &str, uri: &str, key: Option<&str>) -> (StatusCode, Value) {
@@ -185,6 +186,7 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         let (_, all) = call("GET", "/internal/mkw", Some("secret")).await;
         assert!(all["ghosts"].as_array().unwrap().iter().all(|g| g["path"] != "users/u-b/publicItems/gs_2"));
-        assert!(crate::ugc::admin_delete("users/u-b/profile"), "the profile stays");
+        let profile = Out::new().str(1, "users/u-b/profile").0;
+        assert!(crate::ugc::get_document(&profile, crate::MARIO_KART_WORLD, "u-b").is_some(), "the profile stays");
     }
 }

@@ -111,16 +111,16 @@ async fn empty_obj(headers: HeaderMap) -> Response {
 
 /// Mints a device-scoped penne credential. The console carries its own id across the rest of the
 /// bootstrap; the pair is returned in the shape the console reads.
-async fn penne_id(headers: HeaderMap) -> Response {
+async fn penne_id(State(app): S, headers: HeaderMap) -> Response {
     if !gate(&headers, "dragons.") {
         return deny();
     }
-    new_penne_id()
+    new_penne_id(&app.keys)
 }
 
 /// The console's own Penne registration (`god.`), made before it asks for a login ticket. A 404
 /// here leaves the console without a penne id and it fails with 2154-5404. Same shape as above.
-async fn penne_ids(headers: HeaderMap, body: Bytes) -> Response {
+async fn penne_ids(State(app): S, headers: HeaderMap, body: Bytes) -> Response {
     if !gate(&headers, "god.") {
         return deny();
     }
@@ -137,24 +137,48 @@ async fn penne_ids(headers: HeaderMap, body: Bytes) -> Response {
         .unwrap_or_default();
     let claim = |k: &str| claims[k].as_str().unwrap_or("").to_string();
     tracing::info!(target: "penne", iss = %claim("iss"), sub = %claim("sub"), len = body.len(), "penne_ids request");
-    new_penne_id()
+    new_penne_id(&app.keys)
 }
 
 /// The console validates these shapes when it stores them in `penne_persistent.bin`: the id is
 /// `p` plus 32 lowercase alphanumeric characters, and the password is 32 lowercase alphanumeric
 /// characters. A console may reject a malformed pair right after `/v1/penne_ids` with 2154-7023.
-fn new_penne_id() -> Response {
-    Json(json!({ "id": format!("p{}", penne_random(32)), "password": penne_random(32) })).into_response()
+///
+/// Both are signed by us, so the login checks them without a stored password that someone else could set first: the
+/// id's last 8 characters are derived from the rest, and the password from the id.
+fn new_penne_id(keys: &Keys) -> Response {
+    let start = format!("p{}", penne_random(24));
+    let id = format!("{start}{}", penne_tag(keys, &start));
+    let password = penne_password(keys, &id);
+    Json(json!({ "id": id, "password": password })).into_response()
 }
 
+fn penne_derived(keys: &Keys, purpose: &str, value: &str) -> String {
+    keys.derive(purpose, value).iter().map(|b| PENNE_ALPHABET[(b % 36) as usize] as char).collect()
+}
+
+fn penne_tag(keys: &Keys, start: &str) -> String {
+    penne_derived(keys, "penne id", start)[..8].to_owned()
+}
+
+fn penne_password(keys: &Keys, id: &str) -> String {
+    penne_derived(keys, "penne password", id)
+}
+
+/// Whether `new_penne_id` made this id. Ids from before it derived them, or from another network, are not.
+fn is_signed_penne_id(keys: &Keys, id: &str) -> bool {
+    id.len() == 33 && id.split_at_checked(25).is_some_and(|(start, tag)| ct_eq(tag, &penne_tag(keys, start)))
+}
+
+const PENNE_ALPHABET: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+
 fn penne_random(n: usize) -> String {
-    const ALPHABET: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     let mut out = String::with_capacity(n);
     // Reject bytes >= 252 so every character is equally likely.
     while out.len() < n {
         for b in random_bytes(64) {
             if b < 252 {
-                out.push(ALPHABET[(b % 36) as usize] as char);
+                out.push(PENNE_ALPHABET[(b % 36) as usize] as char);
                 if out.len() == n {
                     break;
                 }
@@ -239,7 +263,23 @@ async fn account_links(State(app): S, Path(account): Path<String>, headers: Head
     match penne {
         Some(penne) if !nsa.is_empty() && account.len() == 32 && account.bytes().all(|b| b.is_ascii_hexdigit()) => {
             let account = account.to_ascii_lowercase();
-            if let Err(e) = app.db.write(|d| d.penne_links.entry(penne).or_default().insert(account, nsa.clone())) {
+            let body_pw = body_field(&body, "password");
+            if let Err(e) = app.db.write(|d| {
+                let links = d.penne_links.entry(penne.clone()).or_default();
+                let before: Vec<String> = links.values().cloned().collect();
+                links.insert(account, nsa.clone());
+                if is_signed_penne_id(&app.keys, &penne) {
+                    return;
+                }
+                // The first account linked, or one that was before the password was bound, frees the id from whoever
+                // bound another password to it. Not any account: knowing the id would be enough to take it over.
+                let bound = d.penne_passwords.get(&penne).map(|p| p.owners.clone());
+                let owners = if before.is_empty() { vec![nsa.clone()] } else { bound.unwrap_or(before) };
+                if owners.contains(&nsa) {
+                    let hash = body_pw.as_deref().map(token_key).unwrap_or_default();
+                    d.penne_passwords.insert(penne, PennePassword { hash, seen: now(), owners });
+                }
+            }) {
                 tracing::error!(target: "penne", error = %e, "saving penne link failed");
             }
         }
@@ -292,27 +332,101 @@ fn conn_params() -> Value {
     })
 }
 
-/// penne login: issues a login ticket. The id+password the console presents are adopted as-is. The
-/// ticket is remembered against the penne id so the frontline it opens can be found for push; the
-/// frontline still accepts any ticket (penne.rs).
-async fn login_tickets(State(app): S, headers: HeaderMap, body: Bytes) -> Response {
+const MAX_PENNE_TICKETS_PER_ID: usize = 2;
+const MAX_PENNE_TICKETS: usize = 10_000;
+const MAX_PENNE_PASSWORDS: usize = 10_000;
+pub(super) const PENNE_PASSWORD_TTL: u64 = 7 * 86400;
+
+/// Drops the bindings no login used for a week, so none holds an id for good.
+pub(super) fn prune_penne_passwords(d: &mut Data, t: u64) {
+    d.penne_passwords.retain(|_, e| t.abs_diff(e.seen) <= PENNE_PASSWORD_TTL);
+}
+
+/// penne login: issues a login ticket. Its frontline gets push only with the password made with the penne id, so a
+/// caller who knows just the id cannot take it over. For an id made before passwords were derived, the first password
+/// seen is bound to it instead, until a week without a login or a link by its owner (`account_links`).
+async fn login_tickets(State(app): S, ConnectInfo(PeerAddr(peer)): ConnectInfo<PeerAddr>, headers: HeaderMap, body: Bytes) -> Response {
     if !gate(&headers, "val.") {
         return deny();
+    }
+    if !app.allow_console(RateBucket::Console, peer.ip(), &headers, CONSOLE_LIMIT_PER_MIN) {
+        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "too many requests" }))).into_response();
     }
     let issued = now() as i64;
     let ttl = 4 * 24 * 3600i64;
     let expires = issued + ttl;
     let ticket = random_token(48);
+    let password = body_field(&body, "password");
     match body_field(&body, "id") {
-        Some(penne) => {
+        Some(penne) if penne.len() <= 128 && !penne.chars().any(char::is_control) => {
+            let derived = is_signed_penne_id(&app.keys, &penne).then(|| penne_password(&app.keys, &penne));
             let saved = app.db.write(|d| {
-                d.penne_tickets.retain(|_, (_, exp)| *exp > issued as u64);
+                let t = issued as u64;
+                d.penne_tickets.retain(|_, (_, exp)| *exp > t);
+                prune_penne_passwords(d, t);
+                let ok = match d.penne_passwords.get_mut(&penne) {
+                    _ if derived.is_some() => derived.as_deref().zip(password.as_deref()).is_some_and(|(want, pw)| ct_eq(want, pw)),
+                    Some(stored) if !stored.hash.is_empty() => {
+                        let matched = password.as_deref().is_some_and(|pw| ct_eq(&stored.hash, &token_key(pw)));
+                        if matched {
+                            stored.seen = t;
+                        }
+                        matched
+                    }
+                    unbound => {
+                        if let Some(pw) = password.as_deref() {
+                            let owners = match unbound {
+                                Some(p) => p.owners.clone(),
+                                None => d.penne_links.get(&penne).into_iter().flat_map(|l| l.values().cloned()).collect(),
+                            };
+                            if d.penne_passwords.len() >= MAX_PENNE_PASSWORDS {
+                                let links = &d.penne_links;
+                                if let Some(oldest) = d
+                                    .penne_passwords
+                                    .iter()
+                                    .filter(|(p, _)| !links.contains_key(*p))
+                                    .min_by_key(|(_, e)| e.seen)
+                                    .map(|(p, _)| p.clone())
+                                {
+                                    d.penne_passwords.remove(&oldest);
+                                }
+                            }
+                            if d.penne_passwords.len() < MAX_PENNE_PASSWORDS || d.penne_links.contains_key(&penne) {
+                                d.penne_passwords.insert(penne.clone(), PennePassword { hash: token_key(pw), seen: t, owners });
+                            }
+                        }
+                        true
+                    }
+                };
+                if !ok {
+                    tracing::warn!(target: "penne", has_password = password.is_some(), "login ticket refused push binding: password mismatch");
+                    return;
+                }
+                let mut same: Vec<(String, u64)> = d
+                    .penne_tickets
+                    .iter()
+                    .filter(|(_, (p, _))| p == &penne)
+                    .map(|(k, (_, exp))| (k.clone(), *exp))
+                    .collect();
+                if same.len() >= MAX_PENNE_TICKETS_PER_ID {
+                    same.sort_by_key(|(_, exp)| *exp);
+                    let drop_n = same.len() + 1 - MAX_PENNE_TICKETS_PER_ID;
+                    for (k, _) in same.into_iter().take(drop_n) {
+                        d.penne_tickets.remove(&k);
+                    }
+                }
+                if d.penne_tickets.len() >= MAX_PENNE_TICKETS {
+                    if let Some(oldest) = d.penne_tickets.iter().min_by_key(|(_, (_, exp))| *exp).map(|(k, _)| k.clone()) {
+                        d.penne_tickets.remove(&oldest);
+                    }
+                }
                 d.penne_tickets.insert(token_key(&ticket), (penne, expires as u64));
             });
             if let Err(e) = saved {
                 tracing::error!(target: "penne", error = %e, "saving penne ticket failed");
             }
         }
+        Some(_) => tracing::warn!(target: "penne", "login ticket request with invalid penne id; its frontline gets no push"),
         None => tracing::warn!(target: "penne", "login ticket request without penne id; its frontline gets no push"),
     }
     let body = Json(json!({

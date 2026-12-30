@@ -26,6 +26,8 @@ const LINGER: u64 = 60;
 pub(super) const SWEEP: std::time::Duration = std::time::Duration::from_secs(15);
 /// Devices one player can claim presence from at a time.
 const DEVICES: usize = 16;
+/// Maximum `extras.friends.appField` byte length kept for console presence events.
+const MAX_CONSOLE_APP_FIELD_BYTES: usize = 1024;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Debug)]
 pub(super) enum State {
@@ -57,35 +59,135 @@ impl State {
 #[derive(Clone, Default, PartialEq, Debug)]
 pub(super) struct Claim {
     pub(super) state: State,
-    /// 16 hex digits, or empty for no game.
-    app_id: String,
+    /// 16 lowercase hex digits, or empty for no game.
+    pub(super) app_id: String,
     group_id: String,
-    /// The game's own JSON for its friends, as a string; empty for none.
+    /// The game's own JSON for its friends (`extras.friends.appField`), as a string; empty for none.
     app_field: String,
+    /// Optional sanitized UTF-8 description (max 64 bytes) for REST / Peanuts Native.
+    pub(super) description: Option<String>,
+    /// Optional raw `app_field` bytes (max 192 bytes) for REST / Peanuts Native.
+    pub(super) app_field_bytes: Option<Vec<u8>>,
     acd_index: Option<i64>,
 }
 
+/// Unified presence projection for `GET /api/friends`.
+#[derive(Clone, Debug)]
+pub(super) struct FriendPresence {
+    pub(super) status: u32,
+    pub(super) playing: Option<String>,
+    pub(super) online_play: bool,
+    pub(super) app_id: String,
+    pub(super) description: Option<String>,
+    pub(super) app_field: Option<String>,
+    pub(super) updated_at: Option<u64>,
+}
+
+pub(super) fn valid_app_id(s: &str) -> Option<String> {
+    (s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()) && s.bytes().any(|b| b != b'0')).then(|| s.to_ascii_lowercase())
+}
+
+fn sanitize_console_description(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    for c in raw.chars().filter(|c| !c.is_control()) {
+        if out.len() + c.len_utf8() > MAX_PRESENCE_DESCRIPTION_BYTES {
+            break;
+        }
+        out.push(c);
+    }
+    if out.trim().is_empty() { None } else { Some(out) }
+}
+
+fn encode_console_app_field(description: Option<&str>, app_field_bytes: Option<&[u8]>) -> String {
+    use base64::Engine as _;
+    match app_field_bytes {
+        Some(bytes) => {
+            if let Ok(text) = std::str::from_utf8(bytes)
+                && let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(text)
+            {
+                let orig = Value::Object(map.clone()).to_string();
+                if let Some(desc) = description
+                    && !map.contains_key("description")
+                    && !map.contains_key("sys:description")
+                {
+                    map.insert("description".into(), Value::String(desc.to_owned()));
+                }
+                let with_desc = Value::Object(map).to_string();
+                if with_desc.len() <= MAX_CONSOLE_APP_FIELD_BYTES {
+                    return with_desc;
+                }
+                return if orig.len() <= MAX_CONSOLE_APP_FIELD_BYTES { orig } else { String::new() };
+            }
+            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let mut obj = serde_json::Map::new();
+            obj.insert("app_field".into(), Value::String(b64));
+            if let Some(desc) = description {
+                obj.insert("description".into(), Value::String(desc.to_owned()));
+            }
+            let encoded = Value::Object(obj).to_string();
+            if encoded.len() <= MAX_CONSOLE_APP_FIELD_BYTES { encoded } else { String::new() }
+        }
+        None => match description {
+            Some(desc) => {
+                let encoded = json!({ "description": desc }).to_string();
+                if encoded.len() <= MAX_CONSOLE_APP_FIELD_BYTES { encoded } else { String::new() }
+            }
+            None => String::new(),
+        },
+    }
+}
+
 impl Claim {
-    fn new(state: State, app_id: &str, group_id: &str, app_field: &str, acd_index: Option<i64>) -> Self {
+    fn from_console(state: State, app_id: &str, group_id: &str, raw_app_field: &str, raw_description: &str, acd_index: Option<i64>) -> Self {
+        use base64::Engine as _;
         // A console at HOME still names the suspended game: that is not playing it.
         if state < State::Online {
             return Claim { state, ..Default::default() };
         }
         // An all-zero id is how the console writes "no game".
-        let id = |s: &str| (s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()) && s.bytes().any(|b| b != b'0')).then(|| s.to_ascii_lowercase());
-        let app_id = id(app_id).unwrap_or_default();
+        let app_id = valid_app_id(app_id).unwrap_or_default();
+        // An event over 4095 bytes is refused whole, so an oversized field is dropped instead.
+        let app_field = if raw_app_field == "{}" || raw_app_field.len() > MAX_CONSOLE_APP_FIELD_BYTES {
+            String::new()
+        } else {
+            raw_app_field.to_string()
+        };
+        let parsed = (!app_field.is_empty()).then(|| serde_json::from_str::<Value>(&app_field).ok()).flatten();
+        let description = if !raw_description.is_empty() {
+            sanitize_console_description(raw_description)
+        } else {
+            parsed
+                .as_ref()
+                .and_then(Value::as_object)
+                .and_then(|map| map.get("sys:description").or_else(|| map.get("description")))
+                .and_then(Value::as_str)
+                .and_then(sanitize_console_description)
+        };
+        let app_field_bytes = if app_field.is_empty() {
+            None
+        } else if let Some(map) = parsed.as_ref().and_then(Value::as_object).filter(|m| m.contains_key("app_field") && m.keys().all(|k| k == "app_field" || k == "description")) {
+            map.get("app_field")
+                .and_then(Value::as_str)
+                .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+                .filter(|b| !b.is_empty() && b.len() <= MAX_PRESENCE_APP_FIELD_BYTES)
+        } else if app_field.len() <= MAX_PRESENCE_APP_FIELD_BYTES {
+            Some(app_field.as_bytes().to_vec())
+        } else {
+            None
+        };
         Claim {
             state,
-            group_id: id(group_id).unwrap_or_else(|| app_id.clone()),
-            // An event over 4095 bytes is refused whole, so an oversized field is dropped instead.
-            app_field: if app_field == "{}" || app_field.len() > 1024 { String::new() } else { app_field.into() },
+            group_id: valid_app_id(group_id).unwrap_or_else(|| app_id.clone()),
+            app_field,
+            description,
+            app_field_bytes,
             acd_index: acd_index.filter(|_| !app_id.is_empty()),
             app_id,
         }
     }
 
     /// The claim in a DAPresence frame: its state byte and its extras document,
-    /// `{"friends": {"appField", "appInfo:appId", "appInfo:presenceGroupId", "appInfo:acdIndex"}}`.
+    /// `{"friends": {"appField", "appInfo:appId", "appInfo:presenceGroupId", "appInfo:acdIndex", "description"?}}`.
     pub(super) fn from_frame(state: u8, extras: &str) -> Self {
         let state = match state {
             0 => State::Offline,
@@ -96,7 +198,7 @@ impl Claim {
         let v: Value = serde_json::from_str(extras).unwrap_or_default();
         let f = &v["friends"];
         let s = |k: &str| f[k].as_str().unwrap_or("");
-        Claim::new(state, s("appInfo:appId"), s("appInfo:presenceGroupId"), s("appField"), f["appInfo:acdIndex"].as_i64())
+        Claim::from_console(state, s("appInfo:appId"), s("appInfo:presenceGroupId"), s("appField"), s("description"), f["appInfo:acdIndex"].as_i64())
     }
 
     /// The claim in a JSON patch of a device account; `None` when it sets no known state.
@@ -104,7 +206,7 @@ impl Claim {
         let at = |path: &str| ops.iter().find(|o| o["path"] == path).map_or(&Value::Null, |o| &o["value"]);
         let s = |k: &str| at(&format!("/presence/extras/friends/{k}")).as_str().unwrap_or("");
         let state = State::parse(at("/presence/state").as_str()?)?;
-        Some(Claim::new(state, s("appInfo:appId"), s("appInfo:presenceGroupId"), s("appField"), at("/presence/extras/friends/appInfo:acdIndex").as_i64()))
+        Some(Claim::from_console(state, s("appInfo:appId"), s("appInfo:presenceGroupId"), s("appField"), s("description"), at("/presence/extras/friends/appInfo:acdIndex").as_i64()))
     }
 
     /// The `friends` extras of a presence event. The console drops the whole event unless every one
@@ -178,6 +280,13 @@ pub(super) fn withdraw(app: &App, pid: u64, device: &str, linger: bool) {
     refresh(app, pid);
 }
 
+/// Removes all device claims for `pid` and refreshes friends' consoles.
+#[allow(dead_code)] // the public build has no account deletion
+pub(super) fn clear_claims(app: &App, pid: u64) {
+    consoles(app).claims.remove(&pid);
+    refresh(app, pid);
+}
+
 /// The best live claim among a player's devices.
 fn claimed(app: &App, pid: u64) -> Claim {
     let t = now();
@@ -192,18 +301,12 @@ fn claimed(app: &App, pid: u64) -> Claim {
     best
 }
 
-/// The titles players' own consoles say they are in, for the website's friend list.
-pub(super) fn playing(app: &App) -> HashMap<u64, String> {
-    let pids: Vec<u64> = consoles(app).claims.keys().copied().collect();
-    pids.into_iter().filter_map(|p| title(app, p).map(|t| (p, t))).collect()
-}
-
 /// Everyone signed in now, in a game or not: on a console that is awake, in a launcher or game that
 /// reports itself, or on a game server.
 pub(super) fn signed_in(app: &App) -> std::collections::HashSet<u64> {
     let t = now();
     let mut pids: std::collections::HashSet<u64> = consoles(app).signed_in(t).collect();
-    pids.extend(app.online.lock().unwrap().iter().filter(|(_, (_, until))| *until > t).map(|(p, _)| *p));
+    pids.extend(app.online.lock().unwrap().iter().filter(|(_, e)| e.until > t).map(|(p, _)| *p));
     pids.extend(app.presence.lock().unwrap().keys());
     pids
 }
@@ -212,22 +315,99 @@ pub(super) fn title(app: &App, pid: u64) -> Option<String> {
     Some(claimed(app, pid).app_id).filter(|t| !t.is_empty()).map(|t| t.to_ascii_uppercase())
 }
 
+/// What a player is doing now and whether it came from a console claim.
+fn current_with_source(app: &App, pid: u64) -> (Claim, bool) {
+    let mut console = claimed(app, pid);
+    let t = now();
+    let launcher = app.online.lock().unwrap().get(&pid).filter(|e| e.until > t).cloned();
+    let session = app.online_play.lock().unwrap().get(&pid).is_some_and(|until| *until > t);
+    if console.state >= State::Online && !console.app_id.is_empty() {
+        // The game itself knows best whether it is in an online session (`POST /api/presence` status 2),
+        // unless that post names another game.
+        let same = |title: &str| title.eq_ignore_ascii_case(&console.app_id);
+        if session && launcher.as_ref().is_none_or(|l| l.title.is_empty() || same(&l.title)) {
+            console.state = State::Playing;
+        }
+        if console.app_field.is_empty()
+            && console.description.is_none()
+            && let Some(l) = launcher.filter(|l| same(&l.title))
+        {
+            console.app_field = encode_console_app_field(l.description.as_deref(), l.app_field.as_deref());
+            (console.description, console.app_field_bytes) = (l.description, l.app_field);
+        }
+        return (console, true);
+    }
+    let server = app.presence.lock().unwrap().get(&pid).cloned();
+    let effective_title = server.or_else(|| launcher.as_ref().map(|l| l.title.clone()));
+    match effective_title {
+        Some(title) => {
+            let state = if !title.is_empty() && session { State::Playing } else { State::Online };
+            let meta = launcher.filter(|l| l.title.eq_ignore_ascii_case(&title));
+            let description = meta.as_ref().and_then(|l| l.description.clone());
+            let app_field_bytes = meta.as_ref().and_then(|l| l.app_field.clone());
+            let app_field = encode_console_app_field(description.as_deref(), app_field_bytes.as_deref());
+            let app_id = valid_app_id(&title).unwrap_or_default();
+            let group_id = app_id.clone();
+            (Claim { state, app_id, group_id, app_field, description, app_field_bytes, acd_index: None }, false)
+        }
+        None => (console, false),
+    }
+}
+
 /// What a player is doing now: their console in a game, else the game a game server or launcher saw
-/// them in, else their console at HOME.
-fn current(app: &App, pid: u64) -> Claim {
-    let console = claimed(app, pid);
-    if console.state >= State::Online {
-        return console;
+/// them in, else their console in no game. A game's own post adds its online session, and its details
+/// when the console gave none.
+pub(super) fn current(app: &App, pid: u64) -> Claim {
+    current_with_source(app, pid).0
+}
+
+/// Everyone in a game now: its title, and whether they are in an online session.
+#[allow(dead_code)] // the public build has no live status page
+pub(super) fn playing(app: &App) -> HashMap<u64, (String, bool)> {
+    // Collected one source at a time, so no two locks are held at once.
+    let mut pids: std::collections::HashSet<u64> = consoles(app).claims.keys().copied().collect();
+    pids.extend(app.online.lock().unwrap().keys());
+    pids.extend(app.presence.lock().unwrap().keys());
+    pids.into_iter()
+        .map(|pid| (pid, current(app, pid)))
+        .filter(|(_, c)| c.state >= State::Online && !c.app_id.is_empty())
+        .map(|(pid, c)| (pid, (c.app_id.to_ascii_uppercase(), c.state == State::Playing)))
+        .collect()
+}
+
+/// Computes the unified presence object returned by `GET /api/friends` for a visible mutual friend.
+pub(super) fn effective(app: &App, pid: u64) -> FriendPresence {
+    use base64::Engine as _;
+    let (claim, from_console) = current_with_source(app, pid);
+    if claim.state < State::Online {
+        return FriendPresence {
+            status: 0,
+            playing: None,
+            online_play: false,
+            app_id: String::new(),
+            description: None,
+            app_field: None,
+            updated_at: None,
+        };
     }
     let t = now();
-    let server = app.presence.lock().unwrap().get(&pid).cloned();
-    let launcher = app.online.lock().unwrap().get(&pid).filter(|(_, until)| *until > t).map(|(title, _)| title.clone());
-    match server.or(launcher) {
-        Some(title) => {
-            let session = app.online_play.lock().unwrap().get(&pid).is_some_and(|until| *until > t);
-            Claim::new(if session { State::Playing } else { State::Online }, &title, "", "", None)
-        }
-        None => console,
+    let shown_ts = consoles(app).shown.get(&pid).map_or(0, |s| s.updated_at);
+    let online_ts = if from_console {
+        0
+    } else {
+        app.online.lock().unwrap().get(&pid).filter(|e| e.until > t).map_or(0, |e| e.updated_at)
+    };
+    let updated_at = if from_console { shown_ts } else { online_ts.max(shown_ts) };
+    let playing = (!claim.app_id.is_empty()).then(|| claim.app_id.to_ascii_uppercase());
+    let online_play = playing.is_some() && claim.state == State::Playing;
+    FriendPresence {
+        status: if online_play { 2 } else { 1 },
+        playing,
+        online_play,
+        app_id: claim.app_id,
+        description: claim.description,
+        app_field: claim.app_field_bytes.map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
+        updated_at: Some(if updated_at > 0 { updated_at } else { t }),
     }
 }
 
@@ -260,6 +440,8 @@ pub(super) fn refresh(app: &App, pid: u64) {
 /// Ends claims and launcher sessions that ran out. Run every [`SWEEP`].
 pub(super) fn sweep(app: &App) {
     let t = now();
+    app.online.lock().unwrap().retain(|_, e| e.until > t);
+    app.online_play.lock().unwrap().retain(|_, until| *until > t);
     let pids: Vec<u64> = {
         let mut c = consoles(app);
         c.claims.retain(|_, devices| {
@@ -303,7 +485,7 @@ pub(super) fn missed(app: &App, viewer: u64) -> Vec<String> {
 
 /// Whether `viewer`, a friend, may see `pid`'s presence: the "display online status to" setting on
 /// `pid`'s console.
-fn visible(d: &Data, pid: u64, viewer: u64) -> bool {
+pub(super) fn visible(d: &Data, pid: u64, viewer: u64) -> bool {
     match d.baas_profiles.get(&pid).and_then(|p| p.permissions.get("presence")).and_then(Value::as_str) {
         Some("FAVORITE_FRIENDS") => d.friend_prefs.get(&format!("{pid}:{viewer}")).is_some_and(|p| p.favorite),
         Some("SELF") => false,
@@ -348,5 +530,65 @@ mod tests {
         let ops = json!([{"op": "replace", "path": "/presence/state", "value": "ONLINE"}, {"op": "add", "path": "/presence/extras/friends/appInfo:appId", "value": "0100152000022000"}]);
         assert_eq!(Claim::from_patch(ops.as_array().unwrap()).unwrap().app_id, "0100152000022000");
         assert_eq!(Claim::from_patch(&[json!({"path": "/presence/state", "value": "AWAY"})]), None);
+    }
+
+    #[test]
+    fn claims_parse_description_and_app_field_for_rest() {
+        use base64::Engine as _;
+        let doc = r#"{"friends":{"appField":"{\"description\":\"Hi\\nroom\",\"room\":42}","appInfo:appId":"0100152000022000"}}"#;
+        let c = Claim::from_frame(3, doc);
+        assert_eq!(c.description.as_deref(), Some("Hiroom"));
+        assert_eq!(c.app_field_bytes.as_deref(), Some(&br#"{"description":"Hi\nroom","room":42}"#[..]));
+
+        // sys:description fallback and 64-byte UTF-8 boundary truncation.
+        let long_desc = "é".repeat(40); // 80 UTF-8 bytes
+        let sys_doc = json!({"friends":{"appField": json!({"sys:description": long_desc}).to_string(), "appInfo:appId": "01006f8002326000"}}).to_string();
+        let c = Claim::from_frame(3, &sys_doc);
+        assert_eq!(c.description.as_deref().unwrap().len(), 64);
+
+        // Explicit friends.description overrides appField description.
+        let explicit = json!({"friends":{"description":"Direct","appField":"{\"description\":\"Inner\"}","appInfo:appId":"01006a800016e000"}}).to_string();
+        assert_eq!(Claim::from_frame(3, &explicit).description.as_deref(), Some("Direct"));
+
+        // REST wrapper echoed via PATCH decodes back to raw binary bytes.
+        let bin: Vec<u8> = (0u8..192).collect();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bin);
+        let ops = json!([
+            {"path": "/presence/state", "value": "PLAYING"},
+            {"path": "/presence/extras/friends/appInfo:appId", "value": "0100152000022000"},
+            {"path": "/presence/extras/friends/appField", "value": json!({"app_field": b64, "description": "Race"}).to_string()},
+        ]);
+        let c = Claim::from_patch(ops.as_array().unwrap()).unwrap();
+        assert_eq!(c.description.as_deref(), Some("Race"));
+        assert_eq!(c.app_field_bytes.as_deref(), Some(bin.as_slice()));
+
+        // Console appField > 192 B and <= 1024 B stays intact for consoles, omitted on REST.
+        let big = json!({"pad": "a".repeat(240)}).to_string();
+        assert!(big.len() > MAX_PRESENCE_APP_FIELD_BYTES && big.len() <= MAX_CONSOLE_APP_FIELD_BYTES);
+        let big_doc = json!({"friends":{"appField": big, "appInfo:appId": "0100152000022000"}}).to_string();
+        let c = Claim::from_frame(3, &big_doc);
+        assert_eq!(c.app_field, big);
+        assert!(c.app_field_bytes.is_none());
+    }
+
+    #[test]
+    fn encode_console_app_field_handles_json_and_binary() {
+        use base64::Engine as _;
+        assert_eq!(encode_console_app_field(None, None), "");
+        assert_eq!(encode_console_app_field(Some("Lobby"), None), r#"{"description":"Lobby"}"#);
+
+        let obj = encode_console_app_field(Some("Lobby"), Some(br#"{"room":7}"#));
+        let parsed: Value = serde_json::from_str(&obj).unwrap();
+        assert_eq!((parsed["room"].as_i64(), parsed["description"].as_str()), (Some(7), Some("Lobby")));
+
+        let keep = encode_console_app_field(Some("Outer"), Some(br#"{"description":"Inner"}"#));
+        let parsed: Value = serde_json::from_str(&keep).unwrap();
+        assert_eq!(parsed["description"].as_str(), Some("Inner"));
+
+        let bin = [0xffu8, 0x00, 0x01, 0xfe];
+        let enc = encode_console_app_field(Some("Binary"), Some(&bin));
+        let parsed: Value = serde_json::from_str(&enc).unwrap();
+        assert_eq!(parsed["description"].as_str(), Some("Binary"));
+        assert_eq!(parsed["app_field"].as_str(), Some(base64::engine::general_purpose::STANDARD.encode(bin).as_str()));
     }
 }

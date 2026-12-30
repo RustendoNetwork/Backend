@@ -1,4 +1,4 @@
-use crate::util::env_opt;
+use crate::{net::ConnLimits, util::env_opt};
 use axum::{
     Json, Router,
     extract::connect_info::Connected,
@@ -71,10 +71,15 @@ pub struct TlsListener {
     addr: SocketAddr,
 }
 
+/// TLS handshakes under way at once, in all and for one client: an idle connection holds its place for 10 seconds.
+const MAX_TLS_HANDSHAKES: usize = 4096;
+const MAX_TLS_HANDSHAKES_PER_CLIENT: usize = 64;
+
 impl TlsListener {
     pub fn new(tcp: TcpListener, acceptor: TlsAcceptor) -> Self {
         let addr = tcp.local_addr().expect("bound listener has an address");
         let (tx, rx) = mpsc::channel(64);
+        let limit = ConnLimits::new(&format!("TLS handshakes on {addr}"), MAX_TLS_HANDSHAKES, MAX_TLS_HANDSHAKES_PER_CLIENT, Vec::new());
         tokio::spawn(async move {
             loop {
                 let (sock, peer) = match tcp.accept().await {
@@ -85,8 +90,10 @@ impl TlsListener {
                         continue;
                     }
                 };
+                let Some(permit) = limit.try_acquire(peer.ip()) else { continue };
                 let (acceptor, tx) = (acceptor.clone(), tx.clone());
                 tokio::spawn(async move {
+                    let _permit = permit;
                     match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(sock)).await {
                         Ok(Ok(tls)) => drop(tx.send((tls, peer)).await),
                         Ok(Err(e)) => tracing::debug!("TLS handshake from {peer}: {e}"),

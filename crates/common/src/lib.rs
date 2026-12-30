@@ -6,5 +6,6 @@ pub mod datastore;
 pub mod http;
 pub mod internal;
 pub mod keys;
+pub mod net;
 pub mod store;
 pub mod util;

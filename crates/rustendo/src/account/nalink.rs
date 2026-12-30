@@ -634,11 +634,49 @@ fn app_client(app: &App, headers: &HeaderMap, uri: &Uri) -> Result<Claims, Respo
     bearer(headers).and_then(|t| app.keys.verify(t, "baas_app")).ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "invalid_token", "Token is invalid", uri))
 }
 
+const UNLINKED_DEVICE_TTL: u64 = 7 * 86400;
+const UNLINKED_GRACE: u64 = 3600;
+const MAX_UNLINKED_DEVICES: usize = 5_000;
+
+#[cfg(test)]
+pub(super) fn test_device_account(pid: Option<u64>, created: u64) -> DeviceAccount {
+    DeviceAccount { password: "p".into(), user_id: hex16(), pid, created }
+}
+
+/// Keeps unlinked device accounts bounded (never touches linked accounts or recently created ones).
+pub(super) fn prune_unlinked_devices(d: &mut Data, t: u64) {
+    d.device_accounts.retain(|_, a| a.pid.is_some() || t.abs_diff(a.created) <= UNLINKED_DEVICE_TTL);
+    let mut unlinked: Vec<(u64, String)> = d
+        .device_accounts
+        .iter()
+        .filter(|(_, a)| a.pid.is_none() && t.abs_diff(a.created) >= UNLINKED_GRACE)
+        .map(|(id, a)| (a.created, id.clone()))
+        .collect();
+    let total_unlinked = d.device_accounts.values().filter(|a| a.pid.is_none()).count();
+    if total_unlinked >= MAX_UNLINKED_DEVICES {
+        unlinked.sort_by_key(|(created, _)| *created);
+        let drop_n = total_unlinked + 1 - MAX_UNLINKED_DEVICES;
+        for (_, id) in unlinked.into_iter().take(drop_n) {
+            d.device_accounts.remove(&id);
+        }
+    }
+}
+
 /// New BaaS user for a console profile: one device account, not yet linked.
-async fn create_user(State(app): S, uri: Uri, headers: HeaderMap) -> Reply {
+async fn create_user(State(app): S, ConnectInfo(PeerAddr(peer)): ConnectInfo<PeerAddr>, uri: Uri, headers: HeaderMap) -> Reply {
+    if !app.allow_console(RateBucket::Console, peer.ip(), &headers, CONSOLE_LIMIT_PER_MIN)
+        || !app.allow_console(RateBucket::DeviceCreate, peer.ip(), &headers, DEVICE_CREATE_LIMIT_PER_MIN)
+    {
+        return Err(fail(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "Too many requests", &uri));
+    }
     app_client(&app, &headers, &uri)?;
     let (device, password, user_id, t) = (hex16(), device_password(), hex16(), now());
-    app.db.write(|d| d.device_accounts.insert(device.clone(), DeviceAccount { password: token_key(&password), user_id: user_id.clone(), pid: None, created: t })).map_err(internal(&uri))?;
+    app.db
+        .write(|d| {
+            prune_unlinked_devices(d, t);
+            d.device_accounts.insert(device.clone(), DeviceAccount { password: token_key(&password), user_id: user_id.clone(), pid: None, created: t });
+        })
+        .map_err(internal(&uri))?;
     let body = user_json(&app, None, &user_id, t, Some((&device, &password)));
     tracing::info!(target: "nalink", device, user_id, "baas: user created");
     Ok((StatusCode::CREATED, [(header::LOCATION, format!("/1.0.0/users/{user_id}"))], Json(body)).into_response())
@@ -649,7 +687,7 @@ async fn create_user(State(app): S, uri: Uri, headers: HeaderMap) -> Reply {
 /// A device account never seen here (a profile that was linked at Nintendo or another network, as
 /// on an emuMMC copied from the system) becomes a new unlinked user with the password it came with.
 /// Refused, such a profile could neither sign in nor be unlinked to link it to Rustendo.
-pub(super) fn device_login(app: &App, id: &str, password: &str) -> Option<(Option<u64>, String, u64)> {
+pub(super) fn device_login(app: &App, id: &str, password: &str, can_create: impl FnOnce() -> bool) -> Option<(Option<u64>, String, u64)> {
     let id = id.to_ascii_lowercase();
     let found = app.db.read(|d| match d.device_accounts.get(&id) {
         Some(a) => Err(ct_eq(&a.password, &token_key(password)).then(|| (a.pid, a.user_id.clone(), a.created))),
@@ -659,11 +697,20 @@ pub(super) fn device_login(app: &App, id: &str, password: &str) -> Option<(Optio
     match found {
         Err(known) => known,
         Ok(new) if new && id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) && (20..=128).contains(&password.len()) => {
+            if !can_create() {
+                return None;
+            }
             let (user_id, t) = (hex16(), now());
             tracing::info!(target: "nalink", device = id, user_id, "baas: device account from another network taken in");
             let account = DeviceAccount { password: token_key(password), user_id: user_id.clone(), pid: None, created: t };
             // `or_insert`: a second login racing this one must not replace it.
-            app.db.write(|d| d.device_accounts.entry(id).or_insert(account).user_id == user_id).ok()?.then_some((None, user_id, t))
+            app.db
+                .write(|d| {
+                    prune_unlinked_devices(d, t);
+                    d.device_accounts.entry(id).or_insert(account).user_id == user_id
+                })
+                .ok()?
+                .then_some((None, user_id, t))
         }
         Ok(_) => None,
     }

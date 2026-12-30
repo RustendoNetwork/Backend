@@ -25,6 +25,7 @@ const COOP_WAIT: Duration = Duration::from_secs(30);
 const MAX_SESSION_DOCS: usize = 4096;
 
 /// What a Splatoon 3 session has besides a [`Session`].
+#[cfg_attr(test, derive(Default))]
 pub struct Room {
     /// Set for a session the matcher made: tickets with this key may share it. It has no host.
     pool: Option<String>,
@@ -39,6 +40,27 @@ pub struct Room {
     ranks: HashMap<String, i64>,
     /// Matches not yet decided, by their verdict's path.
     matches: HashMap<String, Judged>,
+}
+
+impl Room {
+    /// Whether players can still join this room directly (not matchmade, open, host present, not full).
+    pub fn joinable(&self, members: usize, max_players: usize) -> bool {
+        self.pool.is_none() && self.open && !self.closed && members < max_players
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_room(pool: Option<&str>, open: bool, closed: bool) -> Room {
+    Room {
+        pool: pool.map(str::to_owned),
+        open,
+        public: true,
+        password: String::new(),
+        closed,
+        definitions: HashMap::new(),
+        ranks: HashMap::new(),
+        matches: HashMap::new(),
+    }
 }
 
 fn denied(why: &'static str) -> Fail {
@@ -388,7 +410,7 @@ pub fn left(s: &mut State, sid: &str, uid: &str) {
     if gs.members.is_empty() {
         s.sessions.remove(sid);
     }
-    s.gamesync_tokens.retain(|_, (id, u)| !(id == sid && u == uid));
+    s.gamesync_tokens.retain(|_, t| !(t.session == sid && t.uid == uid));
 }
 
 // ---- referee
@@ -649,7 +671,7 @@ pub fn issue_token(request: &[u8]) -> Option<Answer> {
                 put(gs, &path, doc.clone());
             }
         }
-        s.gamesync_tokens.insert(token.clone(), (sid, uid.clone()));
+        s.gamesync_tokens.insert(token.clone(), mm::GamesyncToken::new(&sid, &uid));
         tracing::info!("npln splatoon3: Gamesync token for {uid}");
         let t = Out::new().str(1, &pb::string(request, 1)).str(2, &token).str(3, &token).msg(4, &seconds(token::TTL));
         Ok(Out::new().msg(1, &t).0)
@@ -702,7 +724,7 @@ pub fn gamesync(method: &str, request: &[u8], bearer: &str) -> Option<Answer> {
                 writes.extend(pb::all(set, 1).into_iter().flat_map(|d| pb::all(d, 2)));
             }
             let allowed = with(|s| s.sessions.get(&sid).map_or(Err(denied("no game session")), |gs| may_write(gs, &uid, &writes)));
-            allowed.and_then(|()| gamesync::write_documents(bearer, &request).ok_or(gone)).map(|r| match lazy {
+            allowed.and_then(|()| gamesync::write_documents(bearer, &request).map_err(|(code, why)| Fail::Status(code, why))).map(|r| match lazy {
                 true => Out::new().msg(1, &seconds(now())).0,
                 false => r,
             })
@@ -1007,7 +1029,7 @@ pub fn match_pass(s: &mut State) -> Vec<String> {
     s.tickets.retain(|_, t| t.tenant != TENANT || t.status == SEARCHING && t.tracked || t.created.elapsed().as_secs() < STALE);
     let sessions = &s.sessions;
     s.creation_tickets.retain(|_, (_, sid)| sessions.contains_key(sid));
-    s.gamesync_tokens.retain(|_, (sid, _)| sessions.contains_key(sid));
+    s.gamesync_tokens.retain(|_, t| t.until > now() && sessions.contains_key(&t.session));
     log
 }
 
@@ -1222,7 +1244,7 @@ fn create_alias(request: &[u8], uid: &str) -> Answer {
         let may = if room.pool.is_some() { gs.members.iter().any(|m| m == uid) } else { is_host(gs, uid) };
         (room, if may { Ok(()) } else { Err(denied("only the host names a room")) })
     })?;
-    let reply = mm::create_short_alias(request, uid).ok_or(Fail::Missing("GameSession", session.clone()))?;
+    let reply = mm::create_short_alias(request, TENANT, uid).ok_or(Fail::Missing("GameSession", session.clone()))?;
     let code = last(&pb::string(&reply, 1)).to_owned();
     on_session(&session, |gs, room| {
         let mut p = mapvalue::exact_map(&gs.attributes);
@@ -1307,7 +1329,7 @@ pub fn dispatch(method: &str, request: &[u8], uid: &str) -> Option<Answer> {
         "GameSessionService/IssueUserDelegationToken" => delegate(request, uid),
         "GameSessionService/IssueMatchmakingIdToken" => id_tokens(request, uid),
         "GameSessionService/CreateGameSessionShortAlias" => create_alias(request, uid),
-        "GameSessionService/GetGameSessionShortAlias" => mm::get_short_alias(request, true).map_or_else(|| missing("GameSessionShortAlias", &name()), Ok),
+        "GameSessionService/GetGameSessionShortAlias" => mm::get_short_alias(request, TENANT).map_or_else(|| missing("GameSessionShortAlias", &name()), Ok),
         "GameSessionService/AllocateIceServerSet" => ice(uid),
         "GameSessionService/ListLatencyMeasurementServers" => Ok(latency_servers()),
         _ => return None,

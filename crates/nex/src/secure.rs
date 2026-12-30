@@ -339,6 +339,11 @@ impl SecureServer {
         self.matchmaker.lock().unwrap_or_else(|e| e.into_inner()).rules = rules;
     }
 
+    /// Snapshots of all live matchmaking sessions for lobby reporting.
+    pub fn lobby_snapshots(&self) -> Vec<crate::matchmaking::LobbySnapshot> {
+        self.matchmaker.lock().unwrap_or_else(|e| e.into_inner()).lobby_snapshots()
+    }
+
     /// Called with (pid, profile block) after each profile upload; [`crate::ranking::mii_name`]
     /// reads the name from it.
     pub fn set_mii_name_sink(&self, sink: impl Fn(u64, &[u8]) + Send + Sync + 'static) {
@@ -1264,6 +1269,73 @@ mod tests {
         assert_eq!((id, read(info(&p2)).1), (2, password), "the same id and password each time");
         assert_ne!(read(info(&p1)).1, password, "another player's password differs");
         assert_eq!(rmc(&s, b, &p2, protocol::MATCHMAKE_EXTENSION, m::CREATE_MATCHMAKE_SESSION, vec![1, 2]), Err(code::INVALID_ARGUMENT));
+    }
+
+    #[test]
+    fn met_sink_fires_on_join_methods_only_with_others() {
+        use crate::matchmaking::{method as m, tests::session};
+        let s = SecureServer::new(KEY.to_vec());
+        let met = Arc::new(Mutex::new(Vec::new()));
+        let seen = met.clone();
+        s.set_met_sink(move |pids| seen.lock().unwrap().push(pids.to_vec()));
+        let (a, b, c): (SocketAddr, SocketAddr, SocketAddr) = (
+            "1.1.1.1:1".parse().unwrap(),
+            "2.2.2.2:2".parse().unwrap(),
+            "3.3.3.3:3".parse().unwrap(),
+        );
+        let (p1, p2, p3) = (player(1), player(2), player(3));
+        s.event(a, &p1, Event::Connected);
+        s.event(b, &p2, Event::Connected);
+        s.event(c, &p3, Event::Connected);
+
+        // Solo creation (CREATE_MATCHMAKE_SESSION) must not trigger met_sink.
+        let mut w = Writer::new();
+        session(4, 1, vec![]).write_holder(&mut w);
+        w.string("").u16(1);
+        let body = rmc(&s, a, &p1, protocol::MATCHMAKE_EXTENSION, m::CREATE_MATCHMAKE_SESSION, w.0).unwrap();
+        let gid = Reader::new(&body).u32().unwrap();
+        assert!(met.lock().unwrap().is_empty());
+
+        // MK8DX friend room join (JOIN_MATCHMAKE_SESSION) triggers met_sink with [1, 2].
+        let mut w = Writer::new();
+        w.u32(gid).string("");
+        rmc(&s, b, &p2, protocol::MATCHMAKE_EXTENSION, m::JOIN_MATCHMAKE_SESSION, w.0).unwrap();
+        assert_eq!(*met.lock().unwrap(), vec![vec![1, 2]]);
+
+        // Solo CREATE_MATCHMAKE_SESSION_WITH_PARAM must not trigger met_sink.
+        met.lock().unwrap().clear();
+        let mut w = Writer::new();
+        CreateParam {
+            session: session(4, 1, vec![]),
+            additional_participants: vec![],
+            gid_for_participation_check: 0,
+            option: 0,
+            join_message: String::new(),
+            participation_count: 1,
+        }
+        .write(&mut w);
+        let body = rmc(&s, a, &p1, protocol::MATCHMAKE_EXTENSION, m::CREATE_MATCHMAKE_SESSION_WITH_PARAM, w.0).unwrap();
+        let gid2 = MatchmakeSession::read(&mut Reader::new(&body)).unwrap().gathering.id;
+        assert!(met.lock().unwrap().is_empty());
+
+        // ACNH/SSBU join (JOIN_MATCHMAKE_SESSION_WITH_PARAM) triggers met_sink with [1, 3].
+        let mut w = Writer::new();
+        JoinParam {
+            gid: gid2,
+            additional_participants: vec![],
+            gid_for_participation_check: 0,
+            option: 0,
+            behavior: 0,
+            user_password: String::new(),
+            system_password: String::new(),
+            join_message: String::new(),
+            participation_count: 1,
+            extra_participants: 0,
+            block_list_flags: 0,
+        }
+        .write(&mut w);
+        rmc(&s, c, &p3, protocol::MATCHMAKE_EXTENSION, m::JOIN_MATCHMAKE_SESSION_WITH_PARAM, w.0).unwrap();
+        assert_eq!(*met.lock().unwrap(), vec![vec![1, 3]]);
     }
 
     #[test]
