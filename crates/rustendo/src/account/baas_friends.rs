@@ -81,20 +81,27 @@ async fn avatar(State(app): S, Path(key): Path<String>, Query(q): Query<HashMap<
     // The console asks the CDN for the size it draws (`?width=128&height=128` in a friend's profile)
     // and expects exactly that, as Nintendo's CDN resizes: ask the website for that size.
     let size = q.get("width").and_then(|w| w.parse::<u32>().ok()).map_or(size, |w| w.clamp(16, 512));
+    let default_avatar = || {
+        (
+            [(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "public, max-age=86400")],
+            with_jfif(include_bytes!("default_avatar.jpg").to_vec()),
+        )
+            .into_response()
+    };
     let Some(host) = app.base_url.strip_prefix("https://").map(|h| h.split('/').next().unwrap_or(h)) else {
-        tracing::warn!(target: "nalink", base = app.base_url, "avatar: website is not https, cannot proxy");
-        return StatusCode::BAD_GATEWAY.into_response();
+        tracing::debug!(target: "nalink", base = app.base_url, "avatar: no https website, serving default jpeg");
+        return default_avatar();
     };
     let request = format!("GET /icons/avatar/{size}/{token} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Rustendo (https://rustendo.network, 1)\r\nAccept: image/jpeg\r\nConnection: close\r\n\r\n");
     match discord::send(host, request.as_bytes()).await.and_then(|raw| discord::split_response(&raw)) {
         Ok((200, jpeg)) => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "public, max-age=86400")], with_jfif(jpeg)).into_response(),
         Ok((status, _)) => {
-            tracing::warn!(target: "nalink", status, size, "avatar: website refused");
-            StatusCode::BAD_GATEWAY.into_response()
+            tracing::warn!(target: "nalink", status, size, "avatar: website refused, serving default jpeg");
+            default_avatar()
         }
         Err(e) => {
-            tracing::warn!(target: "nalink", error = %e, "avatar: website unreachable");
-            StatusCode::BAD_GATEWAY.into_response()
+            tracing::warn!(target: "nalink", error = %e, "avatar: website unreachable, serving default jpeg");
+            default_avatar()
         }
     }
 }
