@@ -927,7 +927,10 @@ async fn image_upload(State(app): S, uri: Uri, headers: HeaderMap, _body: Bytes)
 
 async fn get_user(State(app): S, uri: Uri, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Value>, Response> {
     let (pid, _) = own_user(&app, &headers, &id, &uri)?;
-    let created = pid.and_then(|p| app.db.read(|d| d.accounts.get(&p).map(|a| a.created))).unwrap_or(0);
+    let created = app.db.read(|d| {
+        pid.and_then(|p| d.accounts.get(&p).map(|a| a.created))
+            .or_else(|| d.device_accounts.values().find(|a| a.user_id == id).map(|a| a.created))
+    }).unwrap_or(0);
     Ok(Json(user_json(&app, pid, &id, created, None)))
 }
 
@@ -954,10 +957,11 @@ async fn patch_user(State(app): S, uri: Uri, headers: HeaderMap, Path(id): Path<
     }
     let nx_account = set("/extras/self/nxAccount").and_then(Value::as_str).filter(|s| s.len() <= 4096);
     if let Some(pid) = pid.filter(|_| !permissions.is_empty() || nx_account.is_some()) {
+        let perms = permissions.clone();
         app.db
             .write(|d| {
                 let p = d.baas_profiles.entry(pid).or_default();
-                p.permissions.extend(permissions);
+                p.permissions.extend(perms);
                 if let Some(blob) = nx_account {
                     p.nx_account = blob.into();
                 }
@@ -969,6 +973,9 @@ async fn patch_user(State(app): S, uri: Uri, headers: HeaderMap, Path(id): Path<
         if let Some(v) = set(&format!("/{name}")).filter(|v| v.is_string()) {
             user[name] = v.clone();
         }
+    }
+    for (k, v) in permissions {
+        user["permissions"][k] = v;
     }
     if let Some(blob) = nx_account {
         user["extras"]["self"]["nxAccount"] = json!(blob);
