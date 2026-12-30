@@ -767,7 +767,7 @@ pub(super) fn login_reply_for_app(app: &App, pid: Option<u64>, user_id: &str, de
     let sign = || -> anyhow::Result<(String, String)> {
         // The access token names its device account: unlinking is about that one, not the user's others.
         // OpenPak emits BaaS grant-2 user access tokens with typ="token", iss=BAAS_ISSUER, bs:grt=2,
-        // bs:sts and jku=.../internal_certificates (shortcut: check on real console for 2124-3180).
+        // bs:sts and jku=.../internal_certificates (verified on Switch 23.6.0 with #7 and a unique pid per profile).
         let _ = aud;
         let t = now();
         let access = json!({
