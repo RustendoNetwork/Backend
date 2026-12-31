@@ -51,12 +51,33 @@ async fn network_time(headers: HeaderMap) -> Response {
 
 /// `api.hac.<env>.ctest.srv.nintendo.net/v1/ip`: qlaunch expects a JSON object with the single
 /// key `global_ip` (IPv4 string <= 15 chars). Extra keys abort parsing.
-async fn global_ip(headers: HeaderMap) -> Response {
+/// Prefers the client address observed by `App::client_ip`; falls back to `RUSTENDO_PUBLIC_IP`
+/// when that address is loopback, private, link-local, unspecified, or IPv6 (e.g. behind `sni-router`).
+async fn global_ip(
+    State(app): S,
+    axum::extract::ConnectInfo(PeerAddr(peer)): axum::extract::ConnectInfo<PeerAddr>,
+    headers: HeaderMap,
+) -> Response {
     if !is_ctest(&headers) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let ip = parse_public_ipv4(&crate::util::env("RUSTENDO_PUBLIC_IP", "127.0.0.1"));
+    let client = app.client_ip(peer.ip(), &headers);
+    let ip = resolve_global_ip(client, &crate::util::env("RUSTENDO_PUBLIC_IP", "127.0.0.1"));
     ([(header::CACHE_CONTROL, "no-store")], Json(json!({ "global_ip": ip }))).into_response()
+}
+
+fn resolve_global_ip(client: std::net::IpAddr, fallback_env: &str) -> String {
+    if let std::net::IpAddr::V4(v4) = client.to_canonical()
+        && !v4.is_loopback()
+        && !v4.is_private()
+        && !v4.is_link_local()
+        && !v4.is_unspecified()
+        && !v4.is_broadcast()
+        && !v4.is_multicast()
+    {
+        return v4.to_string();
+    }
+    parse_public_ipv4(fallback_env)
 }
 
 fn parse_public_ipv4(raw: &str) -> String {
@@ -183,21 +204,55 @@ mod tests {
         assert_eq!(parse_public_ipv4("::1"), "127.0.0.1");
     }
 
+    #[test]
+    fn resolve_global_ip_prefers_public_client_and_falls_back() {
+        assert_eq!(resolve_global_ip("198.51.100.7".parse().unwrap(), "203.0.113.10"), "198.51.100.7");
+        assert_eq!(resolve_global_ip("::ffff:198.51.100.8".parse().unwrap(), "203.0.113.10"), "198.51.100.8");
+        assert_eq!(resolve_global_ip("127.0.0.1".parse().unwrap(), "203.0.113.10"), "203.0.113.10");
+        assert_eq!(resolve_global_ip("10.0.0.5".parse().unwrap(), "203.0.113.10"), "203.0.113.10");
+        assert_eq!(resolve_global_ip("192.168.1.20".parse().unwrap(), "203.0.113.10"), "203.0.113.10");
+        assert_eq!(resolve_global_ip("2001:db8::1".parse().unwrap(), "203.0.113.10"), "203.0.113.10");
+        assert_eq!(resolve_global_ip("127.0.0.1".parse().unwrap(), "not-an-ip"), "127.0.0.1");
+    }
+
     #[tokio::test]
     async fn global_ip_endpoint_shape_and_host_check() {
+        let dir = std::env::temp_dir().join(format!("rustendo-vermillion-test-{}", random_u64()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = Arc::new(App {
+            db: JsonStore::open_file(dir.join("accounts.json")).unwrap(),
+            keys: Keys::from_file(&dir.join("k.pem")).unwrap(),
+            presence: Mutex::default(),
+            online_play: Mutex::default(),
+            online: Mutex::default(),
+            lobbies: Mutex::default(),
+            internal_key: None,
+            login_failures: Mutex::default(),
+            attempts: Mutex::default(),
+            trusted_proxies: parse_nets("test", "127.0.0.1,::1").unwrap(),
+            require_verified_email: false,
+            base_url: String::new(),
+            consoles: Mutex::default(),
+            jku: DEFAULT_JKU.into(),
+            secure_cookie: false,
+            saves: dir.join("saves"),
+        });
+        let peer = axum::extract::ConnectInfo(PeerAddr(std::net::SocketAddr::from(([198, 51, 100, 42], 12345))));
+
         let mut h = HeaderMap::new();
         h.insert(header::HOST, "evil.example.com".parse().unwrap());
-        assert_eq!(global_ip(h).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(global_ip(State(app.clone()), peer, h).await.status(), StatusCode::NOT_FOUND);
 
         let mut h = HeaderMap::new();
         h.insert(header::HOST, "api.hac.lp1.ctest.srv.nintendo.net".parse().unwrap());
-        let resp = global_ip(h).await;
+        let resp = global_ip(State(app), peer, h).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
         let bytes = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         let obj = v.as_object().unwrap();
         assert_eq!(obj.len(), 1);
-        assert!(obj["global_ip"].as_str().unwrap().parse::<std::net::Ipv4Addr>().is_ok());
+        assert_eq!(obj["global_ip"], "198.51.100.42");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -128,6 +128,7 @@ All settings are environment variables.
 | `ACCOUNT_LISTEN` / `ACCOUNT_WEB_LISTEN` | `[::]:8002` / `127.0.0.1:8080` | BaaS listener; page and app API listener |
 | `ACCOUNT_SECURE_COOKIE` | `false` | `true` when the page is served over HTTPS |
 | `ACCOUNT_TRUSTED_PROXIES` | `127.0.0.1,::1` | IPs or CIDR networks whose `X-Forwarded-For` names the client (for the per-client limits); `none` trusts none. Requests from them that name no client (consoles through the SNI router without nginx) skip the console limits, as everyone would share one |
+| `RUSTENDO_PUBLIC_IP` | `127.0.0.1` | Fallback IPv4 returned by `GET /v1/ip` (connection test) when the client address from `App::client_ip` is loopback, private, link-local, unspecified, or IPv6 (e.g. behind `sni-router`) |
 | `SNI_EXEMPT_IPS` | unset | IPs or CIDR networks of public proxies in front of the SNI router, which allows other clients 64 connections each (an IPv6 /64 is one client). Private and loopback addresses are always exempt |
 | `DAUTH_LISTEN`, `SCSI_LISTEN`, `NNCS_LISTEN`, `SNI_LISTEN` / `SNI_ROUTES` | see above | Listen addresses and SNI routes (`host=backend,*.domain=backend`) |
 | `{DAUTH,ACCOUNT,SCSI}_CERT_FILE` / `_KEY_FILE` | unset | Turns on TLS for that service (needed behind `sni-router`) |
