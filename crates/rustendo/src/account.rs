@@ -1555,7 +1555,7 @@ async fn baas_login(State(app): S, ConnectInfo(PeerAddr(peer)): ConnectInfo<Peer
     let app_auth = field(&f, "appAuthNToken");
     let verified_app = if app_auth.is_empty() { None } else { app.keys.verify_app_auth_token(app_auth) };
     let app_meta = verified_app.as_ref().map(|(ai, av)| (ai.as_str(), av.as_str()));
-    let mut reply = nalink::login_reply_for_app(&app, pid, &user_id, id, created, &client.aud, &uri, app_meta)?;
+    let mut reply = nalink::login_reply_for_app(&app, pid, &user_id, id, created, &uri, app_meta)?;
     // Keep the accepted OpenPak user shape for every linked /login (with or without appAuthNToken).
     if pid.is_some() {
         let user = &mut reply["user"];
@@ -1987,6 +1987,24 @@ mod tests {
         let id_payload: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(linked["idToken"].as_str().unwrap().split('.').nth(1).unwrap()).unwrap()).unwrap();
         assert_eq!(id_payload["nintendo"]["ai"], "0100000000001014");
         assert_eq!(id_payload["nintendo"]["av"], "00000000");
+
+        // A tampered appAuthNToken payload must be rejected and fall back to the default ai/av.
+        let mut parts = app_token.split('.').collect::<Vec<_>>();
+        let forged = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({
+            "iss": "aauth-lp1.ndas.srv.nintendo.net",
+            "typ": "application_auth_token",
+            "iat": t_now,
+            "exp": t_now + 3600,
+            "nintendo": {"ai": "FORGED", "av": "99999999"}
+        })).unwrap());
+        parts[1] = &forged;
+        let forged_login = format!("{login}&appAuthNToken={}", parts.join("."));
+        let (_, _, body) = call(&r, bearer_req("POST", "/1.0.0/login", &anon, forged_login)).await;
+        let forged_reply = json_of(&body);
+        let forged_id_payload: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(forged_reply["idToken"].as_str().unwrap().split('.').nth(1).unwrap()).unwrap()).unwrap();
+        assert_eq!(forged_id_payload["nintendo"]["ai"], "0100f8f0000a2000");
+        assert_eq!(forged_id_payload["nintendo"]["av"], "0033");
+        assert!(forged_reply.get("summary").is_none());
         assert!(app.keys.verify_baas_access(linked["accessToken"].as_str().unwrap(), "https://e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com").is_some());
         let (s, _, body) = call(&r, axum::http::Request::get("/1.0.0/internal_certificates").body(Body::empty()).unwrap()).await;
         assert_eq!(s, StatusCode::OK);

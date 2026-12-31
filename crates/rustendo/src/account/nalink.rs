@@ -711,8 +711,6 @@ pub(super) fn device_login(app: &App, id: &str, password: &str, can_create: impl
     }
 }
 
-/// Login reply: tokens plus the user. Unlinked users get tokens without a pid, which game servers
-/// refuse (they need the pid claim).
 fn uuid4() -> String {
     let mut b = random_bytes(16);
     b[6] = (b[6] & 0x0f) | 0x40;
@@ -747,11 +745,13 @@ fn baas_id_token(app: &App, sub: &str, device_id: &str, pid: Option<u64>, app_me
     )
 }
 
-pub(super) fn login_reply(app: &App, pid: Option<u64>, user_id: &str, device_id: &str, created: u64, aud: &str, uri: &Uri) -> Result<Json<Value>, Response> {
-    login_reply_for_app(app, pid, user_id, device_id, created, aud, uri, None)
+/// Login reply: tokens plus the user. Unlinked users get tokens without a pid, which game servers
+/// refuse (they need the pid claim).
+pub(super) fn login_reply(app: &App, pid: Option<u64>, user_id: &str, device_id: &str, created: u64, uri: &Uri) -> Result<Json<Value>, Response> {
+    login_reply_for_app(app, pid, user_id, device_id, created, uri, None)
 }
 
-pub(super) fn login_reply_for_app(app: &App, pid: Option<u64>, user_id: &str, device_id: &str, created: u64, aud: &str, uri: &Uri, app_meta: Option<(&str, &str)>) -> Result<Json<Value>, Response> {
+pub(super) fn login_reply_for_app(app: &App, pid: Option<u64>, user_id: &str, device_id: &str, created: u64, uri: &Uri, app_meta: Option<(&str, &str)>) -> Result<Json<Value>, Response> {
     if let Some(pid) = pid {
         let (banned, verified) = app.db.read(|d| d.accounts.get(&pid).map(|a| (a.banned || a.locked, a.email_verified))).unwrap_or((true, false));
         if banned {
@@ -770,7 +770,6 @@ pub(super) fn login_reply_for_app(app: &App, pid: Option<u64>, user_id: &str, de
         // The access token names its device account: unlinking is about that one, not the user's others.
         // OpenPak emits BaaS grant-2 user access tokens with typ="token", iss=BAAS_ISSUER, bs:grt=2,
         // bs:sts and jku=.../internal_certificates (verified on Switch 23.6.0 with #7 and a unique pid per profile).
-        let _ = aud;
         let t = now();
         let access = json!({
             "sub": sub,
@@ -825,7 +824,7 @@ async fn federation(State(app): S, uri: Uri, headers: HeaderMap, Form(f): Fields
         }
     }
     tracing::info!(target: "nalink", pid, device = id, "baas: federation linked");
-    let mut reply = login_reply(&app, Some(pid), "", &id, t, &client.aud, &uri)?;
+    let mut reply = login_reply(&app, Some(pid), "", &id, t, &uri)?;
     // Keep the existing "Register a profile" import fallback confined to federation.
     // Without a profile here the applet reports that the account has never used a Switch.
     let user = &mut reply["user"];

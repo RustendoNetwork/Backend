@@ -256,7 +256,7 @@ async fn application_auth_token(State(keys): State<Arc<Keys>>, Form(f): Fields) 
         }
     };
     let id_lower = id.to_ascii_lowercase();
-    let settings = if id_lower.len() == 16 && !id_lower.starts_with("01000000000") {
+    let settings = if id_lower.len() == 16 && !id_lower.starts_with("010000000000") {
         json!([{ "nas:client_id": id_lower, "nas:redirect_uri": format!("npf{id_lower}://auth") }])
     } else {
         json!([])
