@@ -154,6 +154,37 @@ impl Keys {
         let c = jsonwebtoken::decode::<Claims>(token, &self.dec, &v).ok()?.claims;
         (c.typ == typ).then_some(c)
     }
+
+    /// Accepts either legacy `typ: "baas_access"` tokens or OpenPak-shaped grant-2 user access
+    /// tokens (`typ: "token"`, `iss == baas_issuer`, `bs:grt == 2`) with a single signature check.
+    pub fn verify_baas_access(&self, token: &str, baas_issuer: &str) -> Option<Claims> {
+        let mut v = Validation::new(Algorithm::RS256);
+        v.validate_aud = false;
+        let raw = jsonwebtoken::decode::<serde_json::Value>(token, &self.dec, &v).ok()?.claims;
+        let is_legacy = raw["typ"].as_str() == Some("baas_access");
+        let is_grant2 = raw["typ"].as_str() == Some("token")
+            && raw["iss"].as_str() == Some(baas_issuer)
+            && raw["bs:grt"].as_u64() == Some(2);
+        if is_legacy || is_grant2 {
+            return serde_json::from_value(raw).ok();
+        }
+        None
+    }
+
+    /// Verifies an `application_auth_token` signed by this key and returns `(ai, av)`.
+    pub fn verify_app_auth_token(&self, token: &str) -> Option<(String, String)> {
+        let mut v = Validation::new(Algorithm::RS256);
+        v.validate_aud = false;
+        let raw = jsonwebtoken::decode::<serde_json::Value>(token, &self.dec, &v).ok()?.claims;
+        if raw["typ"].as_str() != Some("application_auth_token")
+            || raw["iss"].as_str() != Some("aauth-lp1.ndas.srv.nintendo.net")
+        {
+            return None;
+        }
+        let ai = raw["nintendo"]["ai"].as_str().filter(|s| !s.is_empty() && s.len() <= 32)?;
+        let av = raw["nintendo"]["av"].as_str().filter(|s| !s.is_empty() && s.len() <= 32).unwrap_or("0033");
+        Some((ai.to_string(), av.to_string()))
+    }
 }
 
 #[cfg(test)]

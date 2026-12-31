@@ -60,7 +60,7 @@ pub async fn run() -> anyhow::Result<()> {
 
 async fn pid_of(s: &Scsi, headers: &HeaderMap) -> ApiResult<u64> {
     let pid = bearer(headers)
-        .and_then(|t| s.keys.verify(t, "baas_access"))
+        .and_then(|t| s.keys.verify_baas_access(t, "https://e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com"))
         .and_then(|c| c.pid)
         .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "invalid access token"))?;
     if let Some((host, key)) = &s.account {

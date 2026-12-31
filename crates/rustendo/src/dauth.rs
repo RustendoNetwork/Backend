@@ -255,10 +255,16 @@ async fn application_auth_token(State(keys): State<Arc<Keys>>, Form(f): Fields) 
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
+    let id_lower = id.to_ascii_lowercase();
+    let settings = if id_lower.len() == 16 && !id_lower.starts_with("010000000000") {
+        json!([{ "nas:client_id": id_lower, "nas:redirect_uri": format!("npf{id_lower}://auth") }])
+    } else {
+        json!([])
+    };
     Json(json!({
         "expires_in": DAY,
         "application_auth_token": token,
-        "settings": [],
+        "settings": settings,
         "online_play_policy": "MEMBERSHIP_REQUIRED",
         "policy_handler": "SYSTEM",
     }))
@@ -272,7 +278,7 @@ fn application_token(keys: &Keys, app_id: &str, app_ver: &str) -> anyhow::Result
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     let device = "rustendo-device";
     let serial = console_serial(device);
-    let b64 = |n| STANDARD.encode(random_bytes(n));
+    let b64 = |n| URL_SAFE_NO_PAD.encode(random_bytes(n));
     keys.sign_value(
         &json!({
             "iss": "aauth-lp1.ndas.srv.nintendo.net", "jti": random_token(16),
