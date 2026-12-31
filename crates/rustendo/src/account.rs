@@ -1897,7 +1897,7 @@ mod tests {
         let unlinked = json_of(&body);
         assert_eq!(app.keys.verify(unlinked["idToken"].as_str().unwrap(), "id_token").unwrap().pid, None, "no pid before linking");
 
-        // Unlinked GET keeps createdAt (case-insensitive id) and PATCH echoes permissions.
+        // Unlinked GET keeps createdAt (case-insensitive id), and PATCH keeps createdAt without echoing unstored permissions.
         let unlinked_id = unlinked["user"]["id"].as_str().unwrap();
         let unlinked_tok = unlinked["accessToken"].as_str().unwrap();
         let expected_created = unlinked["user"]["createdAt"].as_u64().unwrap();
@@ -1915,8 +1915,7 @@ mod tests {
         assert_eq!(s, StatusCode::OK, "{body}");
         let patched = json_of(&body);
         assert_eq!(patched["createdAt"].as_u64(), Some(expected_created));
-        assert_eq!(patched["permissions"]["personalAnalytics"], true);
-        assert_eq!(patched["permissions"]["presence"], "SELF");
+        assert_eq!(patched["permissions"]["presence"], "FRIENDS");
 
         // Sign-in page: a web redirect is refused, a wrong password shows the page again.
         let q = "client_id=75fe236362ff5f8b&redirect_uri=nintendo%3A%2F%2Faccount.nx.sys&response_type=code&scope=nx&state=xyz";

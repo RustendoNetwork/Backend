@@ -966,11 +966,10 @@ async fn patch_user(State(app): S, uri: Uri, headers: HeaderMap, Path(id): Path<
     }
     let nx_account = set("/extras/self/nxAccount").and_then(Value::as_str).filter(|s| s.len() <= 4096);
     if let Some(pid) = pid.filter(|_| !permissions.is_empty() || nx_account.is_some()) {
-        let perms = permissions.clone();
         app.db
             .write(|d| {
                 let p = d.baas_profiles.entry(pid).or_default();
-                p.permissions.extend(perms);
+                p.permissions.extend(permissions);
                 if let Some(blob) = nx_account {
                     p.nx_account = blob.into();
                 }
@@ -982,9 +981,6 @@ async fn patch_user(State(app): S, uri: Uri, headers: HeaderMap, Path(id): Path<
         if let Some(v) = set(&format!("/{name}")).filter(|v| v.is_string()) {
             user[name] = v.clone();
         }
-    }
-    for (k, v) in permissions {
-        user["permissions"][k] = v;
     }
     if let Some(blob) = nx_account {
         user["extras"]["self"]["nxAccount"] = json!(blob);
