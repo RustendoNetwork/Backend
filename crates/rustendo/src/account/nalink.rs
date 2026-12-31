@@ -926,8 +926,20 @@ async fn image_upload(State(app): S, uri: Uri, headers: HeaderMap, _body: Bytes)
 }
 
 async fn get_user(State(app): S, uri: Uri, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Value>, Response> {
-    let (pid, _) = own_user(&app, &headers, &id, &uri)?;
-    let created = pid.and_then(|p| app.db.read(|d| d.accounts.get(&p).map(|a| a.created))).unwrap_or(0);
+    let (pid, device) = own_user(&app, &headers, &id, &uri)?;
+    let created = app
+        .db
+        .read(|d| {
+            pid.and_then(|p| d.accounts.get(&p).map(|a| a.created)).or_else(|| {
+                device
+                    .as_deref()
+                    .and_then(|dev| d.device_accounts.get(dev))
+                    .filter(|a| a.user_id.eq_ignore_ascii_case(&id))
+                    .or_else(|| d.device_accounts.values().find(|a| a.user_id.eq_ignore_ascii_case(&id)))
+                    .map(|a| a.created)
+            })
+        })
+        .unwrap_or(0);
     Ok(Json(user_json(&app, pid, &id, created, None)))
 }
 

@@ -1897,6 +1897,26 @@ mod tests {
         let unlinked = json_of(&body);
         assert_eq!(app.keys.verify(unlinked["idToken"].as_str().unwrap(), "id_token").unwrap().pid, None, "no pid before linking");
 
+        // Unlinked GET keeps createdAt (case-insensitive id), and PATCH keeps createdAt without echoing unstored permissions.
+        let unlinked_id = unlinked["user"]["id"].as_str().unwrap();
+        let unlinked_tok = unlinked["accessToken"].as_str().unwrap();
+        let expected_created = unlinked["user"]["createdAt"].as_u64().unwrap();
+        assert!(expected_created > 0);
+        let (s, _, body) = call(&r, bearer_req("GET", &format!("/1.0.0/users/{}", unlinked_id.to_ascii_uppercase()), unlinked_tok, String::new())).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert_eq!(json_of(&body)["createdAt"].as_u64(), Some(expected_created));
+        let patch = json!([
+            {"op": "replace", "path": "/permissions/personalAnalytics", "value": true},
+            {"op": "replace", "path": "/permissions/presence", "value": "SELF"}
+        ]);
+        let mut req = bearer_req("PATCH", &format!("/1.0.0/users/{unlinked_id}"), unlinked_tok, patch.to_string());
+        req.headers_mut().insert(header::CONTENT_TYPE, "application/json-patch+json".parse().unwrap());
+        let (s, _, body) = call(&r, req).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let patched = json_of(&body);
+        assert_eq!(patched["createdAt"].as_u64(), Some(expected_created));
+        assert_eq!(patched["permissions"]["presence"], "FRIENDS");
+
         // Sign-in page: a web redirect is refused, a wrong password shows the page again.
         let q = "client_id=75fe236362ff5f8b&redirect_uri=nintendo%3A%2F%2Faccount.nx.sys&response_type=code&scope=nx&state=xyz";
         let evil = q.replace("nintendo%3A%2F%2Faccount.nx.sys", "https%3A%2F%2Fevil.example");
