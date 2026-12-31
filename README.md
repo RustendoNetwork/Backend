@@ -211,7 +211,8 @@ See [docs/ssbu.md](docs/ssbu.md).
   - `penne.rs`, `penne_proto.rs`: the `PowerState` and `DAPresence` frames, and what a friend event must carry.
   - `nalink.rs`: the device account password format, taking in device accounts from another network,
     unlinking, silent authorize, image upload, the profile sync reply and the membership replies.
-  - `baas_friends.rs`: the friend-code query, blocks and friend settings.
+  - `baas_friends.rs`: the friend-code query, blocks and friend settings, and `default_avatar.jpg`
+    (with its 128 and 512 versions `default_avatar_128.jpg` and `default_avatar_512.jpg`).
   - `npln.rs`, `vermillion.rs`: account links answering any method, the family and nearby-console replies, and the
     console's network time.
   - Super Mario Party Jamboree in `crates/npln`: how its rooms, room sync and sign-in behave, from OpenPak's npln.
