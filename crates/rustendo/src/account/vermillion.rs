@@ -42,7 +42,7 @@ async fn none(headers: HeaderMap, body: Value) -> Response {
 /// without it. Firmware 23 takes only this one key, as a string of milliseconds (OpenPak nx-baas
 /// `internal/services/netdiag.go`, AGPL-3.0-only; README Credits).
 async fn network_time(headers: HeaderMap) -> Response {
-    if !host(&headers).contains(".ctest.") {
+    if !is_ctest(&headers) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
@@ -52,15 +52,33 @@ async fn network_time(headers: HeaderMap) -> Response {
 /// `api.hac.<env>.ctest.srv.nintendo.net/v1/ip`: qlaunch expects a JSON object with the single
 /// key `global_ip` (IPv4 string <= 15 chars). Extra keys abort parsing.
 async fn global_ip(headers: HeaderMap) -> Response {
-    if !host(&headers).contains(".ctest.") {
+    if !is_ctest(&headers) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let ip = crate::util::env("RUSTENDO_PUBLIC_IP", "127.0.0.1");
+    let ip = parse_public_ipv4(&crate::util::env("RUSTENDO_PUBLIC_IP", "127.0.0.1"));
     ([(header::CACHE_CONTROL, "no-store")], Json(json!({ "global_ip": ip }))).into_response()
 }
 
+fn parse_public_ipv4(raw: &str) -> String {
+    match raw.trim().parse::<std::net::Ipv4Addr>() {
+        Ok(ip) => ip.to_string(),
+        Err(_) => {
+            tracing::warn!(target: "nalink", raw, "vermillion: invalid RUSTENDO_PUBLIC_IP, falling back to 127.0.0.1");
+            "127.0.0.1".to_string()
+        }
+    }
+}
+
 fn host(h: &HeaderMap) -> String {
-    h.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase()
+    h.get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(':').next().unwrap_or(s))
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn is_ctest(h: &HeaderMap) -> bool {
+    host(h).ends_with(".ctest.srv.nintendo.net")
 }
 
 fn is_gw(h: &HeaderMap) -> bool {
@@ -147,4 +165,39 @@ fn derive_device_id(did: &str) -> String {
         }
     }
     unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctest_host_and_ipv4_validation() {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "API.HAC.LP1.CTEST.SRV.NINTENDO.NET:443".parse().unwrap());
+        assert!(is_ctest(&h));
+        h.insert(header::HOST, "evil.ctest.example.com".parse().unwrap());
+        assert!(!is_ctest(&h));
+        assert_eq!(parse_public_ipv4(" 203.0.113.10 "), "203.0.113.10");
+        assert_eq!(parse_public_ipv4("not-an-ip"), "127.0.0.1");
+        assert_eq!(parse_public_ipv4("::1"), "127.0.0.1");
+    }
+
+    #[tokio::test]
+    async fn global_ip_endpoint_shape_and_host_check() {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "evil.example.com".parse().unwrap());
+        assert_eq!(global_ip(h).await.status(), StatusCode::NOT_FOUND);
+
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "api.hac.lp1.ctest.srv.nintendo.net".parse().unwrap());
+        let resp = global_ip(h).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        let obj = v.as_object().unwrap();
+        assert_eq!(obj.len(), 1);
+        assert!(obj["global_ip"].as_str().unwrap().parse::<std::net::Ipv4Addr>().is_ok());
+    }
 }
