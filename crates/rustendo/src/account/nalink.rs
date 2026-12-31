@@ -713,9 +713,6 @@ pub(super) fn device_login(app: &App, id: &str, password: &str, can_create: impl
 
 /// Login reply: tokens plus the user. Unlinked users get tokens without a pid, which game servers
 /// refuse (they need the pid claim).
-/// The BaaS ID token (Switch-Tokens wiki): the console decodes this to confirm the account is a
-/// registered network service account. Carries the documented BaaS claims and also keeps our `pid`,
-/// so our own game servers still verify it by `typ`+`pid`. jku -> the BaaS certificates URL.
 fn uuid4() -> String {
     let mut b = random_bytes(16);
     b[6] = (b[6] & 0x0f) | 0x40;
@@ -726,6 +723,9 @@ fn uuid4() -> String {
     )
 }
 
+/// The BaaS ID token (Switch-Tokens wiki): the console decodes this to confirm the account is a
+/// registered network service account. Carries the documented BaaS claims and also keeps our `pid`,
+/// so our own game servers still verify it by `typ`+`pid`. jku -> the BaaS certificates URL.
 fn baas_id_token(app: &App, sub: &str, device_id: &str, pid: Option<u64>, app_meta: Option<(&str, &str)>) -> anyhow::Result<String> {
     let now = now();
     let (ai, av) = app_meta.unwrap_or(("0100f8f0000a2000", "0033"));
@@ -762,7 +762,9 @@ pub(super) fn login_reply_for_app(app: &App, pid: Option<u64>, user_id: &str, de
         }
     }
     let mut user = user_json(app, pid, user_id, created, None);
-    user["etag"] = json!(format!("\"{}\"", device_id.to_ascii_lowercase()));
+    if !device_id.is_empty() {
+        user["etag"] = json!(format!("\"{}\"", device_id.to_ascii_lowercase()));
+    }
     let sub = user["id"].as_str().unwrap_or(user_id).to_string();
     let sign = || -> anyhow::Result<(String, String)> {
         // The access token names its device account: unlinking is about that one, not the user's others.
