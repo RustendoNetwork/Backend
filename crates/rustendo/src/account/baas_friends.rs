@@ -76,26 +76,40 @@ async fn avatar(State(app): S, Path(key): Path<String>, Query(q): Query<HashMap<
     if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    // An unknown or unlinked user gets the nameless default.
-    let token = app.db.read(|d| nalink::avatar_token(d.accounts.values().find(|a| a.baas_id.eq_ignore_ascii_case(id))));
     // The console asks the CDN for the size it draws (`?width=128&height=128` in a friend's profile)
     // and expects exactly that, as Nintendo's CDN resizes: ask the website for that size.
     let size = q.get("width").and_then(|w| w.parse::<u32>().ok()).map_or(size, |w| w.clamp(16, 512));
-    let Some(host) = app.base_url.strip_prefix("https://").map(|h| h.split('/').next().unwrap_or(h)) else {
-        tracing::warn!(target: "nalink", base = app.base_url, "avatar: website is not https, cannot proxy");
-        return StatusCode::BAD_GATEWAY.into_response();
+    let default_avatar = |cache_control: &'static str| {
+        let bytes = default_avatar_bytes(size);
+        ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, cache_control)], with_jfif(bytes.to_vec())).into_response()
     };
+    let Some(host) = app.base_url.strip_prefix("https://").map(|h| h.split('/').next().unwrap_or(h)) else {
+        tracing::debug!(target: "nalink", base = app.base_url, size, "avatar: no https website, serving default jpeg");
+        return default_avatar("public, max-age=86400");
+    };
+    // An unknown or unlinked user gets the nameless default.
+    let token = app.db.read(|d| nalink::avatar_token(d.accounts.values().find(|a| a.baas_id.eq_ignore_ascii_case(id))));
     let request = format!("GET /icons/avatar/{size}/{token} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Rustendo (https://rustendo.network, 1)\r\nAccept: image/jpeg\r\nConnection: close\r\n\r\n");
     match discord::send(host, request.as_bytes()).await.and_then(|raw| discord::split_response(&raw)) {
         Ok((200, jpeg)) => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "public, max-age=86400")], with_jfif(jpeg)).into_response(),
         Ok((status, _)) => {
-            tracing::warn!(target: "nalink", status, size, "avatar: website refused");
-            StatusCode::BAD_GATEWAY.into_response()
+            tracing::warn!(target: "nalink", status, size, "avatar: website refused, serving default jpeg");
+            default_avatar("no-store")
         }
         Err(e) => {
-            tracing::warn!(target: "nalink", error = %e, "avatar: website unreachable");
-            StatusCode::BAD_GATEWAY.into_response()
+            tracing::warn!(target: "nalink", error = %e, "avatar: website unreachable, serving default jpeg");
+            default_avatar("no-store")
         }
+    }
+}
+
+fn default_avatar_bytes(size: u32) -> &'static [u8] {
+    if size <= 128 {
+        include_bytes!("default_avatar_128.jpg")
+    } else if size <= 256 {
+        include_bytes!("default_avatar.jpg")
+    } else {
+        include_bytes!("default_avatar_512.jpg")
     }
 }
 
@@ -525,6 +539,17 @@ mod tests {
         assert_eq!(find_request(&d, &legacy_request_id(1_000_738, 1_000_647)), None, "kept id replaces the pid id");
         assert_eq!(find_request(&d, "not-a-request-id"), None);
         assert_eq!(find_request(&d, "zzzzzzzzzzzzzzzz"), None);
+    }
+
+    #[test]
+    fn default_avatar_sizes_and_jfif() {
+        for size in [128, 256, 512] {
+            let bytes = with_jfif(default_avatar_bytes(size).to_vec());
+            assert_eq!(&bytes[..4], &[0xFF, 0xD8, 0xFF, 0xE0], "size {size} should have JFIF");
+            assert_eq!(&bytes[6..10], b"JFIF");
+        }
+        assert_ne!(default_avatar_bytes(128).len(), default_avatar_bytes(256).len());
+        assert_ne!(default_avatar_bytes(256).len(), default_avatar_bytes(512).len());
     }
 
     #[test]
