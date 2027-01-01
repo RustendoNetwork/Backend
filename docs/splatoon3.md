@@ -21,16 +21,26 @@ the Nextendo project measured against Nintendo's service.
   `<data>/signing_key.pem`.
 - For friends, blocks and posting bans, npln needs `NEX_ACCOUNT_URL` and `RUSTENDO_INTERNAL_KEY` (the account service's
   key). Without the key nobody has friends or blocks in the game, and everyone may post.
-- For gear orders and moderation, npln also needs `NPLN_INTERNAL_LISTEN`: its plain-HTTP `/internal` API, below.
-- Open UDP 3478 and 3479 (STUN and TURN), 7777 (latency) and 10025, 10125 and 33334 (NAT check).
+- For Splatfests, gear orders and moderation, npln also needs `NPLN_INTERNAL_LISTEN`: its plain-HTTP `/internal` API, below.
+  The account service needs `NPLN_INTERNAL_URL` for Splatfests.
+- Open UDP 3478 and 3479 (STUN and TURN), 7777 (latency) and 10025, 10125 and 33334 (NAT check),
+  33335 and 34343 (Pia reports, not answered).
 - A player signs in with their Rustendo account's id token. `NPLN_OPEN_SIGN_IN=1` accepts any token (testing only).
-- A console must accept your certificate: Borealis installs the patches for that. By OpenPak's test on a Switch (game
-  version 11.3.0) the game itself needs no patch.
+- A console must accept your certificate: Borealis installs the patches for that. The game checks certificates
+  itself, so the system patch is not enough: it needs Borealis's `npln_game_ca_verification` patch, which matches one
+  game version (12.0.1). Without it a console shows `2321-4992` in the lobby.
+- The game asks BCAT, Nintendo's delivery service, for data before it goes online, and Rustendo delivers none. Borealis's
+  `splatoon3_bcat_sync` patch (12.0.1) makes the game go on without it. Without the patch a console shows `2122-2404`,
+  or `2122-2502` if `SNI_ROUTES` has no entry for `bcat-list-lp1.cdn.nintendo.net`.
 - The console's clock must be set from the network, or the game does not sign in (OpenPak's finding). It asks
   `api.hac.lp1.ctest.srv.nintendo.net/v1/time`, which the account service answers; a certificate made before that was
   added does not name the host, so make a new one. The community `sys-patch` module's `blankcal0crashfix_17.0.0+` patch
   stops the clock from being set: set it to `0` in that module's settings.
 - `NPLN_LATENCY_HOST`: the public IP of this server's UDP ports.
+- `SPLATOON3_MIN_PLAYERS` (2-7): a public battle starts with this many players once the one who waited longest has
+  searched for 60 seconds. Unset, battles need eight. Every player needs Borealis's `splatoon3_short_lobbies` patch
+  (12.0.1), and the server cannot tell who has it: a player without it gets an error. Splatfest battles always need
+  full teams. Not yet tested with the game.
 - Players behind strict NATs are relayed by the built-in TURN server on UDP 3479 (`crates/npln/src/turn.rs`). Two
   players who both use it need no other port. For one who does and one who does not, also open UDP 49160-49359
   (`NPLN_TURN_PORTS`, first-last). A relayed match costs this server its traffic, in and out. IPv4 only.
@@ -47,7 +57,7 @@ Saves, documents and ranks are kept in one file per player, `splatoon3/<user>.js
 | Part | Notes |
 |---|---|
 | Sign-in | Signed tokens (ES256): this game reads them, they cannot be opaque |
-| Saves | Create (a new save starts at level 10), read, write (what is sent is merged in), rename, delete |
+| Saves | Create, read (a save below level 10 is raised to it, new or old), write (what is sent is merged in), rename, delete |
 | Schedules | Battles, Salmon Run and the season, computed from the time: the same for every server, not Nintendo's |
 | Records | Rank, X Power, challenges, power measurements and tags, made with their starting values |
 | Documents | A player writes only their own; one commit is stored whole or not at all |
@@ -56,12 +66,12 @@ Saves, documents and ranks are kept in one file per player, `splatoon3/<user>.js
 | Private battles | Rooms with a password and a room ID; ten places. Open to new players at once: the game otherwise asks for a first public battle, which needs eight players |
 | Battle history | Each player's last 50 battles. Without powers before and after, and the exact length |
 | Salmon Run points | The Grizzco point cards (total, and one per shift). The points of a shift follow a rule fitted to 17 of Nintendo's results |
-| Public battles | Start with eight players who search the same thing. Parties of up to four stay in one match |
+| Public battles | Start with eight players who search the same thing, or fewer after 60 seconds if `SPLATOON3_MIN_PLAYERS` allows it. Parties of up to four stay in one match |
 | Salmon Run | Four players, or two and more after 30 seconds |
 | Referee | The result more than half the players report decides a match (see below) |
 | Ratings | Glicko-2 for turf war, Anarchy and X battles the matcher made (see below) |
 | Big Run, Eggstra Work, Challenges | The ones you schedule (see below) |
-| Splatfests | The server's side: teams, matchmaking, Tricolor, results, news. To play one you also need its data pack on the console (see below) |
+| Splatfests | Scheduled through the account service: teams, matchmaking, Tricolor, results, news, and the data pack for Eden (see below). Not yet held in the game |
 | Gear orders | You order gear for a player (see below) |
 | Leaderboards | X Power by rule, the best shifts of a Big Run or Eggstra Work and everyone's Golden Eggs in a Big Run, the ratings of a Challenge |
 | Lockers, plaza | Lockers, locker photos, drawings and Tableturf decks of other players, and "Fresh!" votes (one per player) |
@@ -163,19 +173,47 @@ game's English ones, where known.
 
 ## Splatfests
 
-**Rustendo cannot run a whole Splatfest by itself.** The game takes a Splatfest's art and words from a data pack that
-reaches the console through BCAT, Nintendo's delivery service. Rustendo has no such pack and does not deliver any. You
-must make the pack, encrypt it with keys of your own, and get it onto each console. Without it, expect the game not to
-start the Splatfest. The server's side has only been tested with unit tests and an HTTP/2 client.
+The game takes a Splatfest's art and words from a data pack that reaches the console through BCAT, Nintendo's delivery
+service. None ship with Rustendo: the operator supplies them. **No Splatfest has been held in the game on Rustendo yet.**
+The server's side is tested with unit tests and the real packs, not with a console.
 
-List a Splatfest in the same `splatoon3-events.json`:
+**Set up the packs once.** The RAMDRAGONS BCAT archive has the packs of the past Splatfests in its folder
+`Splatoon 3 (Thunder) - Encrypted`. Put all that is in it in `bcat/0100c2500fc20000/packs` in the data folder of the
+account service (`BCAT_DIR`, see the README):
+
+```text
+bcat/0100c2500fc20000/packs/decryptionKeys.json
+bcat/0100c2500fc20000/packs/JUEA-00201 - Speed vs. Power vs. Tactics/us-default/files/...
+```
+
+All packs stay there. A pack is offered when `decryptionKeys.json` has its keys for the notice, the battles and at least
+one result. The account service needs `NPLN_INTERNAL_URL` and `RUSTENDO_INTERNAL_KEY`, npln `NPLN_INTERNAL_LISTEN` and
+the same key.
+
+**Schedule one** through the account service, with `X-Internal-Key: $RUSTENDO_INTERNAL_KEY` (there is no admin page
+here). `GET /api/admin/splatoon3/fests` lists the packs that can be used and the schedule; `POST
+/api/admin/splatoon3/fests` `{pack, start}` schedules one, with `pack` a folder name from that list and `start` when its
+battles start (an even hour, UTC, as `2027-02-06T00:00:00Z`); `DELETE /api/admin/splatoon3/fests/{id}` takes it off.
+Teams open 184 hours before the start, battles last 48 hours, and the result is out 2 hours later. No restart is needed.
+Two Splatfests may not overlap, from team choice to result.
+
+- Each gets a new id (`RSTD-00001` and so on), also when it is held again: a save remembers the Splatfests it joined.
+  The pack's `summary.yml` is served with that id; its other files are unchanged.
+- **Results:** the archive only has the key for the result scene of the team that won back then. When another team wins,
+  the game gets no key for it and cannot show the scene. What it does then is not known.
+- **Delivery:** `/api/bcat/0100c2500fc20000` serves the pack of the Splatfest that is announced, else of the next one. The
+  Rustendo build of Eden fetches it when the game syncs BCAT, at its start. A console does not get it yet: it asks in
+  Nintendo's own protocol.
+
+The schedule is kept in npln's `splatoon3-events.json`, where a Splatfest can also be written by hand, for other times or
+a pack of your own:
 
 ```json
 {
   "splatfests": [
     {
-      "id": "RSTD-00001", "start": "2027-02-06T00:00:00Z",
-      "game_data": "rstd-00001", "game_data_revision": "<40 hex digits>",
+      "id": "RSTD-00001", "start": "2027-02-06T00:00:00Z", "pack": "JUEA-00201 - Speed vs. Power vs. Tactics",
+      "game_data": "juea-ability", "game_data_revision": "<40 hex digits>",
       "keys": { "notice": "<32 hex digits>", "start": "<32 hex digits>", "result": "<32 hex digits>" }
     }
   ]
@@ -184,14 +222,15 @@ List a Splatfest in the same `splatoon3-events.json`:
 
 | Field | Values |
 |---|---|
-| `id` | Four capitals, `-`, five digits. Use a new one each time: a save remembers the Splatfests it joined |
+| `id` | Four capitals, `-`, five digits. Use a new one each time |
+| `pack` | The pack's folder. Without it nothing is delivered |
 | `open` | When players can choose a team; default 184 hours before `start` |
 | `start`, `mid`, `end` | The battles, and halftime; default 24 hours to `mid` and 48 to `end` |
 | `close` | When the result is out; default 2 hours after `end` |
 | `regions` | Of `JP`, `US`, `EU` and `AP`; default all |
 | `teams` | 3 (default) or 2. Tricolor battles need 3 |
-| `game_data`, `game_data_revision` | The pack's name (default: the id in lower case) and its digest. Both must match the pack |
-| `keys` | What the pack's files are encrypted with; `alpha`, `bravo` and `charlie` are optional. Each is given out only when its phase begins |
+| `game_data`, `game_data_revision` | `FestResourceID` and `FestResourceRevision` in the pack's `summary.yml` |
+| `keys` | What the pack's files are encrypted with. `alpha`, `bravo` and `charlie` are optional: with any of them, the winner's is the result's key. Each is given out only when its phase begins |
 | `tricolor_stages` | Two different stage ids; default `[2, 12]` |
 
 All times must be at an even hour (UTC).
@@ -266,7 +305,8 @@ not rated, and the log says "not rated" and why. Capture a real request to settl
 - **The verdict** `@@RefereeResult/<id>` has status -1 (accepted), 0 (kick off, once a console wrote its `@@Profile`)
   and 1 (decided). It never goes back.
 - **An ICE server set** with any field missing is dropped by the game, which then sends no STUN at all.
-- **A public battle below eight players** is refused by the game (2321-3072).
+- **A public battle below eight players** is refused by the game (2321-3072), unless it has Borealis's
+  `splatoon3_short_lobbies` patch.
 - **Listing documents** (`RunQuery`) shows a player their own documents and everyone's posts. OpenPak's server lists
   everyone's documents. If a list in the game stays empty, look here first. Any document can be read by its exact name.
 

@@ -24,6 +24,7 @@ mod bcat;
 mod console_presence;
 mod lobbies;
 mod met;
+mod splatfests;
 mod nalink;
 mod npln;
 mod penne;
@@ -40,8 +41,42 @@ mod oauth {
 /// build has no website (`base_url` is empty), so it never gets this far: consoles show the default.
 /// Staff roles (met.rs shows them); the public build has none.
 mod roles {
-    pub(super) fn shown(_app: &super::App, _a: &super::Account) -> Option<&'static str> {
+    use super::{ApiResult, App, Data, HeaderMap, StatusCode, err};
+
+    pub(super) fn shown(_app: &App, _a: &super::Account) -> Option<&'static str> {
         None
+    }
+
+    /// Staff-only routes (splatfests.rs). Nobody is staff here: the operator sends `X-Internal-Key`
+    /// (`RUSTENDO_INTERNAL_KEY`), as for `/internal/*`, and acts as pid 0.
+    pub(super) fn allow(app: &App, headers: &HeaderMap, _permission: &str) -> ApiResult<u64> {
+        let given = headers.get("x-internal-key").and_then(|v| v.to_str().ok()).unwrap_or_default();
+        match &app.internal_key {
+            Some(key) if !given.is_empty() && super::ct_eq(given, key) => Ok(0),
+            _ => Err(err(StatusCode::FORBIDDEN, "send X-Internal-Key: $RUSTENDO_INTERNAL_KEY")),
+        }
+    }
+
+    pub(super) fn record(_d: &mut Data, _by: u64, _action: &str, _target: &str, _detail: &str) {}
+}
+
+/// npln's internal API (`NPLN_INTERNAL_URL`), for Splatfest pack delivery (splatfests.rs).
+mod mkw {
+    use super::{ApiResult, App, StatusCode, Value, err};
+
+    pub(super) async fn npln_bytes(app: &App, method: &str, path: &str, body: &str) -> ApiResult<Vec<u8>> {
+        let (Some(host), Some(key)) = (&app.npln, &app.internal_key) else {
+            return Err(err(StatusCode::SERVICE_UNAVAILABLE, "NPLN_INTERNAL_URL / RUSTENDO_INTERNAL_KEY are not set"));
+        };
+        let (status, bytes) = rustendo_common::internal::request_raw(host, key, method, path, body).await.map_err(|e| {
+            tracing::warn!("npln {method} {path}: {e:#}");
+            err(StatusCode::BAD_GATEWAY, "npln could not be reached")
+        })?;
+        if (200..300).contains(&status) {
+            return Ok(bytes);
+        }
+        let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        Err(err(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), v["error"].as_str().unwrap_or("npln refused it")))
     }
 }
 
@@ -518,6 +553,8 @@ struct App {
     /// Live lobby snapshots reported by game servers (lobbies.rs).
     lobbies: Mutex<lobbies::Lobbies>,
     internal_key: Option<String>,
+    /// npln's internal `host:port` (`NPLN_INTERNAL_URL`), for Splatfest packs (splatfests.rs).
+    npln: Option<String>,
     /// pid -> (window start, failed logins).
     login_failures: Mutex<HashMap<u64, (u64, u32)>>,
     /// Per `RateBucket`: client -> (window start, attempts).
@@ -645,6 +682,7 @@ pub async fn run() -> anyhow::Result<()> {
         online: Mutex::default(),
         lobbies: Mutex::default(),
         internal_key: env_opt("RUSTENDO_INTERNAL_KEY"),
+        npln: env_opt("NPLN_INTERNAL_URL").map(|u| u.trim_start_matches("http://").trim_end_matches('/').to_string()),
         login_failures: Mutex::default(),
         attempts: Mutex::default(),
         trusted_proxies: parse_nets("ACCOUNT_TRUSTED_PROXIES", &env("ACCOUNT_TRUSTED_PROXIES", "127.0.0.1,::1"))?,
@@ -730,6 +768,7 @@ fn router(app: Arc<App>) -> anyhow::Result<Router> {
         .route("/api/friends/blocked", get(friends_blocked))
         .route("/api/friends/settings", post(friend_settings))
         .merge(met::routes())
+        .merge(splatfests::routes())
         .route("/api/status/live", get(|| async { Json(json!({ "games": [] })) }))
         // shortcut: nex-secure does not tell the account service who is in which session yet.
         .route("/api/my-lobby", get(my_lobby))
@@ -1533,7 +1572,7 @@ async fn baas_login(State(app): S, ConnectInfo(PeerAddr(peer)): ConnectInfo<Peer
     if !app.allow_console(RateBucket::Console, peer.ip(), &headers, CONSOLE_LIMIT_PER_MIN) {
         return Err(baas_friends::fail(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "Too many requests", &uri));
     }
-    let client = bearer(&headers)
+    let _client = bearer(&headers)
         .and_then(|t| app.keys.verify(t, "baas_app"))
         .ok_or_else(|| baas_friends::fail(StatusCode::UNAUTHORIZED, "invalid_token", "Invalid Token", &uri))?;
     let (id, password) = (field(&f, "id"), field(&f, "password"));
@@ -1738,6 +1777,7 @@ mod tests {
             online: Mutex::default(),
             lobbies: Mutex::default(),
             internal_key: Some("k3y".into()),
+            npln: None,
             login_failures: Mutex::default(),
             attempts: Mutex::default(),
             trusted_proxies: parse_nets("test", "127.0.0.1,::1").unwrap(),
@@ -2137,5 +2177,16 @@ mod tests {
         d.penne_passwords.insert("fresh".into(), PennePassword { hash: "h2".into(), seen: t - 10, owners: vec![] });
         npln::prune_penne_passwords(&mut d, t);
         assert!(!d.penne_passwords.contains_key("old") && d.penne_passwords.contains_key("fresh"));
+    }
+
+    /// The Splatfest admin routes take the internal key, nothing else.
+    #[test]
+    fn staff_routes_need_the_internal_key() {
+        let (_, app) = test_app();
+        let with = |key: Option<&str>| {
+            let headers: HeaderMap = key.map(|k| (axum::http::HeaderName::from_static("x-internal-key"), k.parse().unwrap())).into_iter().collect();
+            roles::allow(&app, &headers, "splatoon3.festivals").ok()
+        };
+        assert_eq!((with(None), with(Some("nope")), with(Some("k3y"))), (None, None, Some(0)));
     }
 }

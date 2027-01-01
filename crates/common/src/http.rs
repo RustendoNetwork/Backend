@@ -119,17 +119,28 @@ impl axum::serve::Listener for TlsListener {
     }
 }
 
-/// JSON error response: `{"error": "..."}`.
-pub struct ApiError(pub StatusCode, pub String);
+/// JSON error response: `{"error": "..."}` (with `required_scope` and `WWW-Authenticate` on `insufficient_scope`).
+pub struct ApiError(pub StatusCode, pub String, pub Option<String>);
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
 pub fn err(status: StatusCode, msg: impl Into<String>) -> ApiError {
-    ApiError(status, msg.into())
+    ApiError(status, msg.into(), None)
+}
+
+/// `scope` is empty on routes no scope opens (website only): nothing to ask for, so none is named.
+pub fn insufficient_scope(scope: &str) -> ApiError {
+    ApiError(StatusCode::FORBIDDEN, "insufficient_scope".into(), (!scope.is_empty()).then(|| scope.to_owned()))
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let Some(scope) = self.2 {
+            let safe_scope: String = scope.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+            let body = serde_json::json!({ "error": self.1, "required_scope": safe_scope });
+            let hdr = format!("Bearer error=\"insufficient_scope\", scope=\"{safe_scope}\"");
+            return (self.0, [(axum::http::header::WWW_AUTHENTICATE, hdr)], Json(body)).into_response();
+        }
         (self.0, Json(serde_json::json!({ "error": self.1 }))).into_response()
     }
 }

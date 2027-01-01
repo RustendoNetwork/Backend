@@ -5,7 +5,7 @@
 //! Switch capture yet; fix them here once one is available.
 
 use crate::stream::{Error, Reader, Result, Writer};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Protocol ids and the methods implemented so far.
 /// shortcut: method numbers from public protocol notes; unchecked against a capture.
@@ -694,6 +694,8 @@ pub struct Entry {
     pub room_code: Option<u32>,
     /// Made by a search that found no room, not by a player's own create call.
     pub from_search: bool,
+    /// The participants who entered no other session since: a player is in at most one session's.
+    entered: BTreeSet<u64>,
     /// Creation order: searches list (and auto-matchmaking joins) the oldest first.
     seq: u64,
 }
@@ -794,6 +796,28 @@ impl Matchmaker {
             .collect()
     }
 
+    /// Who is together in each session, two or more. A player counts only in the session they entered last:
+    /// a game may move on to another one without leaving the first, and is then no longer there.
+    pub fn together(&self) -> Vec<(u32, BTreeSet<u64>)> {
+        self.sessions.iter().filter(|(_, e)| e.entered.len() > 1).map(|(gid, e)| (*gid, e.entered.clone())).collect()
+    }
+
+    /// `pid` entered `gid`. Leaving it again does not put them back in an earlier session: only entering that one does.
+    fn enter(&mut self, gid: u32, pid: u64) {
+        self.reconnected(pid);
+        if let Some(e) = self.sessions.get_mut(&gid) {
+            e.entered.insert(pid);
+        }
+    }
+
+    /// `pid` came back on a new connection: they count in no session of the old one ([`Matchmaker::together`])
+    /// until they enter one again.
+    pub fn reconnected(&mut self, pid: u64) {
+        for e in self.sessions.values_mut() {
+            e.entered.remove(&pid);
+        }
+    }
+
     /// The Room ID of `gid` for `pid`, who must be in it; made on first ask, kept while the session lives.
     pub fn room_code(&mut self, gid: u32, pid: u64) -> std::result::Result<u32, u32> {
         let e = self.sessions.get(&gid).ok_or(code::SESSION_VOID)?;
@@ -845,7 +869,8 @@ impl Matchmaker {
             s.system_password_enabled = false;
         }
         self.created += 1;
-        self.sessions.insert(id, Entry { session: s, participants: vec![owner], room_code: None, from_search: false, seq: self.created });
+        self.sessions.insert(id, Entry { session: s, participants: vec![owner], room_code: None, from_search: false, entered: BTreeSet::new(), seq: self.created });
+        self.enter(id, owner);
         Ok(&self.sessions[&id].session)
     }
 
@@ -877,7 +902,8 @@ impl Matchmaker {
             e.participants.push(pid);
             e.session.participation_count = e.participants.len() as u32;
         }
-        Ok(&e.session)
+        self.enter(gid, pid);
+        Ok(&self.sessions[&gid].session)
     }
 
     /// Removes `pid`; hands owner and host to the next player, and deletes an empty session.
@@ -885,6 +911,7 @@ impl Matchmaker {
         let Some(e) = self.sessions.get_mut(&gid) else { return false };
         let Some(i) = e.participants.iter().position(|&p| p == pid) else { return false };
         e.participants.remove(i);
+        e.entered.remove(&pid);
         let Some(&next) = e.participants.first() else {
             self.sessions.remove(&gid);
             return true;
@@ -953,6 +980,9 @@ impl Matchmaker {
             }
         }
         e.session.participation_count = e.participants.len() as u32;
+        for &m in &added {
+            self.enter(gid, m);
+        }
         added
     }
 
@@ -1307,6 +1337,35 @@ pub(crate) mod tests {
         assert_eq!(m.join(gid, 3, "", "").unwrap_err(), code::SESSION_VOID);
         assert!(m.create(1, session(0, 0, vec![]), vec![]).is_err());
         assert!(m.create(1, session(65, 0, vec![]), vec![]).is_err());
+    }
+
+    #[test]
+    fn a_player_is_together_only_with_those_in_the_session_entered_last() {
+        let mut m = Matchmaker::default();
+        let old = m.create(1, session(4, 1, vec![]), vec![]).unwrap().gathering.id;
+        assert!(m.together().is_empty(), "alone");
+        m.join(old, 2, "", "").unwrap();
+        assert_eq!(m.together(), [(old, [1, 2].into())]);
+
+        // 1 moves on without leaving; 3 comes into the old room and is not with them.
+        let new = m.create(1, session(4, 1, vec![]), vec![]).unwrap().gathering.id;
+        m.join(old, 3, "", "").unwrap();
+        assert_eq!(m.together(), [(old, [2, 3].into())]);
+        // Out of the new one, they are back in the old only once they join it again.
+        m.leave(new, 1);
+        assert_eq!(m.together(), [(old, [2, 3].into())]);
+        m.join(old, 1, "", "").unwrap();
+        assert_eq!(m.together(), [(old, [1, 2, 3].into())]);
+
+        m.reconnected(1);
+        assert_eq!(m.together(), [(old, [2, 3].into())]);
+        m.join(old, 1, "", "").unwrap();
+        assert_eq!(m.together(), [(old, [1, 2, 3].into())]);
+
+        // A party brought along is together in the new session.
+        let race = m.create(1, session(4, 1, vec![]), vec![]).unwrap().gathering.id;
+        assert_eq!(m.add_party(race, 1, old, &[2]), [2]);
+        assert_eq!(m.together(), [(race, [1, 2].into())]);
     }
 
     #[test]

@@ -371,7 +371,8 @@ message as that local player's speech.
   | client port (BE) | client IPv4 (BE) | answering server's IPv4 (BE)`. TT `0x65` and `0x66` go to
   nncs1, `0x67` to nncs2. `0x66` got no reply (likely the "answer from another port" test).
 - `p.srv`: 5 × 16 zero bytes to port 33334, then Pia packets (magic `32 ab 98 64`) to 33335 and
-  34343. Nothing answered and the session still worked.
+  34343. Nothing answered and the session still worked. `npln` listens on both and does not answer: a refused
+  packet (closed port on the same PC, or a firewall that rejects) ends the session in 2618-0006 on Eden for Windows.
 
 ## Running Rustendo's NEX servers for ACNH
 

@@ -33,12 +33,16 @@ gamesync.npln.nintendo.net=127.0.0.1:8006,\
 *.vermillion.srv.nintendo.net=127.0.0.1:8002,\
 api.hac.lp1.ctest.srv.nintendo.net=127.0.0.1:8002,\
 *.penne.srv.nintendo.net=127.0.0.1:8002,\
+*.pegasus.srv.nintendo.net=127.0.0.1:8002,\
 *.dragons.nintendo.net=127.0.0.1:8002,\
 *.eshop.nintendo.net=127.0.0.1:8002,\
 api-lp1.frs.srv.nintendo.net=127.0.0.1:8002,\
 *.five.nintendo.net=127.0.0.1:8002,\
 capi.lp1.op2.nintendo.net=127.0.0.1:8002,\
-bvc-hac-lp1.cdn.nintendo.net=127.0.0.1:8002";
+bvc-hac-lp1.cdn.nintendo.net=127.0.0.1:8002,\
+bcat-list-lp1.cdn.nintendo.net=127.0.0.1:8002,\
+bcat-topics-lp1.cdn.nintendo.net=127.0.0.1:8002,\
+bcat-data-lp1.cdn.nintendo.net=127.0.0.1:8002";
 
 const MAX_CONNECTIONS: usize = 8192;
 const MAX_CONNECTIONS_PER_CLIENT: usize = 64;
@@ -224,5 +228,7 @@ mod tests {
         // NSO membership check: account logs it (nalink::log_unknown) until its reply format is known.
         assert_eq!(lookup(&r, "capi.lp1.op2.nintendo.net"), Some("127.0.0.1:8002"));
         assert_eq!(lookup(&r, "aauth.lp1.op2.nintendo.net"), None);
+        // Without a route nginx answers 502, which the console shows as 2122-2502.
+        assert_eq!(lookup(&r, "bcat-list-lp1.cdn.nintendo.net"), Some("127.0.0.1:8002"));
     }
 }

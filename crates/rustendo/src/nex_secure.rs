@@ -10,6 +10,7 @@ use crate::{
 use anyhow::Context;
 use rustendo_nex::datastore::{self as ds, Backend};
 use rustendo_nex::{secure::SecureServer, transport::serve_with, websocket::Service};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// What the secure server's SYN+ACK advertises as supported functions (ACNH capture).
@@ -104,6 +105,42 @@ async fn follow_blocks(secure: Arc<SecureServer>, host: String, key: String) {
     }
 }
 
+/// How often sessions are looked at for who met: players still together at the next look have.
+const MET_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Session id -> (its players at the last look, those already told to have met).
+#[derive(Default)]
+struct Told(HashMap<u32, (BTreeSet<u64>, BTreeSet<u64>)>);
+
+impl Told {
+    /// The players of each session with someone new who stayed since the last look: a join that fails
+    /// (no connection to the host) is over by then.
+    fn news(&mut self, together: Vec<(u32, BTreeSet<u64>)>) -> Vec<Vec<u64>> {
+        let mut before = std::mem::take(&mut self.0);
+        let mut out = Vec::new();
+        for (gid, now) in together {
+            let (last, told) = before.remove(&gid).unwrap_or_default();
+            let stayed: BTreeSet<u64> = now.intersection(&last).copied().collect();
+            if stayed.len() > 1 && !stayed.is_subset(&told) {
+                out.push(stayed.iter().copied().collect());
+            }
+            self.0.insert(gid, (now, stayed));
+        }
+        out
+    }
+}
+
+/// Reports the players who met in a session, for "players you met".
+async fn follow_met(secure: Arc<SecureServer>, presence: presence::Presence) {
+    let mut told = Told::default();
+    loop {
+        for pids in told.news(secure.together()) {
+            presence.met(pids);
+        }
+        tokio::time::sleep(MET_EVERY).await;
+    }
+}
+
 /// Posts the live matchmaking sessions of this secure server to the account service every 10 s.
 async fn sync_lobbies(secure: Arc<SecureServer>, host: String, key: String, game: String, title_id: String) {
     let source = format!("nex:{game}");
@@ -164,8 +201,7 @@ pub async fn run() -> anyhow::Result<()> {
         }
     })?;
     if let Some(p) = presence.clone() {
-        let met = p.clone();
-        secure.set_met_sink(move |pids| met.met(pids.to_vec()));
+        tokio::spawn(follow_met(secure.clone(), p.clone()));
         // Names players race under (MK8 Deluxe's profile), for the admin tools to find cheaters by.
         secure.set_mii_name_sink(move |pid, block| match rustendo_nex::ranking::mii_name(block) {
             Some(name) => p.mii_name(pid, name),
@@ -365,6 +401,20 @@ mod tests {
 
     const ACCESS_KEY: &[u8] = b"6f599f81";
     const SECURE_KEY: &[u8] = b"0123456789abcdef";
+
+    #[test]
+    fn players_met_once_they_stay_together() {
+        let mut told = super::Told::default();
+        let mut look = |pids: &[u64]| told.news(if pids.len() > 1 { vec![(7, pids.iter().copied().collect())] } else { vec![] });
+        assert!(look(&[1, 2]).is_empty(), "2 just joined");
+        assert!(look(&[1, 3]).is_empty(), "2 did not get in, 3 just joined");
+        assert_eq!(look(&[1, 3]), [[1, 3]]);
+        assert!(look(&[1, 3]).is_empty(), "told once");
+        assert!(look(&[1, 3, 4]).is_empty());
+        assert_eq!(look(&[1, 3, 4]), [[1, 3, 4]]);
+        assert!(look(&[]).is_empty());
+        assert!(look(&[1, 4]).is_empty(), "a session gone is forgotten");
+    }
 
     async fn client(addr: std::net::SocketAddr) -> UdpSocket {
         let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();

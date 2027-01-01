@@ -205,7 +205,8 @@ fn whole(path: &str, call: &str, body: &[u8], uid: Option<String>, bearer: &str)
             Err(why) => failed(path, why),
         },
         _ => match unary(call, request, &uid) {
-            Some(answer) => answered(path, answer),
+            // with the caller: when one of two consoles fails, the log must say which
+            Some(answer) => answered(&format!("{path} by {uid}"), answer),
             None => {
                 tracing::info!("npln splatoon3 {path} ({} B): not implemented", request.len());
                 grpc_status(UNIMPLEMENTED, "not implemented by Rustendo yet")

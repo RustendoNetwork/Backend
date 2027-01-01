@@ -170,15 +170,52 @@ fn placeholder(time: u64) -> Found {
     (Event { id: "JUEA-00000".into(), start: start - 7 * DAY, end: start + 2 * DAY + 7200, kind: events::Kind::Splatfest(f.clone()) }, f)
 }
 
+/// When the game may know of a Splatfest.
+fn window(e: &Event) -> (u64, u64) {
+    let from = e.start - PUBLISHED.0;
+    (from, from + PUBLISHED.1)
+}
+
+/// The Splatfest the game is told of: the one that is on, else the latest published. For any region when none is named.
+fn announced(region: &str, time: u64) -> Option<Found> {
+    let published = |(e, f): &Found| (window(e).0..window(e).1).contains(&time) && (region.is_empty() || f.regions.iter().any(|r| r == region));
+    // the next may be published before this one closes; of equals, max_by_key takes the last
+    events::splatfests().into_iter().filter(published).max_by_key(|(e, _)| (e.start..e.end).contains(&time))
+}
+
+/// For the admin panel and BCAT: `{fests: [{id, name, pack, teams, result_teams, regions, game_data,
+/// game_data_revision, open, start, mid, end, close, votes}], deliver}`, times in seconds since 1970. `deliver` is the
+/// id of the Splatfest whose pack a game needs now: the one it is told of, else the next.
+pub fn admin_list() -> Json {
+    let time = now();
+    let all = events::splatfests();
+    let next = || all.iter().find(|(e, _)| e.end > time).map(|(e, _)| e.id.clone());
+    let deliver = announced("", time).map(|(e, _)| e.id).or_else(next);
+    let one = |(e, f): &Found| {
+        let raw = events::raw_splatfest(&e.id);
+        json!({
+            "id": e.id, "name": raw["name"], "pack": raw["pack"], "teams": raw["team_names"], "result_teams": raw["result_teams"], "regions": f.regions,
+            "game_data": f.game_data, "game_data_revision": f.revision, "open": e.start, "start": f.start, "mid": f.mid, "end": f.end, "close": e.end,
+            "votes": &votes(&e.id, u64::MAX)[..f.teams],
+        })
+    };
+    json!({ "fests": all.iter().map(one).collect::<Vec<_>>(), "deliver": deliver })
+}
+
+/// Schedules a Splatfest under the next free `RSTD-` id: a save remembers those it joined, so none is used twice.
+pub fn admin_add(mut fest: Json) -> Result<String, &'static str> {
+    let number = |id: &str| id.strip_prefix("RSTD-").and_then(|n| n.parse::<u32>().ok());
+    let voted = with(|t| t.as_object().into_iter().flatten().filter_map(|(id, _)| number(id)).max());
+    let listed = events::splatfests().iter().filter_map(|(e, _)| number(&e.id)).max();
+    let id = format!("RSTD-{:05}", voted.max(listed).unwrap_or(0) + 1);
+    fest["id"] = json!(id);
+    events::add_splatfest(fest)?;
+    Ok(id)
+}
+
 /// SelectFestSchedule {2 region, 3 target} -> {1 FestSchedule}
 fn schedule(request: &[u8], time: u64) -> Vec<u8> {
-    let region = pb::string(request, 2);
-    let window = |e: &Event| {
-        let from = e.start - PUBLISHED.0;
-        (from, from + PUBLISHED.1)
-    };
-    let published = |(e, f): &Found| (window(e).0..window(e).1).contains(&time) && (region.is_empty() || f.regions.contains(&region));
-    let found = events::splatfests().into_iter().rfind(published);
+    let found = announced(&pb::string(request, 2), time);
     let real = found.is_some();
     let (e, f) = found.unwrap_or_else(|| placeholder(time));
     let asked = pb::string(request, 3);
@@ -231,8 +268,13 @@ fn keys(name: &str, time: u64) -> Answer {
         k = k.str(3, &f.keys[1]);
     }
     if time >= e.end {
-        k = f.keys[2..].iter().zip(4..).filter(|(key, _)| !key.is_empty()).fold(k, |o, (key, field)| o.str(field, key));
-        k = k.str(8, TEAMS[points(&parts(&e, &f), f.teams).1]);
+        let winner = points(&parts(&e, &f), f.teams).1;
+        let teams = &f.keys[3..];
+        // The game opens the winner's result file with it. An archived pack has the key of the team that won back
+        // then only: another team's file has none, and a wrong key would give the game garbage.
+        let result = if teams.iter().all(String::is_empty) { &f.keys[2] } else { &teams[winner] };
+        k = std::iter::once(result).chain(teams).zip(4..).filter(|(key, _)| !key.is_empty()).fold(k, |o, (key, field)| o.str(field, key));
+        k = k.str(8, TEAMS[winner]);
     }
     Ok(k.0)
 }
@@ -372,6 +414,53 @@ mod tests {
         assert_eq!(crate::mapvalue::map(pb::first(overall, 3).unwrap()).len(), 15);
         let end = keys(fest, start + 50 * 3600).unwrap();
         assert_eq!((pb::string(&end, 4), pb::string(&end, 8)), (k("c"), "Bravo".into()));
+
+        // Bravo won: with the teams' own keys, its key is the result's, and there is none when only Alpha has one
+        for (team, result) in [("bravo", Some(k("d"))), ("alpha", None)] {
+            events::test_file(&json!({ "splatfests": [{
+                "id": "RSTD-00001", "start": "2025-12-12T00:00Z", "game_data_revision": "0".repeat(40),
+                "keys": { "notice": k("a"), "start": k("b"), "result": k("c"), team: k("d") },
+            }] }));
+            let end = keys(fest, start + 50 * 3600).unwrap();
+            assert_eq!(pb::first(&end, 4).map(|v| String::from_utf8(v.to_vec()).unwrap()), result, "{team}");
+        }
+        events::test_file(&json!({}));
+    }
+
+    #[test]
+    fn a_splatfest_is_told_of_until_it_closes() {
+        let _g = ugc::test_lock();
+        let k = "a".repeat(32);
+        // the second opens 184 h before its start: the moment the first closes
+        let fest = |id: &str, start: &str| json!({ "id": id, "start": start, "game_data_revision": "0".repeat(40), "keys": { "notice": k, "start": k, "result": k } });
+        events::test_file(&json!({ "splatfests": [fest("RSTD-00001", "2025-12-12T00:00Z"), fest("RSTD-00002", "2025-12-21T18:00Z")] }));
+        let close = 20_434 * DAY + 50 * 3600;
+        for region in ["", "EU"] {
+            let told = |time| announced(region, time).unwrap().0.id;
+            assert_eq!([close - 7 * 3600, close - 1, close].map(told), ["RSTD-00001", "RSTD-00001", "RSTD-00002"]);
+        }
+        events::test_file(&json!({}));
+    }
+
+    #[test]
+    fn admins_schedule_splatfests() {
+        let _g = ugc::test_lock();
+        *TALLIES.lock().unwrap() = Some(json!({ "RSTD-00004": { "votes": {} }, "JUEA-00201": {} }));
+        events::test_file(&json!({ "big_runs": ["kept"] }));
+        // 2 h steps, far enough ahead: 2100-01-01 and the day after
+        let new = |start: &str| json!({ "start": start, "game_data": "juea-ability", "game_data_revision": "0".repeat(40), "name": "A vs. B vs. C", "pack": "JUEA-00201",
+            "keys": { "notice": "a".repeat(32), "start": "b".repeat(32), "result": "c".repeat(32) } });
+        assert_eq!(admin_add(new("2100-01-01T00:00:00Z")).as_deref(), Ok("RSTD-00005"), "an id a save may know is not used again");
+        assert!(admin_add(new("2100-01-02T00:00:00Z")).unwrap_err().contains("overlaps"));
+        assert!(admin_add(new("2020-01-02T00:00:00Z")).unwrap_err().contains("over"));
+        assert!(admin_add(new("2100-02-02T01:00:00Z")).unwrap_err().contains("even hour"));
+        assert_eq!(admin_add(new("2100-02-02T00:00:00Z")).as_deref(), Ok("RSTD-00006"));
+        let all = admin_list();
+        assert_eq!((all["deliver"].as_str(), all["fests"][0]["pack"].as_str(), all["fests"][0]["start"].as_u64()), (Some("RSTD-00005"), Some("JUEA-00201"), Some(4_102_444_800)));
+        events::remove_splatfest("RSTD-00005").unwrap();
+        assert!(events::remove_splatfest("RSTD-00005").is_err());
+        assert_eq!((admin_list()["fests"].as_array().unwrap().len(), ugc::load_json("splatoon3-events.json").unwrap()["big_runs"][0].as_str()), (1, Some("kept")));
+        *TALLIES.lock().unwrap() = None;
         events::test_file(&json!({}));
     }
 }

@@ -12,6 +12,9 @@
 //! GET    /internal/splatoon3/orders/{user}          {orders: [fields]}: gear ordered for the player, the next first
 //! POST   /internal/splatoon3/orders/{user}          {kind, gear_id, main_skill, price}: orders one more
 //! DELETE /internal/splatoon3/orders/{user}          takes all of them back
+//! GET    /internal/splatoon3/fests                  {fests, deliver} (fests::admin_list)
+//! POST   /internal/splatoon3/fests                  a Splatfest as in splatoon3-events.json, without its id -> {id}
+//! DELETE /internal/splatoon3/fests/{id}             takes it off the schedule
 //! ```
 
 use axum::{
@@ -22,7 +25,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
-use crate::splatoon3::store;
+use crate::splatoon3::{events, fests, store};
 use serde_json::{Value, json};
 
 /// The internal API; every route needs `X-Internal-Key: <key>`.
@@ -35,6 +38,8 @@ pub fn router(key: String) -> Router {
         .route("/internal/splatoon3/posts/delete", post(remove_post))
         .route("/internal/splatoon3/attachment", post(attachment))
         .route("/internal/splatoon3/orders/{user}", get(orders).post(order).delete(drop_orders))
+        .route("/internal/splatoon3/fests", get(splatfests).post(add_splatfest))
+        .route("/internal/splatoon3/fests/{id}", delete(remove_splatfest))
         .layer(middleware::from_fn_with_state(key, guard))
 }
 
@@ -108,6 +113,24 @@ async fn drop_orders(Path(user): Path<String>) -> Response {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "the orders could not be deleted" }))).into_response();
     }
     orders(Path(user)).await.into_response()
+}
+
+async fn splatfests() -> Json<Value> {
+    Json(fests::admin_list())
+}
+
+async fn add_splatfest(Json(fest): Json<Value>) -> Response {
+    match fests::admin_add(fest) {
+        Ok(id) => Json(json!({ "id": id })).into_response(),
+        Err(why) => (StatusCode::BAD_REQUEST, Json(json!({ "error": why }))).into_response(),
+    }
+}
+
+async fn remove_splatfest(Path(id): Path<String>) -> Response {
+    match events::remove_splatfest(&id) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(why) => not_found(why),
+    }
 }
 
 async fn attachment(Json(r): Json<Value>) -> Response {

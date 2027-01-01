@@ -262,7 +262,8 @@ async fn write_within<W: AsyncWrite + Unpin>(wr: &mut W, data: &[u8], limit: Dur
 /// Bad packets are dropped (the game resends); worth a note while protocols are being mapped.
 fn note_dropped(peer: SocketAddr, what: &str) {
     use std::io::Write;
-    let _ = writeln!(std::io::stderr(), "nex websocket {peer}: dropped packet: {what}"); // never a panic, unlike eprintln!
+    // Straight to stderr, past the logger that masks addresses: the port alone tells connections apart.
+    let _ = writeln!(std::io::stderr(), "nex websocket port {}: dropped packet: {what}", peer.port()); // never a panic, unlike eprintln!
 }
 
 #[cfg(test)]

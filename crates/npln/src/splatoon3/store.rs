@@ -187,7 +187,7 @@ fn unlock_private(save: &mut Map) -> bool {
     lobby.insert("IsWatchedAfterFirstBattle".into(), Value::Bool(true)) != Some(Value::Bool(true))
 }
 
-/// `PlayerRank` of level 10, where a new save starts: the game counts from 0. It opens the shops, Salmon Run and
+/// `PlayerRank` of level 10, the least a save has: the game counts from 0. It opens the shops, Salmon Run and
 /// Anarchy Battles by itself at the levels they need.
 const START_RANK: i64 = 9;
 
@@ -195,7 +195,7 @@ fn whole(m: &Map, key: &str) -> i64 {
     m.get(key).and_then(Value::int).unwrap_or(0)
 }
 
-/// A new save starts at level 10, with the weapon licence each level gives (field meanings from OpenPak's
+/// Raises a save below level 10 to it, with the weapon licence each level gives (field meanings from OpenPak's
 /// cloudsave.go). A save that is further already stays as it is.
 fn start_level(save: &mut Map) {
     let missing = START_RANK - whole(save, "PlayerRank");
@@ -206,7 +206,8 @@ fn start_level(save: &mut Map) {
 }
 
 /// A console may still count from level 1 until it reads its new save back: what it writes must not undo the start
-/// level. Saves from before the start level are not raised.
+/// level. A save still below it is raised when a console reads it, not here: the console does not see what a write
+/// changes.
 fn keep_start_level(save: &Map, new: &mut Map) {
     if new.contains_key("PlayerRank") && whole(new, "PlayerRank") < START_RANK && whole(save, "PlayerRank") >= START_RANK {
         for k in ["PlayerRank", "PlayerRankExp", "WeaponLicense"] {
@@ -236,18 +237,25 @@ pub fn cloud_save(method: &str, request: &[u8], uid: &str) -> Option<Answer> {
     let data = |record: Option<&[u8]>| record.and_then(|r| pb::first(r, 2)).map(mapvalue::exact_map).unwrap_or_default();
     Some(match method {
         "GetSaveRecord" => with(|all| match all.get(uid).and_then(|p| p.save.as_ref()) {
-            // a save from before private battles were unlocked
-            Some(s) if unlock_private(&mut s.fields.clone()) => change(all, uid, |p| edit(p, uid, |_| {})).map(|s| record(uid, &s)),
-            Some(s) => Ok(record(uid, s)),
-            None => missing("SaveRecord", &pb::string(request, 1)),
+            // a save from before private battles were unlocked, or below the start level
+            Some(s) if unlock_private(&mut s.fields.clone()) || whole(&s.fields, "PlayerRank") < START_RANK => {
+                change(all, uid, |p| edit(p, uid, |s| start_level(&mut s.fields)))
+            }
+            Some(s) => Ok(s.clone()),
+            None => Err(Fail::Missing("SaveRecord", pb::string(request, 1))),
+        })
+        .map(|s| {
+            // for a player who still sees another level: what the console was given
+            tracing::info!("npln splatoon3: {uid} reads a save of level {}", whole(&s.fields, "PlayerRank") + 1);
+            record(uid, &s)
         }),
         // A console without a local save creates one even when the account has a record; a refusal ends in 2321-0384.
-        // It gets the old record, unchanged: its empty save must not undo the player's progress.
+        // It gets the old record: its empty save must not undo the player's progress.
         "CreateSaveRecord" => with(|all| {
             change(all, uid, |p| {
                 if p.save.is_some() {
                     tracing::info!("npln splatoon3: {uid} creates a save it has already; keeping the old one");
-                    return edit(p, uid, |_| {});
+                    return edit(p, uid, |s| start_level(&mut s.fields));
                 }
                 p.save = Some(Doc { created: now(), ..Doc::default() });
                 edit(p, uid, |s| {
@@ -844,7 +852,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_save_starts_at_level_10() {
+    fn every_save_is_at_least_level_10() {
         let _g = ugc::test_lock();
         let uid = "u-00000000000005c1";
         let level = |rank, exp, licences| [("PlayerRank", rank), ("PlayerRankExp", exp), ("WeaponLicense", licences)].map(|(k, n)| (k, Value::Int(n)));
@@ -871,11 +879,22 @@ mod tests {
         assert_eq!(seen(), [10, 30, 10]);
         call("WriteSaveRecord", 5, &[("WeaponLicense", Value::Int(4))]);
         assert_eq!(seen(), [10, 30, 4]);
-        // a save from before the start level goes on from where it is
-        fresh();
-        with(|all| change(all, uid, |p| Ok(p.save = Some(Doc::default())))).ok().unwrap();
-        call("WriteSaveRecord", 5, &level(2, 10, 2));
-        assert_eq!(seen(), [2, 10, 2]);
+        // a save from before the start level is raised when it is read, once, with a new time so that the console takes it
+        let old = || {
+            fresh();
+            with(|all| change(all, uid, |p| Ok(p.save = Some(Doc::default())))).ok().unwrap();
+            call("WriteSaveRecord", 5, &[&level(2, 10, 2)[..], &[("Money", Value::Int(7))]].concat())
+        };
+        let time = |r: &[u8], field| nanos(pb::first(r, field).unwrap());
+        let written = old();
+        let got = cloud_save("GetSaveRecord", &[], uid).unwrap().ok().unwrap();
+        assert!(time(&got, 4) > time(&written, 1));
+        assert_eq!((seen(), &read(Ok(got.clone()))["Money"]), ([9, 0, 9], &Value::Int(7)), "nothing else changes");
+        assert_eq!(cloud_save("GetSaveRecord", &[], uid).unwrap().ok().unwrap(), got);
+        // and when a console without a local save creates it again
+        old();
+        let again = read(Ok(call("CreateSaveRecord", 3, &level(0, 0, 0))));
+        assert_eq!((whole(&again, "PlayerRank"), whole(&again, "Money")), (9, 7));
     }
 
     #[test]

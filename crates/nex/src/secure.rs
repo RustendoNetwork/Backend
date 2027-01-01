@@ -148,8 +148,6 @@ pub fn check_ticket(secure_key: &[u8], payload: &[u8], now: u64) -> Option<Accep
 type PushSink = Box<dyn Fn(SocketAddr, Vec<u8>) + Send + Sync>;
 /// Gets (pid, profile block) each time a player uploads their profile (Ranking).
 type MiiNameSink = Box<dyn Fn(u64, &[u8]) + Send + Sync>;
-/// Gets everyone in a session each time someone joins it.
-type MetSink = Box<dyn Fn(&[u64]) + Send + Sync>;
 
 /// Value of `key` in a station URL like `prudp:/address=1.2.3.4;port=5;PID=7`.
 fn url_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
@@ -225,7 +223,6 @@ pub struct SecureServer {
     datastore: std::sync::OnceLock<Box<dyn crate::datastore::Backend>>,
     ranking: crate::ranking::Ranking,
     mii_name_sink: std::sync::OnceLock<MiiNameSink>,
-    met_sink: std::sync::OnceLock<MetSink>,
     /// UDP endpoint the NAT check last saw from each address, and when: Pia's real port.
     udp_seen: Mutex<HashMap<std::net::Ipv4Addr, (u16, std::time::Instant)>>,
 }
@@ -251,7 +248,6 @@ impl SecureServer {
             datastore: std::sync::OnceLock::new(),
             ranking: Default::default(),
             mii_name_sink: std::sync::OnceLock::new(),
-            met_sink: std::sync::OnceLock::new(),
             udp_seen: Mutex::default(),
         }
     }
@@ -350,9 +346,9 @@ impl SecureServer {
         let _ = self.mii_name_sink.set(Box::new(sink));
     }
 
-    /// Called with the players of a session, two or more, each time someone joins it.
-    pub fn set_met_sink(&self, sink: impl Fn(&[u64]) + Send + Sync + 'static) {
-        let _ = self.met_sink.set(Box::new(sink));
+    /// Who is together in each session now, see [`Matchmaker::together`].
+    pub fn together(&self) -> Vec<(u32, std::collections::BTreeSet<u64>)> {
+        self.matchmaker.lock().unwrap_or_else(|e| e.into_inner()).together()
     }
 
     pub fn set_push_sink(&self, sink: impl Fn(SocketAddr, Vec<u8>) + Send + Sync + 'static) {
@@ -437,10 +433,6 @@ impl SecureServer {
     fn tell_joined(&self, notices: Vec<(Vec<u64>, NotificationEvent)>) {
         for (to, e) in notices {
             self.notify(&to, &e);
-            // The one to everyone; those to the joiner alone name one player each.
-            if let Some(sink) = self.met_sink.get().filter(|_| to.len() > 1) {
-                sink(&to);
-            }
         }
     }
 
@@ -455,6 +447,10 @@ impl SecureServer {
         match event {
             Event::Connected => {
                 let was_online = online.insert(pid, addr).is_some();
+                drop(online);
+                if was_online {
+                    self.matchmaker.lock().unwrap_or_else(|e| e.into_inner()).reconnected(pid);
+                }
                 (!was_online).then_some((pid, true))
             }
             Event::Closed if online.get(&pid) == Some(&addr) => {
@@ -1191,9 +1187,6 @@ mod tests {
         };
         let (a, b): (SocketAddr, SocketAddr) = ("1.1.1.1:1".parse().unwrap(), "2.2.2.2:2".parse().unwrap());
         let (p1, p2) = (player(1), player(2));
-        let met = Arc::new(Mutex::new(Vec::new()));
-        let seen = met.clone();
-        s.set_met_sink(move |pids| seen.lock().unwrap().push(pids.to_vec()));
         s.event(a, &p1, Event::Connected);
         s.event(b, &p2, Event::Connected);
         let mut w = Writer::new();
@@ -1225,7 +1218,7 @@ mod tests {
             [(b, kind::PARTICIPANT_JOINED, g, 1), (a, kind::PARTICIPANT_JOINED, g, 2), (b, kind::PARTICIPANT_JOINED, g, 2)],
             "creating sends nothing; the joiner hears of the player already there, then everyone of the join"
         );
-        assert_eq!(*met.lock().unwrap(), [[1, 2]], "told once who is in it");
+        assert_eq!(s.together(), [(gid, [1, 2].into())]);
 
         // Player 2 asks how to reach the host.
         let mut w = Writer::new();
@@ -1272,70 +1265,18 @@ mod tests {
     }
 
     #[test]
-    fn met_sink_fires_on_join_methods_only_with_others() {
-        use crate::matchmaking::{method as m, tests::session};
+    fn a_reconnected_player_is_with_no_one_until_they_join_again() {
+        use crate::matchmaking::tests::session;
         let s = SecureServer::new(KEY.to_vec());
-        let met = Arc::new(Mutex::new(Vec::new()));
-        let seen = met.clone();
-        s.set_met_sink(move |pids| seen.lock().unwrap().push(pids.to_vec()));
-        let (a, b, c): (SocketAddr, SocketAddr, SocketAddr) = (
-            "1.1.1.1:1".parse().unwrap(),
-            "2.2.2.2:2".parse().unwrap(),
-            "3.3.3.3:3".parse().unwrap(),
-        );
-        let (p1, p2, p3) = (player(1), player(2), player(3));
-        s.event(a, &p1, Event::Connected);
-        s.event(b, &p2, Event::Connected);
-        s.event(c, &p3, Event::Connected);
-
-        // Solo creation (CREATE_MATCHMAKE_SESSION) must not trigger met_sink.
-        let mut w = Writer::new();
-        session(4, 1, vec![]).write_holder(&mut w);
-        w.string("").u16(1);
-        let body = rmc(&s, a, &p1, protocol::MATCHMAKE_EXTENSION, m::CREATE_MATCHMAKE_SESSION, w.0).unwrap();
-        let gid = Reader::new(&body).u32().unwrap();
-        assert!(met.lock().unwrap().is_empty());
-
-        // MK8DX friend room join (JOIN_MATCHMAKE_SESSION) triggers met_sink with [1, 2].
-        let mut w = Writer::new();
-        w.u32(gid).string("");
-        rmc(&s, b, &p2, protocol::MATCHMAKE_EXTENSION, m::JOIN_MATCHMAKE_SESSION, w.0).unwrap();
-        assert_eq!(*met.lock().unwrap(), vec![vec![1, 2]]);
-
-        // Solo CREATE_MATCHMAKE_SESSION_WITH_PARAM must not trigger met_sink.
-        met.lock().unwrap().clear();
-        let mut w = Writer::new();
-        CreateParam {
-            session: session(4, 1, vec![]),
-            additional_participants: vec![],
-            gid_for_participation_check: 0,
-            option: 0,
-            join_message: String::new(),
-            participation_count: 1,
-        }
-        .write(&mut w);
-        let body = rmc(&s, a, &p1, protocol::MATCHMAKE_EXTENSION, m::CREATE_MATCHMAKE_SESSION_WITH_PARAM, w.0).unwrap();
-        let gid2 = MatchmakeSession::read(&mut Reader::new(&body)).unwrap().gathering.id;
-        assert!(met.lock().unwrap().is_empty());
-
-        // ACNH/SSBU join (JOIN_MATCHMAKE_SESSION_WITH_PARAM) triggers met_sink with [1, 3].
-        let mut w = Writer::new();
-        JoinParam {
-            gid: gid2,
-            additional_participants: vec![],
-            gid_for_participation_check: 0,
-            option: 0,
-            behavior: 0,
-            user_password: String::new(),
-            system_password: String::new(),
-            join_message: String::new(),
-            participation_count: 1,
-            extra_participants: 0,
-            block_list_flags: 0,
-        }
-        .write(&mut w);
-        rmc(&s, c, &p3, protocol::MATCHMAKE_EXTENSION, m::JOIN_MATCHMAKE_SESSION_WITH_PARAM, w.0).unwrap();
-        assert_eq!(*met.lock().unwrap(), vec![vec![1, 3]]);
+        let (a, b, c): (SocketAddr, SocketAddr, SocketAddr) = ("1.1.1.1:1".parse().unwrap(), "2.2.2.2:2".parse().unwrap(), "1.1.1.1:3".parse().unwrap());
+        s.event(a, &player(1), Event::Connected);
+        s.event(b, &player(2), Event::Connected);
+        let gid = s.create_session(1, session(4, 1, vec![])).unwrap().gathering.id;
+        s.event(c, &player(1), Event::Connected);
+        s.join_session(gid, 2, "", "", "").unwrap();
+        assert!(s.together().is_empty());
+        s.join_session(gid, 1, "", "", "").unwrap();
+        assert_eq!(s.together(), [(gid, [1, 2].into())]);
     }
 
     #[test]

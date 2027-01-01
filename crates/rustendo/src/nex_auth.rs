@@ -53,7 +53,7 @@ pub(crate) fn log_call(name: &str, addr: std::net::SocketAddr, pid: u64, msg: &[
         tracing::info!("{name} {addr} pid {pid}: {}/{} -> {outcome}", req.protocol, req.method);
         // A refused call's parameters show what to build; never for ticket granting (it holds the id_token).
         // shortcut: the station URLs a visitor is given and how the host reports them, readable, until
-        // a live island visit works (they show addresses and ports, no secrets).
+        // a live island visit works (the logger masks the addresses).
         if matches!((req.protocol, req.method), (11, 1) | (11, 7) | (21, 41)) {
             let text = |b: &[u8]| b.iter().map(|&c| if (32..127).contains(&c) { c as char } else { '|' }).collect::<String>();
             tracing::info!("{name} {}/{} asked {} answered {}", req.protocol, req.method, text(&req.params), text(reply.as_deref().unwrap_or_default()));
@@ -65,7 +65,9 @@ pub(crate) fn log_call(name: &str, addr: std::net::SocketAddr, pid: u64, msg: &[
         // has these numbers), until Quickplay is confirmed to work.
         let smash = matches!((req.protocol, req.method), (110, 9..=11) | (115, 47..));
         if (outcome.starts_with("ERROR") || dodo_search || smash) && req.protocol != 10 /* TicketGranting */ {
-            let hex: String = req.params.iter().take(1024).map(|b| format!("{b:02x}")).collect();
+            // Station URLs in here hold players' addresses, which the logger cannot see in hex: masked first,
+            // so the dump can be a few bytes shorter than the size given.
+            let hex: String = rustendo_common::privacy::mask_bytes(&req.params).iter().take(1024).map(|b| format!("{b:02x}")).collect();
             let answer = reply.as_ref().map_or(0, Vec::len);
             tracing::info!("{name} {}/{} params ({} bytes, answer {answer} bytes): {hex}", req.protocol, req.method, req.params.len());
         }

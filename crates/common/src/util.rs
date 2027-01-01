@@ -99,6 +99,37 @@ pub fn bind_udp(addr: &str) -> anyhow::Result<tokio::net::UdpSocket> {
     Ok(tokio::net::UdpSocket::from_std(listen_socket(addr, socket2::Type::DGRAM)?.into())?)
 }
 
+/// For logs: the parameter names of a query string or form, never the values (codes, tokens, names).
+pub fn param_names(query: &str) -> Vec<&str> {
+    query.split('&').filter_map(|p| Some(p.split_once('=')?.0)).collect()
+}
+
+/// For logs: the layout of a JSON value without its contents: keys, types and string lengths. The keys are the
+/// sender's text, so line breaks and other control characters in them are escaped.
+pub fn json_shape(v: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match v {
+        Value::Null => "null".into(),
+        Value::Bool(_) => "bool".into(),
+        Value::Number(_) => "number".into(),
+        Value::String(s) => format!("str({})", s.len()),
+        Value::Array(a) => format!("[{}]", a.iter().map(json_shape).collect::<Vec<_>>().join(", ")),
+        Value::Object(m) => format!("{{{}}}", m.iter().map(|(k, v)| format!("{}: {}", k.escape_debug(), json_shape(v))).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+/// For logs: the layout of a request body: [`json_shape`], a form's (`content_type`) field names, or the size of
+/// anything else.
+pub fn body_shape(content_type: &str, body: &[u8]) -> String {
+    if let Ok(v) = serde_json::from_slice(body) {
+        return json_shape(&v);
+    }
+    match std::str::from_utf8(body) {
+        Ok(form) if content_type.starts_with("application/x-www-form-urlencoded") => format!("form {:?}", param_names(form)),
+        _ => format!("{} bytes", body.len()),
+    }
+}
+
 #[cfg(test)]
 mod listen_tests {
     use super::*;
@@ -179,5 +210,15 @@ mod tests {
         for bad in ["", "MO-6293", "MO-0000-AEIO-0000", "MO-0000-XWQ9-YVBJ0"] {
             assert_eq!(parse_design_code(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn logged_shapes_hold_no_values() {
+        assert_eq!(param_names("client_id=abc&state=s3cret&bare&email="), ["client_id", "state", "email"]);
+        assert_eq!(body_shape("", br#"{"email":"a@x.org","n":5,"list":[true,null]}"#), r#"{email: str(7), list: [bool, null], n: number}"#);
+        assert_eq!(body_shape("application/x-www-form-urlencoded; charset=utf-8", b"id=1&password=hunter2"), r#"form ["id", "password"]"#);
+        assert_eq!(body_shape("text/plain", b"password=hunter2"), "16 bytes");
+        assert_eq!(body_shape("", b""), "0 bytes");
+        assert_eq!(body_shape("", br#"{"a\n2026 INFO forged\u001b[2m":1}"#), r"{a\n2026 INFO forged\u{1b}[2m: number}", "no line of its own");
     }
 }

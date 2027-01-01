@@ -91,8 +91,10 @@ where
             Err(e) => return Err(e).with_context(|| format!("binding UDP {port}")),
         }
     }
-    let udp = tokio::net::UdpSocket::bind(("0.0.0.0", MONITORING_PORT)).await.context("binding UDP 34343")?;
-    tokio::spawn(monitoring(udp));
+    for port in PIA_REPORT_PORTS {
+        let udp = tokio::net::UdpSocket::bind(("0.0.0.0", port)).await.with_context(|| format!("binding UDP {port}"))?;
+        tokio::spawn(monitoring(udp));
+    }
     tokio::spawn(matchmaking::follow_blocks());
     matchmaking::start_matcher();
     axum::serve(listener, app).await?;
@@ -136,17 +138,20 @@ async fn latency_udp(udp: tokio::net::UdpSocket) {
 /// Pia's NAT check (nncs1/nncs2-lp1.n.n.srv.nintendo.net, which the plugin resolves to this server); 33334 is its
 /// mapping test, tried first (Reservoir's notes).
 const NAT_CHECK_PORTS: [u16; 3] = [10025, 10125, 33334];
-/// Pia's connection-quality reports (g<id>.<env>.p.srv.nintendo.net): encrypted, only counted here.
-const MONITORING_PORT: u16 = 34343;
+/// What Pia sends to g<id>.<env>.p.srv.nintendo.net and needs no answer to, only counted here: 34343 gets its
+/// encrypted connection-quality reports. 33335 must be open too: a refused packet ends the session on Eden for
+/// Windows (2618-0006 in ACNH).
+const PIA_REPORT_PORTS: [u16; 2] = [33335, 34343];
 
 async fn monitoring(udp: tokio::net::UdpSocket) {
     let mut buf = [0u8; 4096];
+    let port = udp.local_addr().map(|a| a.port()).unwrap_or(0);
     let mut seen = 0u64;
     loop {
         let Ok((n, from)) = udp.recv_from(&mut buf).await else { continue };
         seen += 1;
         if seen <= 3 || seen.is_multiple_of(100) {
-            tracing::info!("npln monitoring: report #{seen} from {from} ({n} B)");
+            tracing::info!("npln monitoring: {port} report #{seen} from {from} ({n} B)");
         }
     }
 }

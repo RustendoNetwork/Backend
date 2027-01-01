@@ -7,7 +7,9 @@
 
 use super::schedule::shift_id;
 use crate::ugc;
+use crate::pb::now;
 use serde_json::Value as Json;
+use std::sync::Mutex;
 
 const FILE: &str = "splatoon3-events.json";
 
@@ -226,6 +228,48 @@ pub fn eggstra_works() -> Vec<Event> {
 
 pub fn splatfests() -> Vec<(Event, Fest)> {
     read("splatfests").into_iter().filter_map(|e| if let Kind::Splatfest(f) = &e.kind { Some((f.clone(), e)) } else { None }).map(|(f, e)| (e, f)).collect()
+}
+
+/// A Splatfest as the file has it: with what the game is not told, like its name and its pack's.
+pub fn raw_splatfest(id: &str) -> Json {
+    let file = ugc::load_json(FILE).unwrap_or_default();
+    file["splatfests"].as_array().into_iter().flatten().find(|v| v["id"] == id).cloned().unwrap_or_default()
+}
+
+/// Changes the file's Splatfests; everything else in it stays as the operator wrote it.
+fn change(f: impl FnOnce(&mut Vec<Json>) -> Result<(), &'static str>) -> Result<(), &'static str> {
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut file = match ugc::load_json(FILE) {
+        Some(v) if v.is_object() => v,
+        None if !ugc::dir().join(FILE).exists() => serde_json::json!({}),
+        _ => return Err("splatoon3-events.json is not a JSON object: correct it by hand first"),
+    };
+    let mut all = file["splatfests"].as_array().cloned().unwrap_or_default();
+    f(&mut all)?;
+    file["splatfests"] = Json::Array(all);
+    ugc::save_json(FILE, &file);
+    check(ugc::load_json(FILE).as_ref() == Some(&file), "splatoon3-events.json could not be saved")
+}
+
+/// Adds a Splatfest the game will take, or says why not.
+pub fn add_splatfest(v: Json) -> Result<(), &'static str> {
+    let (_, close, _) = splatfest(&v)?;
+    check(close > now(), "it would already be over")?;
+    change(|all| {
+        let id = v["id"].clone();
+        all.push(v);
+        let kept = parse(&serde_json::json!({ "splatfests": all }), "splatfests");
+        check(kept.iter().filter(|e| id == e.id.as_str()).count() == 1 && all.iter().filter(|o| o["id"] == id).count() == 1, "it overlaps another Splatfest, from team choice to result")
+    })
+}
+
+pub fn remove_splatfest(id: &str) -> Result<(), &'static str> {
+    change(|all| {
+        let before = all.len();
+        all.retain(|v| v["id"] != id);
+        check(all.len() < before, "no such Splatfest")
+    })
 }
 
 pub fn challenges() -> Vec<Event> {

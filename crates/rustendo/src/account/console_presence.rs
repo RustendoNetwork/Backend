@@ -19,8 +19,9 @@
 
 use super::*;
 
-/// How long a claim lives without a renewal. A live frontline renews every few seconds.
-const LEASE: u64 = 120;
+/// How long a claim lives without a renewal. An awake frontline renews at least once a minute, with its
+/// Pong (penne.rs `PING_EVERY`); this forgives two lost ones.
+const LEASE: u64 = 200;
 /// How long a claim outlives its frontline, so a reconnect does not blink the player offline.
 const LINGER: u64 = 60;
 pub(super) const SWEEP: std::time::Duration = std::time::Duration::from_secs(15);
@@ -278,6 +279,13 @@ pub(super) fn withdraw(app: &App, pid: u64, device: &str, linger: bool) {
         }
     }
     refresh(app, pid);
+}
+
+/// Seconds until the last claim of a player ends.
+#[cfg(test)]
+#[allow(dead_code)] // the public build does not have the test
+pub(super) fn claim_left(app: &App, pid: u64) -> u64 {
+    consoles(app).claims.get(&pid).into_iter().flat_map(HashMap::values).map(|(_, until)| until.saturating_sub(now())).max().unwrap_or(0)
 }
 
 /// Removes all device claims for `pid` and refreshes friends' consoles.

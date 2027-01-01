@@ -13,6 +13,11 @@
 //! `files/` may be left out. The newest dated folder that is not after the server's own date
 //! (UTC) is the one served, so an event's files reach players on its date and not before,
 //! whatever their clock says.
+//!
+//! Splatoon 3 is not dated: while a Splatfest is coming or on, its pack is served (splatfests.rs).
+//!
+//! A real console asks in Nintendo's own protocol. Rustendo delivers nothing there; `console_list`
+//! only tells it so.
 
 use super::*;
 use md5::{Digest, Md5};
@@ -20,11 +25,25 @@ use std::path::Path as FsPath;
 
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
+        .route("/api/nx/v1/list/{topic}", get(console_list))
         .route("/api/bcat/{title}", get(list))
         .route("/api/bcat/{title}/{directory}/{file}", get(file))
 }
 
-fn bcat_dir() -> PathBuf {
+/// A console's own list request (`bcat-list-lp1.cdn.nintendo.net`). With `If-None-Match` it holds a list
+/// already, and 304 lets its sync succeed from that. Without one it needs a list signed with Nintendo's
+/// key, so 404: the console then reports 2122-2404, as it reports any HTTP error (502 is 2122-2502).
+async fn console_list(headers: HeaderMap) -> StatusCode {
+    if headers.contains_key(header::IF_NONE_MATCH) { StatusCode::NOT_MODIFIED } else { StatusCode::NOT_FOUND }
+}
+
+#[cfg(test)]
+pub(super) fn bcat_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("rustendo_bcat_{}", std::process::id()))
+}
+
+#[cfg(not(test))]
+pub(super) fn bcat_dir() -> PathBuf {
     crate::util::env_opt("BCAT_DIR").map_or_else(|| crate::util::data_dir().join("bcat"), PathBuf::from)
 }
 
@@ -117,49 +136,79 @@ fn meta_digests(dir: &FsPath) -> HashMap<String, String> {
 
 fn list_files(title: &str, today: i64) -> Option<(String, Vec<Entry>)> {
     let (set, root) = active_set(&bcat_dir().join(title.to_ascii_lowercase()), today)?;
+    let dirs = std::fs::read_dir(&root).ok()?.flatten().filter(|d| d.path().is_dir());
+    let dirs = dirs.filter_map(|d| Some((d.file_name().into_string().ok().filter(|n| valid_name(n))?, d.path()))).collect();
+    Some((set, entries(dirs, |_| None)?))
+}
+
+/// The files of the named folders; `instead` has the bytes of those not served as they are on disk.
+fn entries<'a>(dirs: Vec<(String, PathBuf)>, instead: impl Fn(&str) -> Option<&'a [u8]>) -> Option<Vec<Entry>> {
     let mut out = Vec::new();
-    for d in std::fs::read_dir(&root).ok()?.flatten() {
-        let Some(directory) = d.file_name().into_string().ok().filter(|n| valid_name(n) && d.path().is_dir()) else {
-            continue;
-        };
-        let digests = meta_digests(&d.path());
-        for f in std::fs::read_dir(files_of(&d.path())).ok()?.flatten() {
+    for (directory, path) in dirs {
+        let digests = meta_digests(&path);
+        for f in std::fs::read_dir(files_of(&path)).ok()?.flatten() {
             // files.meta is the dump's index, not a delivered file (it sits here when `files/` is absent).
             let Some(name) =
                 f.file_name().into_string().ok().filter(|n| valid_name(n) && n != "files.meta" && f.path().is_file())
             else {
                 continue;
             };
-            let bytes = std::fs::read(f.path()).ok()?;
-            let digest = digests.get(&name).cloned().unwrap_or_else(|| md5_hex(&bytes));
+            let (bytes, digest) = match instead(&name) {
+                Some(b) => (b.to_vec(), None),
+                None => (std::fs::read(f.path()).ok()?, digests.get(&name).cloned()),
+            };
+            let digest = digest.unwrap_or_else(|| md5_hex(&bytes));
             out.push(Entry { directory: directory.clone(), name, size: bytes.len() as u64, digest });
         }
     }
     out.sort_by(|a, b| (&a.directory, &a.name).cmp(&(&b.directory, &b.name)));
-    Some((set, out))
+    Some(out)
 }
 
-/// `GET /api/bcat/{title}`: `{"set": "<YYYY-MM-DD>", "files": [{directory, name, size, digest}]}`,
+/// The Splatfest pack to serve for this title, if any.
+async fn splatfest(app: &App, title: &str) -> ApiResult<Option<splatfests::Delivery>> {
+    if title.eq_ignore_ascii_case(splatfests::TITLE) { splatfests::delivery(app).await } else { Ok(None) }
+}
+
+/// `GET /api/bcat/{title}`: `{"set": "<YYYY-MM-DD, or a Splatfest's id>", "files": [{directory, name, size, digest}]}`,
 /// or 404 when nothing is delivered for that title today.
-async fn list(Path(title): Path<String>) -> Response {
+async fn list(State(app): S, Path(title): Path<String>) -> Response {
     if !valid_title(&title) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    match tokio::task::spawn_blocking(move || list_files(&title, today())).await {
+    let fest = match splatfest(&app, &title).await {
+        Ok(fest) => fest,
+        Err(e) => return e.into_response(),
+    };
+    let found = tokio::task::spawn_blocking(move || match &fest {
+        Some(f) => Some((f.id.clone(), entries(f.directories(), |n| f.instead(n)).filter(|e| !e.is_empty())?)),
+        None => list_files(&title, today()),
+    });
+    match found.await {
         Ok(Some((set, files))) => Json(json!({ "set": set, "files": files })).into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
 /// `GET /api/bcat/{title}/{directory}/{file}`: the file's bytes from today's set.
-async fn file(Path((title, directory, name)): Path<(String, String, String)>) -> Response {
+async fn file(State(app): S, Path((title, directory, name)): Path<(String, String, String)>) -> Response {
     if !valid_title(&title) || !valid_name(&directory) || !valid_name(&name) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let Some((_, root)) = active_set(&bcat_dir().join(title.to_ascii_lowercase()), today()) else {
-        return StatusCode::NOT_FOUND.into_response();
+    let fest = match splatfest(&app, &title).await {
+        Ok(fest) => fest,
+        Err(e) => return e.into_response(),
     };
-    match tokio::fs::read(files_of(&root.join(directory)).join(name)).await {
+    let dir = match &fest {
+        Some(f) => f.directories().into_iter().find(|(d, _)| *d == directory).map(|(_, path)| path),
+        None => active_set(&bcat_dir().join(title.to_ascii_lowercase()), today()).map(|(_, root)| root.join(directory)),
+    };
+    let Some(dir) = dir else { return StatusCode::NOT_FOUND.into_response() };
+    let read = match fest.as_ref().and_then(|f| f.instead(&name)) {
+        Some(b) => Ok(b.to_vec()),
+        None => tokio::fs::read(files_of(&dir).join(name)).await,
+    };
+    match read {
         Ok(bytes) => ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response(),
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
@@ -187,10 +236,16 @@ mod tests {
         assert!(valid_title("01006F8002326000") && !valid_title("01006f800232600"));
     }
 
+    #[tokio::test]
+    async fn console_list_only_confirms_a_held_list() {
+        assert_eq!(console_list(HeaderMap::new()).await, StatusCode::NOT_FOUND);
+        let held = HeaderMap::from_iter([(header::IF_NONE_MATCH, "\"etag\"".parse().unwrap())]);
+        assert_eq!(console_list(held).await, StatusCode::NOT_MODIFIED);
+    }
+
     #[test]
     fn picks_set_in_force() {
-        let root = std::env::temp_dir().join(format!("rustendo_bcat_{}", std::process::id()));
-        let t = root.join("01006f8002326000");
+        let t = bcat_dir().join("01006f8002326000");
         let file = |p: &str, b: &[u8]| {
             let p = t.join(p);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -210,8 +265,6 @@ mod tests {
         assert_eq!(set, "2021-04-28");
         assert_eq!(std::fs::read(files_of(&dir.join("EventDeli")).join("a.bin")).unwrap(), b"wedding");
 
-        // SAFETY: tests in this module only; no other test reads BCAT_DIR.
-        unsafe { std::env::set_var("BCAT_DIR", &root) };
         let (_, files) = list_files("01006F8002326000", parse_day("2026-11-14").unwrap()).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!((files[0].directory.as_str(), files[0].name.as_str(), files[0].size), ("EventDeli", "a.bin", 7));
@@ -228,6 +281,6 @@ mod tests {
         assert_eq!(files.len(), 1, "files.meta is not listed");
         assert_eq!(files[0].digest, "ab".repeat(16));
         assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72"); // RFC 1321 test vector
-        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&t).unwrap();
     }
 }

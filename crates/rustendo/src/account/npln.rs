@@ -42,6 +42,10 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/v1/frontlines", any(frontlines))
         // beach: eShop device content.
         .route("/v1/devices/digital_bundle/contents", get(digital_bundle))
+        // tagaya (before firmware 23) and pegasus (since): game update and rating lists.
+        .route("/tagaya/hac_versionlist", get(tagaya_versions))
+        .route("/v1/versionlist", get(pegasus_versions))
+        .route("/v1/ratinglist", get(pegasus_ratings))
 }
 
 fn host(h: &HeaderMap) -> String {
@@ -445,6 +449,25 @@ async fn frontlines(headers: HeaderMap) -> Response {
         "current_time": now() as i64, "frontline_fqdn": FRONTLINE,
         "persistent_connection_params_simple": conn_params(),
     })).into_response()
+}
+
+/// The game update list, which the system asks for by itself, also in sleep. This network has no updates to
+/// announce, but an error makes the console retry every 1 to 15 minutes (`ns.notification!retry_interval_*`).
+/// Shapes: the wiki's Tagaya-Server and Pegasus-Server pages. Not yet checked on a console.
+async fn tagaya_versions(headers: HeaderMap) -> Response {
+    list(&headers, "tagaya.", json!({ "titles": [], "format_version": 1, "last_modified": 1 }))
+}
+
+async fn pegasus_versions(headers: HeaderMap) -> Response {
+    list(&headers, "pegasus.", json!({ "cnmts": [], "formatVersion": 2, "lastModified": 1 }))
+}
+
+async fn pegasus_ratings(headers: HeaderMap) -> Response {
+    list(&headers, "pegasus.", json!({ "apps": [], "fv": 1, "lm": 1 }))
+}
+
+fn list(headers: &HeaderMap, prefix: &str, body: Value) -> Response {
+    if gate(headers, prefix) { Json(body).into_response() } else { deny() }
 }
 
 /// eShop device content: this network sells nothing, so the device owns no digital bundle contents.

@@ -135,7 +135,8 @@ All settings are environment variables.
 | `NEX_ACCOUNT_URL` | `http://127.0.0.1:8080` | Account service for game servers (presence, reports, account checks) |
 | `NPLN_SERVER_HOST` / `NPLN_NAT_HOST` / `NPLN_CA_FILE` | `127.0.0.1` / `127.0.0.2` / `$DATA/certs/ca.pem` | What `/api/developers/network-config` tells launchers |
 | `MK8DX_SERVER_HOST` / `MK8DX_NAT_HOST` | the `NPLN_` values | The same for `?game=mk8dx` |
-| `BCAT_DIR` | `$DATA/bcat` | `<title id>/<YYYY-MM-DD>/directories/<dir>/files/<file>` |
+| `BCAT_DIR` | `$DATA/bcat` | `<title id>/<YYYY-MM-DD>/directories/<dir>/files/<file>`; Splatfest packs in `0100c2500fc20000/packs` (see [docs/splatoon3.md](docs/splatoon3.md#splatfests)) |
+| `NPLN_INTERNAL_URL` | unset | npln's internal `host:port` (`NPLN_INTERNAL_LISTEN`), for Splatfest scheduling and pack delivery |
 | `SCSI_MAX_SAVE_BYTES` | 40 MiB | Upload limit per save |
 
 The game servers' settings (`NEX_*`, `ACNH_*`, `NPLN_*`) are in [docs/acnh.md](docs/acnh.md),

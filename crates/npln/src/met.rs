@@ -19,22 +19,23 @@ fn title_for_tenant(tenant: &str) -> &'static str {
     }
 }
 
-/// Session id -> everyone already told to have been in it.
+/// Session id -> its players at the last pass, already told to have met.
 #[derive(Default)]
 pub struct Told(HashMap<String, BTreeSet<String>>);
 
 impl Told {
-    /// The sessions someone new came into: (tenant, its players now).
+    /// The sessions someone new came into: (tenant, its players now). Only those with a stream open to the
+    /// session count: the matcher makes members of players who may never connect.
     fn news(&mut self, s: &State) -> Vec<(String, Vec<String>)> {
         self.0.retain(|id, _| s.sessions.contains_key(id));
         let mut out = Vec::new();
-        for gs in s.sessions.values().filter(|gs| gs.members.len() > 1) {
+        for gs in s.sessions.values() {
+            let here: BTreeSet<String> = gs.members.iter().filter(|m| gs.watchers.iter().any(|w| w.uid == **m)).cloned().collect();
             let told = self.0.entry(gs.id.clone()).or_default();
-            let before = told.len();
-            told.extend(gs.members.iter().cloned());
-            if told.len() > before {
-                out.push((gs.tenant.clone(), gs.members.clone()));
+            if here.len() > 1 && !here.is_subset(told) {
+                out.push((gs.tenant.clone(), here.iter().cloned().collect()));
             }
+            *told = here;
         }
         out
     }
@@ -171,22 +172,30 @@ impl LobbySync {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matchmaking::Session;
+    use crate::matchmaking::{Session, Watcher};
 
     #[test]
-    fn each_newcomer_is_told_once() {
+    fn each_newcomer_is_told_once_connected() {
         let (mut s, mut told) = (State::default(), Told::default());
         let mut gs = Session::new("t", "gs-1", "c", 4);
-        gs.members = vec!["u-a".into()];
+        gs.members = vec!["u-a".into(), "u-b".into(), "u-c".into()];
         s.sessions.insert("gs-1".into(), gs);
-        assert!(told.news(&s).is_empty(), "alone");
-        s.sessions.get_mut("gs-1").unwrap().members.push("u-b".into());
-        assert_eq!(told.news(&s), [("t".to_owned(), vec!["u-a".to_owned(), "u-b".to_owned()])]);
-        assert!(told.news(&s).is_empty());
-        s.sessions.get_mut("gs-1").unwrap().members = vec!["u-b".into(), "u-c".into()];
-        assert_eq!(told.news(&s).len(), 1);
+        // One pass with these players' streams open.
+        let mut pass = |s: &mut State, on: &[&str]| {
+            if let Some(gs) = s.sessions.get_mut("gs-1") {
+                let tx = tokio::sync::mpsc::unbounded_channel().0;
+                let watcher = |u: &&str| Watcher { id: 0, uid: (*u).to_owned(), tx: tx.clone(), targets: HashMap::new(), pending: HashMap::new() };
+                gs.watchers = on.iter().map(watcher).collect();
+            }
+            told.news(s).into_iter().map(|(_, players)| players).collect::<Vec<_>>()
+        };
+        assert!(pass(&mut s, &["u-a"]).is_empty(), "b and c were matched but never connected");
+        assert_eq!(pass(&mut s, &["u-a", "u-b"]), [["u-a", "u-b"]]);
+        assert!(pass(&mut s, &["u-a", "u-b"]).is_empty());
+        assert_eq!(pass(&mut s, &["u-b", "u-c"]), [["u-b", "u-c"]], "a is gone");
+        assert_eq!(pass(&mut s, &["u-a", "u-c"]), [["u-a", "u-c"]], "a came back, and meets c");
         s.sessions.clear();
-        told.news(&s);
+        pass(&mut s, &[]);
         assert!(told.0.is_empty());
     }
 

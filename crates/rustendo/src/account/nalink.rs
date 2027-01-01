@@ -23,6 +23,7 @@
 
 use super::*;
 use super::baas_friends::{Reply, fail, internal};
+use base64::Engine as _;
 use sha2::Digest as _;
 use axum::{
     body::Bytes,
@@ -214,7 +215,9 @@ pub(super) async fn root_ok() -> Response {
 }
 
 async fn authorize_page(uri: axum::http::Uri) -> Html<String> {
-    tracing::info!(target: "nalink", query = uri.query().unwrap_or(""), "authorize page");
+    let q: HashMap<String, String> = uri.query().and_then(|q| serde_urlencoded::from_str(q).ok()).unwrap_or_default();
+    tracing::info!(target: "nalink", client = field(&q, "client_id"), response_type = field(&q, "response_type"), redirect = field(&q, "redirect_uri"),
+        params = ?crate::util::param_names(uri.query().unwrap_or("")), "authorize page");
     page(uri.query().unwrap_or(""), "")
 }
 
@@ -520,7 +523,6 @@ async fn users_me(State(app): S, headers: HeaderMap) -> ApiResult<Json<Value>> {
         "timezone": { "id": "UTC", "name": "UTC", "utcOffset": "+00:00", "utcOffsetSeconds": 0 },
         "updatedAt": t,
     });
-    tracing::info!(target: "nalink", body = %body, "users/me body");
     Ok(Json(body))
 }
 
@@ -755,9 +757,11 @@ pub(super) fn login_reply_for_app(app: &App, pid: Option<u64>, user_id: &str, de
     if let Some(pid) = pid {
         let (banned, verified) = app.db.read(|d| d.accounts.get(&pid).map(|a| (a.banned || a.locked, a.email_verified))).unwrap_or((true, false));
         if banned {
+            tracing::warn!(target: "nalink", pid, "baas: refused, the account is banned or locked");
             return Err(fail(StatusCode::FORBIDDEN, "banned_user", "This account is suspended", uri));
         }
         if app.require_verified_email && !verified {
+            tracing::warn!(target: "nalink", pid, "baas: refused, the email address is not verified");
             return Err(fail(StatusCode::FORBIDDEN, "forbidden", "Verify your email address on the website first", uri));
         }
     }
@@ -802,7 +806,7 @@ fn na_pid(app: &App, f: &HashMap<String, String>, uri: &Uri) -> Result<u64, Resp
 /// joins that Rustendo account.
 async fn federation(State(app): S, uri: Uri, headers: HeaderMap, Form(f): Fields) -> Result<Json<Value>, Response> {
     tracing::info!(target: "nalink", fields = ?f.keys().collect::<Vec<_>>(), "baas: federation");
-    let client = app_client(&app, &headers, &uri)?;
+    let _client = app_client(&app, &headers, &uri)?;
     let pid = na_pid(&app, &f, &uri)?;
     let (id, password) = (field(&f, "id").to_ascii_lowercase(), field(&f, "password"));
     let t = now();
@@ -823,8 +827,8 @@ async fn federation(State(app): S, uri: Uri, headers: HeaderMap, Form(f): Fields
             return Err(fail(StatusCode::BAD_REQUEST, "invalid_device_account", "Invalid Device Account", &uri));
         }
     }
-    tracing::info!(target: "nalink", pid, device = id, "baas: federation linked");
     let mut reply = login_reply(&app, Some(pid), "", &id, t, &uri)?;
+    tracing::info!(target: "nalink", pid, device = id, "baas: federation linked");
     // Keep the existing "Register a profile" import fallback confined to federation.
     // Without a profile here the applet reports that the account has never used a Switch.
     let user = &mut reply["user"];
@@ -1033,8 +1037,8 @@ async fn patch_user(State(app): S, uri: Uri, headers: HeaderMap, Path(id): Path<
 /// shows which endpoint the console hits after `user created` — the silent ones included.
 pub(super) async fn log_request(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
-    if !host.starts_with("fro-") {
-        tracing::info!(target: "req", method = %req.method(), host, uri = %req.uri(), "req");
+    if !host.to_ascii_lowercase().starts_with("fro-") {
+        tracing::info!(target: "req", method = %req.method(), host, path = req.uri().path(), params = ?crate::util::param_names(req.uri().query().unwrap_or("")), "req");
     }
     let (method, path) = (req.method().clone(), req.uri().path().to_string());
     let reply = next.run(req).await;
@@ -1046,16 +1050,21 @@ pub(super) async fn log_request(req: axum::extract::Request, next: axum::middlew
 }
 
 pub(super) async fn log_unknown(req: axum::extract::Request) -> Response {
-    // Log every unmatched route, /api/ included, with its body (bounded): a missing endpoint and the
-    // payload it expects are exactly what a stuck link / device-registration attempt needs to reveal.
+    // Log every unmatched route, /api/ included, with the shape of its body (bounded): a missing endpoint and
+    // the fields it is sent are what a stuck link / device-registration attempt needs to reveal. Never the
+    // values: they hold passwords, tokens and personal data.
     let (parts, body) = req.into_parts();
     let host = parts.headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
-    let body = axum::body::to_bytes(body, 8192).await.unwrap_or_default();
+    let kind = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let body = match axum::body::to_bytes(body, 8192).await {
+        Ok(b) => crate::util::body_shape(kind, &b),
+        Err(_) => "over 8192 bytes, or cut off".into(),
+    };
     // The vermillion gateway (gw.) must never see a 404 or it restarts its whole bootstrap forever:
     // an unhandled gw. path gets a shaped 200 {} instead.
     let gw = host.to_ascii_lowercase().starts_with("gw.");
-    tracing::info!(target: "nalink", method = %parts.method, host, uri = %parts.uri, gw,
-        body = %String::from_utf8_lossy(&body), "no route");
+    tracing::info!(target: "nalink", method = %parts.method, host, path = parts.uri.path(), params = ?crate::util::param_names(parts.uri.query().unwrap_or("")), gw,
+        body, "no route");
     if gw {
         Json(json!({})).into_response()
     } else {

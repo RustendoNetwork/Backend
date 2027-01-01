@@ -13,6 +13,9 @@
 //! 3. steady state: it sends requests (`SubscribeTopic`, `PutRecord`, `PowerState`, `DAPresence`,
 //!    `ReloadLink`) and waits for an `Ack` naming each one; `Ping` wants a `Pong`.
 //!
+//! Sleep: every frame we send can wake a sleeping console, which costs it battery and heat. While it
+//! sleeps we send no `Ping` and hold friends' presence until it wakes; only friend requests go through.
+//!
 //! Presence: `DAPresence` says what each signed-in user is doing. A session keeps those claims alive
 //! while the console is awake and connected, and takes them back when it sleeps or leaves
 //! (console_presence.rs).
@@ -37,27 +40,58 @@ use super::{
 use axum::{
     body::{Body, Bytes},
     extract::State,
-    http::{HeaderMap, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use std::{
     collections::{HashMap, HashSet},
     pin::Pin,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     task::{Context, Poll},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, Semaphore, mpsc};
+
+/// How often an awake console is pinged, so routers on the way keep the connection. 60s is the `idle`
+/// Nintendo's own `persistent_connection_params_simple` gives (npln.rs `conn_params`).
+const PING_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long a frontline may say nothing before it is closed. A console that lost its connection in its sleep
+/// leaves no other trace, as we send it nothing. An awake one answers a Ping every minute.
+/// Same as the Penne timeouts of the nginx in front (deploy/nginx).
+const SILENCE: std::time::Duration = std::time::Duration::from_secs(4 * 3600);
+
+/// How long a frontline without a known login ticket lasts, however much it says. Not refused outright: a
+/// console whose ticket is gone would try again at once, over and over.
+const UNKNOWN_FOR: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// How long a frame may wait for room in a full queue. A console that takes nothing for this long is gone.
+const SEND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Frontlines one console may hold: it can have more than one while reconnecting. A new one ends the oldest.
+const MAX_PER_CONSOLE: usize = 4;
+
+/// Places for frontlines with and without a known ticket. Apart, so nobody without a ticket can take a
+/// console's place; together well under sni-router's connection cap, so other services keep theirs.
+static KNOWN: Semaphore = Semaphore::const_new(4096);
+static UNKNOWN: Semaphore = Semaphore::const_new(512);
+
+/// A frontline's queue, whether its console is asleep, and the signal that ends it for a newer one.
+type Line = (mpsc::WeakSender<Bytes>, Arc<AtomicBool>, Arc<Notify>);
 
 /// Live frontlines by penne id (one console can hold more than one while reconnecting). Weak, so
 /// a session that ends still closes its response.
-static LIVE: LazyLock<Mutex<HashMap<String, Vec<mpsc::WeakSender<Bytes>>>>> = LazyLock::new(Default::default);
+static LIVE: LazyLock<Mutex<HashMap<String, Vec<Line>>>> = LazyLock::new(Default::default);
 
 /// Queues one frame on every live frontline of a penne registration; returns how many took it.
-/// Never blocks: a frontline whose queue is full misses this frame.
-fn push(penne: &str, frame: &[u8]) -> usize {
+/// Never blocks: a frontline whose queue is full misses this frame. Without `wake`, sleeping consoles
+/// are left alone.
+fn push(penne: &str, frame: &[u8], wake: bool) -> usize {
     let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     let senders = live.get(penne).map_or(&[][..], Vec::as_slice);
-    senders.iter().filter_map(|w| w.upgrade()).filter(|tx| tx.try_send(Bytes::from(frame.to_vec())).is_ok()).count()
+    senders.iter().filter(|(_, asleep, _)| wake || !asleep.load(Relaxed)).filter_map(|(w, ..)| w.upgrade()).filter(|tx| tx.try_send(Bytes::from(frame.to_vec())).is_ok()).count()
 }
 
 /// Sends `kind` (`friend_request_received`, `friend_request_authorized`, `friend_deleted`) about
@@ -82,6 +116,8 @@ pub(super) fn deliver(d: &Data, to: &[u64], kind: &str, body: &str) {
         return;
     }
     let now = crate::util::now();
+    // Nobody looks at presence on a sleeping console: it gets the latest when it wakes (`Console::missed`).
+    let wake = kind != "presence_updated";
     let mut sent = 0;
     for (penne, accounts) in &d.penne_links {
         for (console_account, nsa) in accounts {
@@ -89,7 +125,7 @@ pub(super) fn deliver(d: &Data, to: &[u64], kind: &str, body: &str) {
                 continue;
             }
             if let Some(frame) = proto::build_message(kind, proto::FRIENDS_RECEIVER, console_account, body, now) {
-                sent += push(penne, &proto::frame(&frame));
+                sent += push(penne, &proto::frame(&frame), wake);
             }
         }
     }
@@ -130,13 +166,20 @@ pub(super) async fn frontline_intercept(
     // A sleeping console still reconnects, and repeats the presence of the game it suspended.
     let asleep = req.headers().get("x-power-state").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("sleep") || v.eq_ignore_ascii_case("asleep"));
     tracing::info!(target: "penne", host = %host(req.headers()), uri = %req.uri(), known = penne.is_some(), asleep, "frontline opened");
-    let console = penne.clone().map(|penne| Console { app, penne, asleep, claims: HashMap::new() });
-    frontline(penne, console, req.into_body())
+    let asleep = Arc::new(AtomicBool::new(asleep));
+    let console = penne.clone().map(|penne| Console { app, penne, asleep: asleep.clone(), claims: HashMap::new() });
+    frontline(penne, console, asleep, req.into_body())
 }
 
 /// Starts a frontline session and returns its held-open response, registered for push under
 /// `penne` when the console is known.
-fn frontline(penne: Option<String>, console: Option<Console>, body: Body) -> Response {
+fn frontline(penne: Option<String>, console: Option<Console>, asleep: Arc<AtomicBool>, body: Body) -> Response {
+    let known = penne.is_some();
+    let Ok(place) = if known { &KNOWN } else { &UNKNOWN }.try_acquire() else {
+        tracing::warn!(target: "penne", known, "too many frontlines, refusing one");
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let replaced: Arc<Notify> = Default::default();
     // Room for a burst: many friends can change presence at once.
     let (tx, rx) = mpsc::channel(64);
     // Cannot fail: the channel is new and has room.
@@ -144,14 +187,23 @@ fn frontline(penne: Option<String>, console: Option<Console>, body: Body) -> Res
     if let Some(p) = penne {
         let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         live.retain(|_, v| {
-            v.retain(|w| w.upgrade().is_some_and(|tx| !tx.is_closed()));
+            v.retain(|(w, ..)| w.upgrade().is_some_and(|tx| !tx.is_closed()));
             !v.is_empty()
         });
-        live.entry(p).or_default().push(tx.downgrade());
+        let lines = live.entry(p).or_default();
+        while lines.len() >= MAX_PER_CONSOLE {
+            lines.remove(0).2.notify_one();
+        }
+        lines.push((tx.downgrade(), asleep.clone(), replaced.clone()));
     }
     tokio::spawn(async move {
+        let _place = place;
         let mut console = console;
-        session(body, tx, &mut console).await;
+        tokio::select! {
+            _ = session(body, tx, &mut console, &asleep) => {}
+            _ = replaced.notified() => tracing::info!(target: "penne", "frontline replaced by a newer one"),
+            _ = tokio::time::sleep(UNKNOWN_FOR), if !known => tracing::info!(target: "penne", "frontline without a known ticket closed"),
+        }
         if let Some(c) = console {
             c.disconnected();
         }
@@ -175,7 +227,8 @@ impl futures_core::Stream for Downlink {
 struct Console {
     app: Arc<App>,
     penne: String,
-    asleep: bool,
+    /// Kept by [`session`], shared with [`LIVE`].
+    asleep: Arc<AtomicBool>,
     /// Device account -> (pid, NSA id, latest claim), kept while asleep to restore on waking.
     claims: HashMap<String, (u64, String, Claim)>,
 }
@@ -186,16 +239,11 @@ impl Console {
         let Some(root) = Table::root(frame) else { return };
         let payload = root.table(1);
         match root.u8(0) {
-            Some(kind::POWER_STATE) => match payload.and_then(power_state) {
-                Some("Sleep") => {
-                    self.asleep = true;
-                    for (device, (pid, ..)) in &self.claims {
-                        console_presence::withdraw(&self.app, *pid, device, false);
-                    }
+            Some(kind::POWER_STATE) if payload.and_then(power_state) == Some("Sleep") => {
+                for (device, (pid, ..)) in &self.claims {
+                    console_presence::withdraw(&self.app, *pid, device, false);
                 }
-                Some(_) => self.asleep = false,
-                None => {}
-            },
+            }
             Some(kind::DA_PRESENCE) => {
                 let claim = payload.and_then(|p| {
                     let presence = p.table(2)?;
@@ -204,7 +252,7 @@ impl Console {
                 });
                 match claim.and_then(|(device, nsa, claim)| Some((device, self.owner(device, nsa)?, nsa, claim))) {
                     Some((device, pid, nsa, claim)) => {
-                        tracing::debug!(target: "penne", pid, state = ?claim.state, asleep = self.asleep, "presence");
+                        tracing::debug!(target: "penne", pid, state = ?claim.state, asleep = self.asleep.load(Relaxed), "presence");
                         self.claims.insert(device.to_ascii_lowercase(), (pid, nsa.to_string(), claim));
                     }
                     None => tracing::warn!(target: "penne", "presence for a user not linked on this console ignored"),
@@ -216,7 +264,7 @@ impl Console {
         let mut claims = std::mem::take(&mut self.claims);
         claims.retain(|device, (pid, nsa, _)| self.owner(device, nsa) == Some(*pid));
         self.claims = claims;
-        if !self.asleep {
+        if !self.asleep.load(Relaxed) {
             for (device, (pid, _, claim)) in &self.claims {
                 console_presence::publish(&self.app, *pid, device, claim.clone());
             }
@@ -236,7 +284,7 @@ impl Console {
         })
     }
 
-    /// Frames for the presence changes its users' friends had while it was not connected.
+    /// Frames for the presence changes its users' friends had while it was asleep or not connected.
     fn missed(&self) -> Vec<Vec<u8>> {
         let users: Vec<(String, u64)> = self.app.db.read(|d| {
             let links = d.penne_links.get(&self.penne).into_iter().flatten();
@@ -247,7 +295,13 @@ impl Console {
         users.iter().flat_map(|(account, pid)| console_presence::missed(&self.app, *pid).into_iter().filter_map(|b| message(account, b))).collect()
     }
 
+    /// Its frontline ended. With another one open and awake, that one speaks for its users: ending their claims
+    /// early could show them offline until its next Pong, up to a minute later.
     fn disconnected(self) {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner()).get(&self.penne).is_some_and(|l| l.iter().any(|(w, asleep, _)| !asleep.load(Relaxed) && w.upgrade().is_some()));
+        if live {
+            return;
+        }
         for (device, (pid, ..)) in &self.claims {
             console_presence::withdraw(&self.app, *pid, device, true);
         }
@@ -265,62 +319,87 @@ fn power_state(payload: Table) -> Option<&'static str> {
     }
 }
 
+/// Queues one frame for the console; false when it is gone or takes nothing.
+async fn send(tx: &mpsc::Sender<Bytes>, frame: &[u8]) -> bool {
+    tx.send_timeout(Bytes::from(proto::frame(frame)), SEND_WAIT).await.is_ok()
+}
+
 /// Reads the console's frames off the request body and queues an answer for each. When the uplink
 /// ends the downlink stays open until the console hangs up (dropping the response body), so a client
 /// that sends a finite body still gets a held-open frontline.
-async fn session(body: Body, tx: mpsc::Sender<Bytes>, console: &mut Option<Console>) {
+async fn session(body: Body, tx: mpsc::Sender<Bytes>, console: &mut Option<Console>, asleep: &AtomicBool) {
     let mut uplink = body.into_data_stream();
     let mut frames = proto::FrameReader::default();
-    // shortcut: once the console is in its steady state we Ping it every 5s. Consoles drop the
-    // frontline 10s after their last frame whatever we answer; a Pong back (kind 17 in the log)
-    // proves our frames reach and parse, and the traffic may be the keepalive it wants. Keep or drop
-    // once a capture explains the 10s.
     let mut steady = false;
-    let mut ping = tokio::time::interval(std::time::Duration::from_secs(5));
+    let mut ping = tokio::time::interval(PING_EVERY);
+    // Not the default burst: a console that wakes must not get a Ping for every minute it slept.
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Counts from the last word heard: our own Pings do not extend it.
+    let mut silence = std::pin::pin!(tokio::time::sleep(SILENCE));
     loop {
         let chunk = tokio::select! {
             c = std::future::poll_fn(|cx| futures_core::Stream::poll_next(Pin::new(&mut uplink), cx)) => c,
+            _ = &mut silence => {
+                tracing::info!(target: "penne", "nothing heard for hours");
+                break;
+            }
             _ = tx.closed() => break,
-            _ = ping.tick(), if steady => {
+            _ = ping.tick(), if steady && !asleep.load(Relaxed) => {
                 let now = crate::util::now();
-                if tx.send(Bytes::from(proto::frame(&proto::build_ping(now, now)))).await.is_err() {
+                if !send(&tx, &proto::build_ping(now, now)).await {
                     break;
                 }
-                tracing::info!(target: "penne", "ping sent");
+                tracing::debug!(target: "penne", "ping sent");
                 continue;
             }
         };
         match chunk {
-            Some(Ok(data)) => frames.push(&data),
+            Some(Ok(data)) => {
+                silence.as_mut().reset(tokio::time::Instant::now() + SILENCE);
+                frames.push(&data);
+            }
             Some(Err(e)) => {
                 tracing::info!(target: "penne", error = %e, "frontline uplink failed");
                 break;
             }
             None => {
                 tracing::debug!(target: "penne", "frontline uplink ended; holding the downlink");
-                tx.closed().await;
+                let _ = tokio::time::timeout(SILENCE, tx.closed()).await;
                 break;
             }
         }
         loop {
             match frames.next() {
                 Ok(Some(frame)) => {
-                    if !steady && Table::root(&frame).and_then(|r| r.u8(0)) == Some(kind::SYNC_COMPLETE) {
+                    let root = Table::root(&frame);
+                    let ty = root.and_then(|r| r.u8(0));
+                    let mut catch_up = false;
+                    if !steady && ty == Some(kind::SYNC_COMPLETE) {
                         steady = true;
                         ping.reset_immediately();
-                        for missed in console.as_ref().map(Console::missed).unwrap_or_default() {
-                            if tx.send(Bytes::from(proto::frame(&missed))).await.is_err() {
-                                return;
-                            }
-                        }
+                        catch_up = !asleep.load(Relaxed);
+                    }
+                    if ty == Some(kind::POWER_STATE)
+                        && let Some(state) = root.and_then(|r| r.table(1)).and_then(power_state)
+                    {
+                        let slept = asleep.swap(state == "Sleep", Relaxed);
+                        catch_up = steady && slept && state == "Awake";
                     }
                     if let Some(reply) = answer(&frame) {
-                        if tx.send(Bytes::from(proto::frame(&reply))).await.is_err() {
+                        if !send(&tx, &reply).await {
                             return;
                         }
                     }
                     if let Some(c) = console.as_mut() {
                         c.heard(&frame);
+                    }
+                    // After the Ack: the console waits for that first.
+                    if catch_up {
+                        for missed in console.as_ref().map(Console::missed).unwrap_or_default() {
+                            if !send(&tx, &missed).await {
+                                return;
+                            }
+                        }
                     }
                 }
                 Ok(None) => break,
@@ -437,7 +516,7 @@ mod tests {
     /// still streaming. Real TCP, real hyper, chunked both ways.
     #[tokio::test]
     async fn full_duplex_over_http1() {
-        let app = axum::Router::new().fallback(|req: axum::extract::Request| async { frontline(Some("duplex-test".into()), None, req.into_body()) });
+        let app = axum::Router::new().fallback(|req: axum::extract::Request| async { frontline(Some("duplex-test".into()), None, Default::default(), req.into_body()) });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await });
@@ -476,9 +555,87 @@ mod tests {
 
         // Push: a frame queued for this penne id arrives on the open response.
         let msg = proto::frame(&proto::build_message("friend_deleted", proto::FRIENDS_RECEIVER, &"0".repeat(32), "{}", 1).unwrap());
-        assert_eq!(push("duplex-test", &msg), 1);
-        assert_eq!(push("someone-else", &msg), 0);
+        assert_eq!(push("duplex-test", &msg, false), 1);
+        assert_eq!(push("someone-else", &msg, true), 0);
         let got = tokio::time::timeout(std::time::Duration::from_secs(5), read_chunk(&mut r)).await.expect("no push");
         assert_eq!(got, msg);
+    }
+
+    /// Time is paused, so hours pass at once: no Ping reaches a sleeping console, and one that wakes gets
+    /// one, not a burst for the time it slept.
+    #[tokio::test(start_paused = true)]
+    async fn a_sleeping_console_is_left_alone() {
+        let (up, body) = mpsc::channel(8);
+        let asleep: Arc<AtomicBool> = Default::default();
+        let mut down = frontline(Some("sleep-test".into()), None, asleep, Body::from_stream(Downlink(body))).into_body().into_data_stream();
+        // Kinds that arrive within `secs`.
+        let mut kinds = async |secs| {
+            let mut got = vec![];
+            let end = tokio::time::Instant::now() + std::time::Duration::from_secs(secs);
+            let next = |cx: &mut Context<'_>| futures_core::Stream::poll_next(Pin::new(&mut down), cx);
+            let mut next = next;
+            while let Ok(f) = tokio::time::timeout_at(end, std::future::poll_fn(&mut next)).await {
+                got.push(Table::root(&f.unwrap().unwrap()[4..]).unwrap().u8(0).unwrap());
+            }
+            got
+        };
+        let say = async |frame: Vec<u8>| up.send(Bytes::from(proto::frame(&frame))).await.unwrap();
+        let msg = proto::frame(&proto::build_ping(0, 1));
+        let pings = |k: &[u8]| k.iter().filter(|&&k| k == kind::PING).count();
+
+        say(proto::build_strings(kind::SYNC_COMPLETE, &[])).await;
+        assert_eq!(pings(&kinds(290).await), 5, "one at once, then one a minute");
+
+        say(proto::build_power_state(Some(1))).await;
+        assert_eq!(kinds(3 * 3600).await, [kind::ACK], "hours asleep: only the Ack for going to sleep");
+        assert_eq!((push("sleep-test", &msg, false), push("sleep-test", &msg, true)), (0, 1));
+        assert_eq!(kinds(1).await.len(), 1);
+
+        say(proto::build_power_state(None)).await;
+        let woke = kinds(30).await;
+        assert_eq!((woke.len(), pings(&woke)), (2, 1), "the Ack and one Ping: {woke:?}");
+
+        // Its connection is lost while it sleeps: the frontline does not stay forever.
+        say(proto::build_power_state(Some(1))).await;
+        assert_eq!(kinds(60).await, [kind::ACK]);
+        let end = std::future::poll_fn(|cx| futures_core::Stream::poll_next(Pin::new(&mut down), cx));
+        assert!(tokio::time::timeout(SILENCE, end).await.expect("still open").is_none());
+        assert_eq!(push("sleep-test", &msg, true), 0);
+    }
+
+    /// Waits for a frontline to close, and says after how long.
+    async fn open_for(down: Response) -> std::time::Duration {
+        let (t, mut down) = (tokio::time::Instant::now(), down.into_body().into_data_stream());
+        while std::future::poll_fn(|cx| futures_core::Stream::poll_next(Pin::new(&mut down), cx)).await.is_some() {}
+        t.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn frontlines_are_limited() {
+        let line = |penne: Option<&str>, asleep| {
+            let (up, body) = mpsc::channel(8);
+            (up, frontline(penne.map(Into::into), None, Arc::new(AtomicBool::new(asleep)), Body::from_stream(Downlink(body))))
+        };
+        let sync = || Bytes::from(proto::frame(&proto::build_strings(kind::SYNC_COMPLETE, &[])));
+
+        // Without a known ticket: closed after minutes, also when it keeps talking.
+        let (up, down) = line(None, false);
+        tokio::spawn(async move { while up.send(sync()).await.is_ok() { tokio::time::sleep(std::time::Duration::from_secs(60)).await } });
+        assert_eq!(open_for(down).await.as_secs(), UNKNOWN_FOR.as_secs());
+
+        // An awake console that is pinged but never answers does not stay either.
+        let (up, down) = line(Some("mute-test"), false);
+        up.send(sync()).await.unwrap();
+        assert_eq!(open_for(down).await.as_secs(), SILENCE.as_secs());
+
+        // One console's newest frontlines stay; the oldest makes room.
+        let mut lines: Vec<_> = (0..=MAX_PER_CONSOLE).map(|_| line(Some("many-test"), true)).collect();
+        assert_eq!(open_for(lines.remove(0).1).await.as_secs(), 0);
+        assert_eq!(push("many-test", b"x", true), MAX_PER_CONSOLE);
+
+        // No places left for strangers: refused, while a known console still gets in.
+        let _all = UNKNOWN.try_acquire_many(UNKNOWN.available_permits() as u32).unwrap();
+        assert_eq!(line(None, false).1.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(line(Some("known-test"), false).1.status(), StatusCode::OK);
     }
 }

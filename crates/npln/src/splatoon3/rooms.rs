@@ -19,9 +19,11 @@ use std::time::{Duration, Instant};
 
 /// A session or ticket nobody uses is dropped after this.
 const STALE: u64 = 600;
-/// Salmon Run starts short-handed after this long; every other public mode needs its full teams, as the game
-/// refuses a battle below them (2321-3072).
+/// Salmon Run starts short-handed after this long.
 const COOP_WAIT: Duration = Duration::from_secs(30);
+/// Other public battles do after this long, if `SPLATOON3_MIN_PLAYERS` allows it: the game refuses a battle below its
+/// full teams (2321-3072) without Borealis's `splatoon3_short_lobbies` patch.
+const BATTLE_WAIT: Duration = Duration::from_secs(60);
 const MAX_SESSION_DOCS: usize = 4096;
 
 /// What a Splatoon 3 session has besides a [`Session`].
@@ -40,6 +42,8 @@ pub struct Room {
     ranks: HashMap<String, i64>,
     /// Matches not yet decided, by their verdict's path.
     matches: HashMap<String, Judged>,
+    /// Final verdicts to send again: the path, how often still, and when it was last sent.
+    decided: Vec<(String, u8, Instant)>,
 }
 
 impl Room {
@@ -60,6 +64,7 @@ pub(crate) fn test_room(pool: Option<&str>, open: bool, closed: bool) -> Room {
         definitions: HashMap::new(),
         ranks: HashMap::new(),
         matches: HashMap::new(),
+        decided: Vec::new(),
     }
 }
 
@@ -81,6 +86,12 @@ fn capacity(config: &str) -> usize {
         c if c.starts_with("coop_") || c.starts_with("join_room_") => 4,
         _ => 8,
     }
+}
+
+/// Whether players who searched for `waited` start without a full session. `min_players` is for battles.
+fn starts_short(config: &str, players: usize, waited: Duration, min_players: usize) -> bool {
+    let (least, wait) = if config.starts_with("coop_") { (2, COOP_WAIT) } else { (min_players.max(2), BATTLE_WAIT) };
+    players >= least && waited >= wait
 }
 
 /// The user a name means: `current` and nothing are the caller.
@@ -440,6 +451,11 @@ struct Judged {
 /// console reports), once half the players' are in, and before that.
 const REPORT_WAIT: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(20)];
 
+/// How often a final verdict is sent again, a second apart. The report that decides a match gets its verdict before its
+/// own write is answered; the console that sent it left with a communication error 30 seconds later (one log, not proven).
+/// Nextendo's server repeats it three times too.
+const REPEATS: u8 = 3;
+
 /// What most players said, once more than half of `all` said the same.
 fn majority<T: Clone + PartialEq>(said: &[(String, T)], all: usize) -> Option<T> {
     said.iter().map(|(_, c)| c).find(|c| said.iter().filter(|(_, o)| o == *c).count() * 2 > all).cloned()
@@ -551,7 +567,19 @@ fn judge(gs: &mut Session, result: &str) {
     put(gs, result, v);
     if let Some(room) = &mut gs.room {
         room.matches.remove(result);
+        room.decided.push((result.to_owned(), REPEATS, Instant::now()));
     }
+}
+
+fn repeat_verdicts(gs: &mut Session) {
+    let Some(room) = &mut gs.room else { return };
+    let mut due = Vec::new();
+    for (path, left, sent) in room.decided.iter_mut().filter(|d| d.2.elapsed() >= Duration::from_secs(1)) {
+        (*left, *sent) = (*left - 1, Instant::now());
+        due.push(path.clone());
+    }
+    room.decided.retain(|d| d.1 > 0);
+    due.iter().for_each(|p| gamesync::push(gs, p, DOC_MODIFIED));
 }
 
 /// The match as the ratings need it; None for the kinds that are not rated (private, co-op, Splatfest).
@@ -791,6 +819,7 @@ fn create_room(request: &[u8], uid: &str) -> Answer {
             definitions: HashMap::new(),
             ranks: HashMap::new(),
         matches: HashMap::new(),
+        decided: Vec::new(),
         };
         let id = new_session(s, &config, vec![(uid.to_owned(), definition.clone())], properties, room);
         if let (Some(n), Some(gs)) = (pb::uint(wanted, 2), s.sessions.get_mut(&id)) {
@@ -949,9 +978,11 @@ fn in_slot(definition: &[u8], slot: usize) -> Vec<u8> {
 /// One matcher pass over this game's tickets, and the end of what nobody uses.
 pub fn match_pass(s: &mut State) -> Vec<String> {
     let mut log = Vec::new();
+    let min_players = crate::env_opt("SPLATOON3_MIN_PLAYERS").and_then(|n| n.trim().parse().ok()).unwrap_or(8);
     for gs in s.sessions.values_mut() {
         let open: Vec<String> = gs.room.iter().flat_map(|r| r.matches.keys().cloned()).collect();
         open.iter().for_each(|m| judge(gs, m));
+        repeat_verdicts(gs);
     }
     let mut groups: HashMap<String, Vec<String>> = HashMap::new();
     for (id, t) in s.tickets.iter().filter(|(_, t)| t.tenant == TENANT && t.status == SEARCHING && t.tracked) {
@@ -1011,8 +1042,8 @@ pub fn match_pass(s: &mut State) -> Vec<String> {
                         chosen.push(id);
                     }
                 }
-                let short = config.starts_with("coop_") && players.len() >= 2 && s.tickets[&chosen[0]].created.elapsed() >= COOP_WAIT;
-                (players.len() >= size || short).then_some((chosen, players))
+                let short = || starts_short(&config, players.len(), s.tickets[&chosen[0]].created.elapsed(), min_players);
+                (players.len() >= size || !chosen.is_empty() && short()).then_some((chosen, players))
             });
             let Some((chosen, players)) = start else { break };
             log.push(format!("splatoon3: {} players start {config}", players.len()));
@@ -1043,6 +1074,7 @@ fn new_pool(s: &mut State, config: &str, key: &str, players: Vec<(String, Vec<u8
         definitions: HashMap::new(),
         ranks: HashMap::new(),
         matches: HashMap::new(),
+        decided: Vec::new(),
     };
     new_session(s, config, players, config_properties(config).into(), room)
 }
@@ -1422,6 +1454,16 @@ mod tests {
         assert_eq!((status(), doc(&room, "m/@@RefereeResult/1_a")["team_result"].text()), (Some(1), "win".into()));
         let pushed = std::iter::from_fn(|| rx.try_recv().ok()).count();
         assert_eq!(pushed, 4, "accepted, kick off, the late request's mode, decided");
+        // the verdict comes three times more, then no more
+        let again = |wait: u64| {
+            with(|s| {
+                let gs = s.sessions.get_mut(last(&room)).unwrap();
+                gs.room.as_mut().unwrap().decided.iter_mut().for_each(|d| d.2 = Instant::now().checked_sub(Duration::from_secs(wait)).unwrap());
+                repeat_verdicts(gs);
+            });
+            std::iter::from_fn(|| rx.try_recv().ok()).count()
+        };
+        assert_eq!([0, 1, 1, 1, 1].map(again), [0, 1, 1, 1, 0]);
 
         // the host leaves: the room takes nobody more; the last one out ends it
         gamesync::close(&host_open.0, host_open.1);
@@ -1438,7 +1480,7 @@ mod tests {
         let team = |r: std::ops::Range<usize>| Value::List(players[r].iter().map(|p| text(p.clone())).collect());
         let teams = |a, b| Value::Map([("team1".to_owned(), team(a)), ("team2".to_owned(), team(b))].into());
         let new = || {
-            let room = Room { pool: Some("k".into()), open: true, public: true, password: String::new(), closed: false, definitions: HashMap::new(), ranks: HashMap::new(), matches: HashMap::new() };
+            let room = Room { decided: Vec::new(), pool: Some("k".into()), open: true, public: true, password: String::new(), closed: false, definitions: HashMap::new(), ranks: HashMap::new(), matches: HashMap::new() };
             let mut gs = Session::new(TENANT, "j", "x_match_config", 8);
             gs.members = players.clone();
             gs.room = Some(room);
@@ -1544,6 +1586,15 @@ mod tests {
     fn search(config: &str, players: &[&str], consent: &[String], uid: &str) -> Answer {
         let t = players.iter().fold(Out::new().str(2, config), |o, p| o.msg(4, &Out::new().str(1, &format!("tenants/x/users/{p}"))));
         call("Matchmaker/CreateMatchmakingTicket", consent.iter().fold(Out::new().msg(2, &t), |o, c| o.str(3, c)), uid)
+    }
+
+    #[test]
+    fn a_battle_starts_short_only_when_allowed() {
+        let battle = |players, waited, min| starts_short("regular_match_config", players, waited, min);
+        assert!(!battle(7, BATTLE_WAIT, 8), "off");
+        assert!(battle(2, BATTLE_WAIT, 2) && !battle(2, BATTLE_WAIT - Duration::from_secs(1), 2));
+        assert!(!battle(3, BATTLE_WAIT, 4) && !battle(1, BATTLE_WAIT, 0));
+        assert!(starts_short("coop_x", 2, COOP_WAIT, 8), "Salmon Run does not need the setting");
     }
 
     #[test]

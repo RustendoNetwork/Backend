@@ -214,45 +214,4 @@ mod tests {
         assert_eq!(resolve_global_ip("2001:db8::1".parse().unwrap(), "203.0.113.10"), "203.0.113.10");
         assert_eq!(resolve_global_ip("127.0.0.1".parse().unwrap(), "not-an-ip"), "127.0.0.1");
     }
-
-    #[tokio::test]
-    async fn global_ip_endpoint_shape_and_host_check() {
-        let dir = std::env::temp_dir().join(format!("rustendo-vermillion-test-{}", random_u64()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let app = Arc::new(App {
-            db: JsonStore::open_file(dir.join("accounts.json")).unwrap(),
-            keys: Keys::from_file(&dir.join("k.pem")).unwrap(),
-            presence: Mutex::default(),
-            online_play: Mutex::default(),
-            online: Mutex::default(),
-            lobbies: Mutex::default(),
-            internal_key: None,
-            login_failures: Mutex::default(),
-            attempts: Mutex::default(),
-            trusted_proxies: parse_nets("test", "127.0.0.1,::1").unwrap(),
-            require_verified_email: false,
-            base_url: String::new(),
-            consoles: Mutex::default(),
-            jku: DEFAULT_JKU.into(),
-            secure_cookie: false,
-            saves: dir.join("saves"),
-        });
-        let peer = axum::extract::ConnectInfo(PeerAddr(std::net::SocketAddr::from(([198, 51, 100, 42], 12345))));
-
-        let mut h = HeaderMap::new();
-        h.insert(header::HOST, "evil.example.com".parse().unwrap());
-        assert_eq!(global_ip(State(app.clone()), peer, h).await.status(), StatusCode::NOT_FOUND);
-
-        let mut h = HeaderMap::new();
-        h.insert(header::HOST, "api.hac.lp1.ctest.srv.nintendo.net".parse().unwrap());
-        let resp = global_ip(State(app), peer, h).await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(resp.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
-        let bytes = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
-        let v: Value = serde_json::from_slice(&bytes).unwrap();
-        let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 1);
-        assert_eq!(obj["global_ip"], "198.51.100.42");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

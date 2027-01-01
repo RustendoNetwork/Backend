@@ -160,7 +160,7 @@ async fn device_auth_token(State(keys): State<Arc<Keys>>, headers: HeaderMap, Fo
 /// shortcut: the request layout is unconfirmed, so every `client_id` string anywhere in the body
 /// is taken; fix the field names from a capture.
 async fn device_auth_tokens(State(keys): State<Arc<Keys>>, headers: HeaderMap, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
-    tracing::info!(%body, "dauth v8 request");
+    tracing::info!(body = crate::util::json_shape(&body), "dauth v8 request");
     let device_id = did_from_ua(&headers);
     let mut ids = Vec::new();
     collect_client_ids(&body, &mut ids);

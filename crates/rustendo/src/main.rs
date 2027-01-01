@@ -21,9 +21,23 @@ use rustendo_datastore as datastore_api; // crates/datastore
 
 const USAGE: &str = "usage: rustendo <sni-router|nncs|dauth|account|scsi|all|nex-auth|nex-secure|datastore-api|npln|acnh-import-designs <folder>|acnh-import-dream <folder>|acnh-extract <romfs> [out]>";
 
+/// `tracing_subscriber::fmt::init()`, `RUST_LOG` included, with personal data masked in every line.
+fn start_logs() {
+    use tracing_subscriber::{filter::{LevelFilter, Targets}, layer::SubscriberExt, util::SubscriberInitExt};
+    let levels = match std::env::var("RUST_LOG") {
+        Ok(v) => v.parse().unwrap_or_else(|e| {
+            eprintln!("Ignoring `RUST_LOG={v:?}`: {e}");
+            Targets::new().with_default(LevelFilter::INFO)
+        }),
+        Err(_) => Targets::new().with_default(LevelFilter::INFO),
+    };
+    let lines = tracing_subscriber::fmt().with_max_level(LevelFilter::TRACE).with_writer(|| rustendo_common::privacy::MaskedStdout);
+    lines.finish().with(levels).init();
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
+    start_logs();
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("rustls crypto provider already installed"))?;
